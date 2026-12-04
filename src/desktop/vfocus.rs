@@ -41,6 +41,9 @@ const DENIED_EXES: &[&str] = &[
     "valorant.exe",
     "valorant-win64-shipping.exe",
     "riotclientservices.exe",
+    "robloxplayerbeta.exe",
+    "genshinimpact.exe",
+    "starrail.exe",
     // Anti-cheat services & clients
     "vgc.exe",
     "vgtray.exe",
@@ -50,6 +53,10 @@ const DENIED_EXES: &[&str] = &[
     "battleye.exe",
     "faceitclient.exe",
     "faceitservice.exe",
+    "eaanticheat.gameservice.exe",
+    "eaanticheat.gameservicelauncher.exe",
+    "sguard64.exe",
+    "sguardsvc64.exe",
     // Core Windows & shell processes
     "system",
     "smss.exe",
@@ -68,8 +75,21 @@ const DENIED_EXES: &[&str] = &[
     "cua-mcp.exe",
 ];
 
-/// Module name substrings indicating an anti-cheat or Valve game runtime inside a process.
-const DENIED_MODULE_SUBSTRS: &[&str] = &["easyanticheat", "bedaisy", "vgk", "faceit", "vstdlib_s64", "gameoverlayrenderer"];
+/// Module name substrings indicating an anti-cheat or protected game runtime inside a process.
+const DENIED_MODULE_SUBSTRS: &[&str] = &[
+    "easyanticheat",
+    "bedaisy",
+    "vgk",
+    "faceit",
+    "eaanticheat",
+    "sguard",
+    "ricochet",
+    "mhyprot",
+    "ace-base",
+    "anticheat",
+    "vstdlib_s64",
+    "gameoverlayrenderer",
+];
 
 /// Pure name-level check (unit-testable without opening a live process).
 pub fn is_denied_exe(exe: &str, games: &[String]) -> bool {
@@ -172,9 +192,9 @@ pub fn check_target_allowed(pid: u32, games: &[String]) -> Result<String, String
     if process_is_appcontainer(pid) {
         return Err(format!("vfocus refused on '{exe}': AppContainer/UWP process; use isolate: \"child\" instead"));
     }
-    if let Ok(mods) = loaded_module_names(pid)
-        && let Some(hit) = has_denied_module(&mods)
-    {
+    // Fail-closed: if we cannot inspect loaded modules (anti-cheat hook / restricted process), refuse.
+    let mods = loaded_module_names(pid).map_err(|e| format!("vfocus refused on '{exe}': cannot inspect loaded modules ({e})"))?;
+    if let Some(hit) = has_denied_module(&mods) {
         return Err(format!("vfocus refused on '{exe}': detected protected/anti-cheat module {hit}"));
     }
     Ok(exe)

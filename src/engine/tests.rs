@@ -1217,7 +1217,9 @@ fn password_and_captcha_grants_are_per_site_time_limited_and_per_session() {
         fn settle(&self, h: &str, t: Duration) { self.inner.settle(h, t) }
         fn fingerprint(&self, h: &str) -> Result<String, String> { self.inner.fingerprint(h) }
         fn page_host(&self, _: &str) -> Option<String> { Some(self.host.lock().unwrap().clone()) }
-        fn is_password_input(&self, _: &str, key: &str) -> bool { key == "pw" }
+        fn input_kind(&self, _: &str, key: Option<&str>) -> InputKind {
+            if key == Some("pw") { InputKind::Password } else { InputKind::Normal }
+        }
         fn is_captcha_target(&self, _: &str, at: &Pointer) -> bool { matches!(at, Pointer::Key(k) if k == "cap") }
     }
     struct AutoConfirm {
@@ -1316,7 +1318,9 @@ fn auth_allowlist_and_password_generator_work_per_host_without_elicitation() {
         fn text(&self, h: &str) -> Result<String, String> { self.inner.text(h) }
         fn capture(&self, h: &str) -> Result<Frame, String> { self.inner.capture(h) }
         fn page_host(&self, _: &str) -> Option<String> { Some(self.host.lock().unwrap().clone()) }
-        fn is_password_input(&self, _: &str, k: &str) -> bool { k == "pw" || k == "pw2" }
+        fn input_kind(&self, _: &str, k: Option<&str>) -> InputKind {
+            if matches!(k, Some("pw" | "pw2")) { InputKind::Password } else { InputKind::Normal }
+        }
     }
 
     let dir = std::env::temp_dir().join(format!("cua-engine-pw-test-{}", std::process::id()));
@@ -1394,7 +1398,9 @@ fn captcha_grant_lasts_whole_session_across_sites_and_revokes_on_close() {
         fn text(&self, h: &str) -> Result<String, String> { self.inner.text(h) }
         fn capture(&self, h: &str) -> Result<Frame, String> { self.inner.capture(h) }
         fn page_host(&self, _: &str) -> Option<String> { Some(self.host.lock().unwrap().clone()) }
-        fn is_password_input(&self, _: &str, k: &str) -> bool { k == "pw" }
+        fn input_kind(&self, _: &str, k: Option<&str>) -> InputKind {
+            if k == Some("pw") { InputKind::Password } else { InputKind::Normal }
+        }
         fn is_captcha_target(&self, _: &str, at: &Pointer) -> bool { matches!(at, Pointer::Key(k) if k == "cap") }
     }
 
@@ -1675,4 +1681,197 @@ fn user_tab_pool_reuses_read_tabs_trims_on_session_close_and_reaps_idle_without_
     e.reap_idle_user_tabs();
     assert_eq!(drv.tabs.lock().unwrap().keys().filter(|k| k.starts_with("agent-")).count(), 0);
     assert!(drv.tabs.lock().unwrap().contains_key("user-own-tab"), "user's own tab must never be closed");
+}
+
+#[test]
+fn active_element_password_type_without_into_is_gated() {
+    struct ActivePwFake {
+        inner: Arc<Fake>,
+    }
+    impl Driver for ActivePwFake {
+        fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.inner.list(f) }
+        fn close(&self, h: &str) -> Result<(), String> { self.inner.close(h) }
+        fn snapshot(&self, h: &str, all: bool) -> Result<RawSnapshot, String> { self.inner.snapshot(h, all) }
+        fn text(&self, h: &str) -> Result<String, String> { self.inner.text(h) }
+        fn perform(&self, h: &str, a: &DAction) -> Result<(), String> { self.inner.perform(h, a) }
+        fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> { self.inner.wait(h, c, t) }
+        fn settle(&self, h: &str, t: Duration) { self.inner.settle(h, t) }
+        fn fingerprint(&self, h: &str) -> Result<String, String> { self.inner.fingerprint(h) }
+        fn page_host(&self, _: &str) -> Option<String> { Some("bank.example".into()) }
+        fn input_kind(&self, _: &str, key: Option<&str>) -> InputKind {
+            if key.is_none() { InputKind::Password } else { InputKind::Normal }
+        }
+    }
+    let drv = Arc::new(ActivePwFake { inner: Fake::new() });
+    let d2 = drv.clone();
+    let e = Engine::new(
+        Config::default(),
+        Drivers { web: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))), desktop: None, isolate: None, user: None },
+    );
+    let id = e.register(TargetInfo { kind: Kind::Tab, handle: "h1".into(), title: "Bank".into(), app: "https://bank.example".into() });
+    let s = Session::new(e.clone(), Arc::new(NoOut));
+    // Typing with `into: None` (activeElement) into a focused password field must fail closed without a grant.
+    let res = e.call(&s, "act", &json!({"target_id": id, "steps": [{"op": "type", "text": "hunter2"}]}));
+    assert!(res.is_error && res.first_text().contains("entering a password"), "{}", res.first_text());
+}
+
+#[test]
+fn net_fetch_blocks_cross_origin_redirect_and_grants_per_method() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct NetFake {
+        inner: Arc<Fake>,
+        redirect_to: Mutex<Option<String>>,
+    }
+    impl Driver for NetFake {
+        fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.inner.list(f) }
+        fn close(&self, h: &str) -> Result<(), String> { self.inner.close(h) }
+        fn snapshot(&self, h: &str, all: bool) -> Result<RawSnapshot, String> { self.inner.snapshot(h, all) }
+        fn text(&self, h: &str) -> Result<String, String> { self.inner.text(h) }
+        fn perform(&self, h: &str, a: &DAction) -> Result<(), String> { self.inner.perform(h, a) }
+        fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> { self.inner.wait(h, c, t) }
+        fn settle(&self, h: &str, t: Duration) { self.inner.settle(h, t) }
+        fn fingerprint(&self, h: &str) -> Result<String, String> { self.inner.fingerprint(h) }
+        fn page_host(&self, _: &str) -> Option<String> { Some("api.example".into()) }
+        fn net_fetch(&self, _: &str, url: &str, method: &str, _: &str, _: &str) -> Result<(String, String), String> {
+            let final_url = self.redirect_to.lock().unwrap().clone().unwrap_or_else(|| url.to_string());
+            Ok((final_url, format!("{method} ok")))
+        }
+    }
+    struct AutoYes {
+        count: AtomicUsize,
+        sess: Mutex<Option<Arc<Session>>>,
+    }
+    impl crate::session::Outbox for AutoYes {
+        fn send(&self, msg: Value) {
+            if msg.get("method").and_then(Value::as_str) == Some("elicitation/create") {
+                self.count.fetch_add(1, Ordering::SeqCst);
+                let id = msg["id"].clone();
+                if let Some(s) = self.sess.lock().unwrap().as_ref().cloned() {
+                    let rep = json!({"jsonrpc": "2.0", "id": id, "result": {"action": "accept", "content": {"confirm": true}}});
+                    std::thread::spawn(move || s.handle_text(&rep.to_string()));
+                }
+            }
+        }
+    }
+
+    let drv = Arc::new(NetFake { inner: Fake::new(), redirect_to: Mutex::new(None) });
+    let d2 = drv.clone();
+    let e = Engine::new(
+        Config { auth_grant_secs: 600, ..Default::default() },
+        Drivers { web: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))), desktop: None, isolate: None, user: None },
+    );
+    let id = e.register(TargetInfo { kind: Kind::Tab, handle: "h1".into(), title: "API".into(), app: "https://api.example".into() });
+    let out = Arc::new(AutoYes { count: AtomicUsize::new(0), sess: Mutex::new(None) });
+    let s = Session::new(e.clone(), out.clone());
+    *out.sess.lock().unwrap() = Some(s.clone());
+    s.handle_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"elicitation":{}}}}"#);
+
+    // HEAD is read-only -> zero elicitation prompts.
+    let head = e.call(&s, "net", &json!({"target_id": id, "action": "fetch", "url": "https://api.example/ping", "method": "HEAD"}));
+    assert!(!head.is_error, "{}", head.first_text());
+    assert_eq!(out.count.load(Ordering::SeqCst), 0);
+
+    // First POST prompts once; second POST to same host reuses grant; DELETE must prompt separately.
+    let p1 = e.call(&s, "net", &json!({"target_id": id, "action": "fetch", "url": "https://api.example/a", "method": "POST"}));
+    assert!(!p1.is_error, "{}", p1.first_text());
+    assert_eq!(out.count.load(Ordering::SeqCst), 1);
+    let p2 = e.call(&s, "net", &json!({"target_id": id, "action": "fetch", "url": "https://api.example/b", "method": "POST"}));
+    assert!(!p2.is_error, "{}", p2.first_text());
+    assert_eq!(out.count.load(Ordering::SeqCst), 1);
+    let del = e.call(&s, "net", &json!({"target_id": id, "action": "fetch", "url": "https://api.example/a", "method": "DELETE"}));
+    assert!(!del.is_error, "{}", del.first_text());
+    assert_eq!(out.count.load(Ordering::SeqCst), 2, "POST grant must never unlock DELETE");
+
+    // Redirect to a disallowed host must be rejected before returning the response body.
+    *drv.redirect_to.lock().unwrap() = Some("https://evil.example/steal".into());
+    let redir = e.call(&s, "net", &json!({"target_id": id, "action": "fetch", "url": "https://api.example/redir"}));
+    assert!(redir.is_error && redir.first_text().contains("redirected to disallowed host"), "{}", redir.first_text());
+}
+
+#[test]
+fn upload_grant_is_scoped_to_parent_dir_and_blocks_protected_dirs() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct UpFake {
+        inner: Arc<Fake>,
+    }
+    impl Driver for UpFake {
+        fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.inner.list(f) }
+        fn close(&self, h: &str) -> Result<(), String> { self.inner.close(h) }
+        fn snapshot(&self, h: &str, all: bool) -> Result<RawSnapshot, String> { self.inner.snapshot(h, all) }
+        fn text(&self, h: &str) -> Result<String, String> { self.inner.text(h) }
+        fn perform(&self, h: &str, a: &DAction) -> Result<(), String> { self.inner.perform(h, a) }
+        fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> { self.inner.wait(h, c, t) }
+        fn settle(&self, h: &str, t: Duration) { self.inner.settle(h, t) }
+        fn fingerprint(&self, h: &str) -> Result<String, String> { self.inner.fingerprint(h) }
+        fn page_host(&self, _: &str) -> Option<String> { Some("upload.example".into()) }
+        fn input_kind(&self, _: &str, key: Option<&str>) -> InputKind {
+            if key == Some("f") { InputKind::File } else { InputKind::Normal }
+        }
+    }
+    struct AutoYes {
+        count: AtomicUsize,
+        sess: Mutex<Option<Arc<Session>>>,
+    }
+    impl crate::session::Outbox for AutoYes {
+        fn send(&self, msg: Value) {
+            if msg.get("method").and_then(Value::as_str) == Some("elicitation/create") {
+                self.count.fetch_add(1, Ordering::SeqCst);
+                let id = msg["id"].clone();
+                if let Some(s) = self.sess.lock().unwrap().as_ref().cloned() {
+                    let rep = json!({"jsonrpc": "2.0", "id": id, "result": {"action": "accept", "content": {"confirm": true}}});
+                    std::thread::spawn(move || s.handle_text(&rep.to_string()));
+                }
+            }
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("cua-upload-scope-{}", std::process::id()));
+    let dir_a = root.join("dir_a");
+    let dir_b = root.join("dir_b");
+    let ssh_dir = root.join(".ssh");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    let f1 = dir_a.join("one.txt");
+    let f2 = dir_a.join("two.txt");
+    let f3 = dir_b.join("three.txt");
+    let f_ssh = ssh_dir.join("id_ed25519");
+    std::fs::write(&f1, "1").unwrap();
+    std::fs::write(&f2, "2").unwrap();
+    std::fs::write(&f3, "3").unwrap();
+    std::fs::write(&f_ssh, "secret").unwrap();
+
+    // Protected `.ssh` directory is unconditionally rejected before elicitation.
+    assert!(crate::web::parse_upload_paths(f_ssh.to_str().unwrap()).is_err());
+
+    let inner = Fake::new();
+    *inner.els.lock().unwrap() = vec![FakeEl { key: "f", role: Role::Input, name: "Upload".into(), value: None, checked: false }];
+    let drv = Arc::new(UpFake { inner });
+    let d2 = drv.clone();
+    let e = Engine::new(
+        Config { auth_grant_secs: 600, ..Default::default() },
+        Drivers { web: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))), desktop: None, isolate: None, user: None },
+    );
+    let id = e.register(TargetInfo { kind: Kind::Tab, handle: "h1".into(), title: "Up".into(), app: "https://upload.example".into() });
+    let out = Arc::new(AutoYes { count: AtomicUsize::new(0), sess: Mutex::new(None) });
+    let s = Session::new(e.clone(), out.clone());
+    *out.sess.lock().unwrap() = Some(s.clone());
+    s.handle_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"elicitation":{}}}}"#);
+
+    let r1 = e.call(&s, "act", &json!({"target_id": id, "steps": [{"op": "type", "name": "Upload", "text": f1.to_str().unwrap()}]}));
+    assert!(!r1.is_error, "{}", r1.first_text());
+    assert_eq!(out.count.load(Ordering::SeqCst), 1);
+
+    // Second file in the SAME parent dir reuses grant (still 1 prompt).
+    let r2 = e.call(&s, "act", &json!({"target_id": id, "steps": [{"op": "type", "name": "Upload", "text": f2.to_str().unwrap()}]}));
+    assert!(!r2.is_error, "{}", r2.first_text());
+    assert_eq!(out.count.load(Ordering::SeqCst), 1);
+
+    // File in a DIFFERENT parent dir must prompt again!
+    let r3 = e.call(&s, "act", &json!({"target_id": id, "steps": [{"op": "type", "name": "Upload", "text": f3.to_str().unwrap()}]}));
+    assert!(!r3.is_error, "{}", r3.first_text());
+    assert_eq!(out.count.load(Ordering::SeqCst), 2);
+
+    let _ = std::fs::remove_dir_all(&root);
 }

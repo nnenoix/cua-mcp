@@ -722,7 +722,7 @@ async function dispatch(m, p) {
             if (body && method !== 'GET' && method !== 'HEAD') init.body = body;
             const r = await fetch(url, init);
             const t = await r.text();
-            return { status: r.status, type: r.headers.get('content-type') || '', body: t.slice(0, 20000), len: t.length };
+            return { status: r.status, url: r.url || url, type: r.headers.get('content-type') || '', body: t.slice(0, 20000), len: t.length };
           } catch (e) {
             return { __cua_err: String(e && e.message ? e.message : e) };
           }

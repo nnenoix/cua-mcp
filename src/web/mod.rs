@@ -1656,6 +1656,19 @@ pub(crate) fn parse_upload_paths(raw: &str) -> Result<Vec<String>, String> {
         {
             return Err("refused to upload a file inside cua-mcp's own data directory".into());
         }
+        let lower = s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase();
+        const BLOCKED_SEGMENTS: &[&str] = &[
+            r"\.ssh\",
+            r"\.aws\",
+            r"\.gnupg\",
+            r"\.kube\",
+            r"\google\chrome\user data\",
+            r"\microsoft\edge\user data\",
+            r"\bravesoftware\brave-browser\user data\",
+        ];
+        if BLOCKED_SEGMENTS.iter().any(|seg| lower.contains(seg)) {
+            return Err(format!("refused to upload a file from a protected credential/browser-profile directory: {c}"));
+        }
         // Strip Windows extended-length `\\?\` prefix so Chrome accepts the path cleanly.
         out.push(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
     }
@@ -2458,7 +2471,7 @@ impl Driver for WebDriver {
         Ok((url, shown))
     }
 
-    fn net_fetch(&self, handle: &str, url: &str, method: &str, headers: &str, body: &str) -> Result<String, String> {
+    fn net_fetch(&self, handle: &str, url: &str, method: &str, headers: &str, body: &str) -> Result<(String, String), String> {
         let hdrs: Value = if headers.trim().is_empty() {
             json!({})
         } else {
@@ -2467,20 +2480,22 @@ impl Driver for WebDriver {
         let body_val = if body.is_empty() || method == "GET" || method == "HEAD" { Value::Null } else { Value::from(body) };
         let init = json!({"method": method, "headers": hdrs, "credentials": "include", "body": body_val});
         let expr = format!(
-            "(async () => {{ const r = await fetch({}, {}); const t = await r.text(); return {{status: r.status, type: r.headers.get('content-type') || '', body: t.slice(0, 20000), len: t.length}}; }})()",
+            "(async () => {{ const r = await fetch({}, {}); const t = await r.text(); return {{status: r.status, url: r.url || '', type: r.headers.get('content-type') || '', body: t.slice(0, 20000), len: t.length}}; }})()",
             js_str(url),
             init
         );
         let v = self.eval(handle, &expr, true, Duration::from_secs(60))?;
-        Ok(format!(
+        let final_url = v["url"].as_str().filter(|u| !u.is_empty()).unwrap_or(url).to_string();
+        let shown = format!(
             "{} {} -> {} {}\n{}{}",
             method,
-            url,
+            final_url,
             v["status"],
             v["type"].as_str().unwrap_or(""),
             v["body"].as_str().unwrap_or(""),
             if v["len"].as_u64().unwrap_or(0) > 20_000 { "\n(body clipped at 20000 chars)" } else { "" }
-        ))
+        );
+        Ok((final_url, shown))
     }
 
     fn page_host(&self, handle: &str) -> Option<String> {
@@ -2520,32 +2535,46 @@ impl Driver for WebDriver {
         self.page_state(handle).ok().is_some_and(|ps| ps.data.lock().unwrap().file_chooser.is_some())
     }
 
-    fn is_file_input(&self, handle: &str, key: &str) -> bool {
-        let check = |ik: &str| {
+    fn input_kind(&self, handle: &str, key: Option<&str>) -> crate::engine::InputKind {
+        use crate::engine::InputKind;
+        let classify = |expr: &str| {
             format!(
-                "(() => {{ const e = __cua.el({}); return !!e && e.tagName === 'INPUT' && (e.type || '').toLowerCase() === 'file'; }})()",
-                js_str(ik)
+                "(() => {{ let e = {expr}; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; if (!e) return 'normal'; if (e.tagName === 'IFRAME') return 'iframe'; const t = (e.type || '').toLowerCase(); if (e.tagName === 'INPUT' && t === 'file') return 'file'; const ac = (e.getAttribute && e.getAttribute('autocomplete') || '').toLowerCase(); if ((e.tagName === 'INPUT' && t === 'password') || ac.includes('password')) return 'password'; return 'normal'; }})()"
             )
         };
-        let res = match parse_frame_key(key) {
-            Some((fid, ik)) => self.eval_subframe(handle, fid, &check(ik), false, Duration::from_secs(3)),
-            None => self.eval(handle, &check(key), false, Duration::from_secs(3)),
+        let parse = |v: Result<Value, String>| match v.ok().and_then(|x| x.as_str().map(str::to_string)).as_deref() {
+            Some("file") => (InputKind::File, false),
+            Some("password") => (InputKind::Password, false),
+            Some("iframe") => (InputKind::Normal, true),
+            _ => (InputKind::Normal, false),
         };
-        res.ok().and_then(|v| v.as_bool()).unwrap_or(false)
-    }
-
-    fn is_password_input(&self, handle: &str, key: &str) -> bool {
-        let check = |ik: &str| {
-            format!(
-                "(() => {{ const e = __cua.el({}); if (!e) return false; const t = (e.type || '').toLowerCase(); const ac = (e.getAttribute && e.getAttribute('autocomplete') || '').toLowerCase(); return (e.tagName === 'INPUT' && t === 'password') || ac.includes('password'); }})()",
-                js_str(ik)
-            )
-        };
-        let res = match parse_frame_key(key) {
-            Some((fid, ik)) => self.eval_subframe(handle, fid, &check(ik), false, Duration::from_secs(2)),
-            None => self.eval(handle, &check(key), false, Duration::from_secs(2)),
-        };
-        res.ok().and_then(|v| v.as_bool()).unwrap_or(false)
+        match key {
+            Some(k) => {
+                let res = match parse_frame_key(k) {
+                    Some((fid, ik)) => self.eval_subframe(handle, fid, &classify(&format!("__cua.el({})", js_str(ik))), false, Duration::from_secs(2)),
+                    None => self.eval(handle, &classify(&format!("__cua.el({})", js_str(k))), false, Duration::from_secs(2)),
+                };
+                parse(res).0
+            }
+            None => {
+                let (kind, is_iframe) = parse(self.eval(handle, &classify("document.activeElement"), false, Duration::from_secs(2)));
+                if kind != InputKind::Normal || !is_iframe {
+                    return kind;
+                }
+                let fids: Vec<String> = self
+                    .page_state(handle)
+                    .ok()
+                    .map(|ps| ps.data.lock().unwrap().subframes.keys().cloned().collect())
+                    .unwrap_or_default();
+                for fid in fids {
+                    let (sk, _) = parse(self.eval_subframe(handle, &fid, &classify("document.activeElement"), false, Duration::from_secs(1)));
+                    if sk != InputKind::Normal {
+                        return sk;
+                    }
+                }
+                InputKind::Normal
+            }
+        }
     }
 
     fn is_captcha_target(&self, handle: &str, at: &Pointer) -> bool {
@@ -3067,7 +3096,7 @@ impl Driver for UserBrowserDriver {
     fn net_body(&self, handle: &str, n: u64) -> Result<(String, String), String> {
         self.for_handle(handle)?.net_body(handle, n)
     }
-    fn net_fetch(&self, handle: &str, url: &str, method: &str, headers: &str, body: &str) -> Result<String, String> {
+    fn net_fetch(&self, handle: &str, url: &str, method: &str, headers: &str, body: &str) -> Result<(String, String), String> {
         self.for_handle(handle)?.net_fetch(handle, url, method, headers, body)
     }
     fn page_host(&self, handle: &str) -> Option<String> {
@@ -3111,11 +3140,8 @@ impl Driver for UserBrowserDriver {
     fn console(&self, handle: &str, id: &str) -> Result<Option<String>, String> {
         self.for_handle(handle)?.console(handle, id)
     }
-    fn is_file_input(&self, handle: &str, key: &str) -> bool {
-        self.for_handle(handle).is_ok_and(|d| d.is_file_input(handle, key))
-    }
-    fn is_password_input(&self, handle: &str, key: &str) -> bool {
-        self.for_handle(handle).is_ok_and(|d| d.is_password_input(handle, key))
+    fn input_kind(&self, handle: &str, key: Option<&str>) -> crate::engine::InputKind {
+        self.for_handle(handle).map_or(crate::engine::InputKind::Normal, |d| d.input_kind(handle, key))
     }
     fn is_captcha_target(&self, handle: &str, at: &Pointer) -> bool {
         self.for_handle(handle).is_ok_and(|d| d.is_captcha_target(handle, at))

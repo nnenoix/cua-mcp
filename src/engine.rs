@@ -323,7 +323,8 @@ pub trait Driver: Send + Sync {
     fn net_body(&self, _handle: &str, _n: u64) -> Result<(String, String), String> {
         Err("net works on browser tabs only".into())
     }
-    fn net_fetch(&self, _handle: &str, _url: &str, _method: &str, _headers: &str, _body: &str) -> Result<String, String> {
+    /// (final url after any redirect, formatted response)
+    fn net_fetch(&self, _handle: &str, _url: &str, _method: &str, _headers: &str, _body: &str) -> Result<(String, String), String> {
         Err("net works on browser tabs only".into())
     }
     fn page_host(&self, _handle: &str) -> Option<String> {
@@ -364,13 +365,9 @@ pub trait Driver: Send + Sync {
     fn console(&self, _handle: &str, _id: &str) -> Result<Option<String>, String> {
         Ok(None)
     }
-    /// True when `key` points to a browser `<input type="file">`.
-    fn is_file_input(&self, _handle: &str, _key: &str) -> bool {
-        false
-    }
-    /// True when `key` points to a password input (`<input type="password">`).
-    fn is_password_input(&self, _handle: &str, _key: &str) -> bool {
-        false
+    /// Classify the target browser input (`key = None` inspects `document.activeElement`).
+    fn input_kind(&self, _handle: &str, _key: Option<&str>) -> InputKind {
+        InputKind::Normal
     }
     /// True when `at` targets a CAPTCHA widget or CAPTCHA iframe.
     fn is_captcha_target(&self, _handle: &str, _at: &Pointer) -> bool {
@@ -516,6 +513,13 @@ impl Registry {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputKind {
+    Normal,
+    File,
+    Password,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AuthScope {
     Password,
@@ -559,6 +563,10 @@ pub struct Engine {
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Per-session, per-host, time-limited grants for password entry.
     auth_grants: Mutex<HashMap<(u64, String, AuthScope), Instant>>,
+    /// Per-session, per-host, per-parent-directory TTL grants for local file uploads.
+    upload_grants: Mutex<HashMap<(u64, String, String), Instant>>,
+    /// Per-session, per-host, per-HTTP-method TTL grants for mutating `net fetch` calls.
+    net_write_grants: Mutex<HashMap<(u64, String, String), Instant>>,
     /// Active sessions (`session_id -> client_name`), removed on `session_closed`.
     live_sessions: Mutex<HashMap<u64, String>>,
     /// Sessions granted CAPTCHA interaction for their entire lifetime (revoked automatically on `session_closed`).
@@ -715,6 +723,8 @@ impl Engine {
             leases: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             auth_grants: Mutex::new(HashMap::new()),
+            upload_grants: Mutex::new(HashMap::new()),
+            net_write_grants: Mutex::new(HashMap::new()),
             live_sessions: Mutex::new(HashMap::new()),
             captcha_sessions: Mutex::new(std::collections::HashSet::new()),
             data_dir: crate::config::data_dir(),
@@ -760,6 +770,8 @@ impl Engine {
             leases: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
             auth_grants: Mutex::new(HashMap::new()),
+            upload_grants: Mutex::new(HashMap::new()),
+            net_write_grants: Mutex::new(HashMap::new()),
             live_sessions: Mutex::new(HashMap::new()),
             captcha_sessions: Mutex::new(std::collections::HashSet::new()),
             data_dir: crate::config::data_dir(),
@@ -1159,6 +1171,8 @@ impl Engine {
         self.err_cursors.lock().unwrap().retain(|(s, _), _| *s != session);
         self.dl_cursors.lock().unwrap().retain(|(s, _), _| *s != session);
         self.auth_grants.lock().unwrap().retain(|(s, _, _), _| *s != session);
+        self.upload_grants.lock().unwrap().retain(|(s, _, _), _| *s != session);
+        self.net_write_grants.lock().unwrap().retain(|(s, _, _), _| *s != session);
         self.live_sessions.lock().unwrap().remove(&session);
         self.captcha_sessions.lock().unwrap().remove(&session);
         self.skills.session_closed(session);
@@ -1261,6 +1275,16 @@ impl Engine {
             cache.0 = mtime;
         }
         crate::config::host_in_allowlist(host, &cache.1)
+    }
+
+    fn password_already_allowed(&self, elicit: Option<&Session>, host: &str) -> bool {
+        if is_local_host(host) || self.auth_host_allowed(host) {
+            return true;
+        }
+        let Some(sess) = elicit else { return false };
+        let key = (sess.id, host.trim().to_ascii_lowercase(), AuthScope::Password);
+        let now = Instant::now();
+        self.auth_grants.lock().unwrap().get(&key).is_some_and(|exp| *exp > now)
     }
 
     /// Enforce user confirmation for password entry (per-site, allowlist or TTL grant) and CAPTCHA
@@ -2653,43 +2677,68 @@ impl Engine {
         {
             return Err(format!("refused focus-risking action on your desktop while {why}; use an isolated target or vfocus instead"));
         }
-        // Uploading local files through <input type="file">, an intercepted file chooser, or
-        // paste_file/drop_file requires strict path validation and explicit user confirmation via
-        // MCP elicitation (fail-closed).
-        let upload_files: Option<Vec<String>> = match &action {
-            DAction::InjectFile { files, .. } => Some(files.clone()),
-            DAction::Type { into: Some(key), text, .. }
-                if matches!(info.kind, Kind::Tab | Kind::User | Kind::AppCdp)
-                    && (d.is_file_input(h, key) || d.has_file_chooser(h)) =>
-            {
-                Some(crate::web::parse_upload_paths(text)?)
-            }
-            DAction::Type { into: None, text, .. }
-                if matches!(info.kind, Kind::Tab | Kind::User | Kind::AppCdp) && d.has_file_chooser(h) =>
-            {
-                Some(crate::web::parse_upload_paths(text)?)
-            }
-            _ => None,
-        };
-        if let Some(files) = upload_files {
-            let host = d.page_host(h).unwrap_or_else(|| info.app.clone());
-            let msg = format!("Allow uploading {} to {host}?", files.join(", "));
-            let Some(sess) = elicit else {
-                return Err(format!("file upload blocked: no active session to confirm upload to {host}"));
-            };
-            match sess.elicit_confirm(&msg, Duration::from_secs(120)) {
-                Ok(true) => {}
-                Ok(false) => return Err(format!("the user declined uploading to {host}")),
-                Err(e) => return Err(format!("file upload blocked: {e}")),
-            }
-        }
-        // Per-site, time-limited user confirmation for password entry and CAPTCHA interaction.
+        // Single-roundtrip classification for file uploads and password inputs (including `into: None`
+        // activeElement), plus CAPTCHA confirmation.
         let mut captcha_action = false;
         if matches!(info.kind, Kind::Tab | Kind::User | Kind::AppCdp) {
             let host = d.page_host(h).unwrap_or_default();
-            if let DAction::Type { into: Some(key), .. } = &action
-                && d.is_password_input(h, key)
-            {
+            let mut upload_files: Option<Vec<String>> = None;
+            let mut is_pw = false;
+            match &action {
+                DAction::InjectFile { files, .. } => upload_files = Some(files.clone()),
+                DAction::Type { into, text, .. } => {
+                    if d.has_file_chooser(h) {
+                        upload_files = Some(crate::web::parse_upload_paths(text)?);
+                    } else if into.is_some() || !self.password_already_allowed(elicit, &host) {
+                        match d.input_kind(h, into.as_deref()) {
+                            InputKind::File => upload_files = Some(crate::web::parse_upload_paths(text)?),
+                            InputKind::Password => is_pw = true,
+                            InputKind::Normal => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(files) = upload_files {
+                let host_label = if host.trim().is_empty() { info.app.clone() } else { host.clone() };
+                let host_key = host_label.trim().to_ascii_lowercase();
+                let Some(sess) = elicit else {
+                    return Err(format!("file upload blocked: no active session to confirm upload to {host_label}"));
+                };
+                let dirs: Vec<String> = files
+                    .iter()
+                    .map(|f| {
+                        std::path::Path::new(f)
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                let now = Instant::now();
+                let all_granted = {
+                    let mut g = self.upload_grants.lock().unwrap();
+                    g.retain(|_, exp| *exp > now);
+                    !dirs.is_empty() && dirs.iter().all(|dir| g.get(&(sess.id, host_key.clone(), dir.clone())).is_some_and(|exp| *exp > now))
+                };
+                if !all_granted {
+                    let msg = format!("Allow uploading {} to {host_label}?", files.join(", "));
+                    match sess.elicit_confirm(&msg, Duration::from_secs(120)) {
+                        Ok(true) => {
+                            let ttl = self.cfg.auth_grant_secs;
+                            if ttl > 0 {
+                                let exp = Instant::now() + Duration::from_secs(ttl);
+                                let mut g = self.upload_grants.lock().unwrap();
+                                for dir in dirs {
+                                    g.insert((sess.id, host_key.clone(), dir), exp);
+                                }
+                            }
+                        }
+                        Ok(false) => return Err(format!("the user declined uploading to {host_label}")),
+                        Err(e) => return Err(format!("file upload blocked: {e}")),
+                    }
+                }
+            }
+            if is_pw {
                 self.require_auth_grant(elicit, &host, AuthScope::Password)?;
             }
             let captcha_at = match &action {
@@ -2871,18 +2920,37 @@ impl Engine {
                 }
                 let body = arg_str(args, "body").unwrap_or("");
                 let headers = arg_str(args, "headers").unwrap_or("");
-                if method != "GET" {
-                    let msg = format!(
-                        "Allow the agent to send {method} {url}{}?",
-                        if body.is_empty() { String::new() } else { format!(" with a {}-byte body", body.len()) }
-                    );
-                    match sess.elicit_confirm(&msg, Duration::from_secs(120)) {
-                        Ok(true) => {}
-                        Ok(false) => return Err(format!("the user declined {method} {url}")),
-                        Err(e) => return Err(format!("{method} not sent: {e}")),
+                if !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+                    let gkey = (sess.id, host.clone(), method.clone());
+                    let now = Instant::now();
+                    let granted = {
+                        let mut g = self.net_write_grants.lock().unwrap();
+                        g.retain(|_, exp| *exp > now);
+                        g.get(&gkey).is_some_and(|exp| *exp > now)
+                    };
+                    if !granted {
+                        let msg = format!(
+                            "Allow the agent to send {method} {url}{}?",
+                            if body.is_empty() { String::new() } else { format!(" with a {}-byte body", body.len()) }
+                        );
+                        match sess.elicit_confirm(&msg, Duration::from_secs(120)) {
+                            Ok(true) => {
+                                let ttl = self.cfg.auth_grant_secs;
+                                if ttl > 0 {
+                                    self.net_write_grants.lock().unwrap().insert(gkey, Instant::now() + Duration::from_secs(ttl));
+                                }
+                            }
+                            Ok(false) => return Err(format!("the user declined {method} {url}")),
+                            Err(e) => return Err(format!("{method} not sent: {e}")),
+                        }
                     }
                 }
-                Ok(ToolOutput::text(d.net_fetch(&info.handle, url, &method, headers, body)?))
+                let (final_url, resp) = d.net_fetch(&info.handle, url, &method, headers, body)?;
+                let final_host = crate::net::host_of(&final_url).ok_or("fetch redirected to an invalid URL")?;
+                if !self.cfg.host_allowed(&final_host, tab_host.as_deref()) {
+                    return Err(format!("fetch redirected to disallowed host {final_host} (not in net_allowlist)"));
+                }
+                Ok(ToolOutput::text(resp))
             }
             other => Err(format!("unknown net action '{other}'")),
         }

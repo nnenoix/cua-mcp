@@ -264,7 +264,12 @@ impl Session {
         }
         let first_text = out.first_text();
         let first_line = first_text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-        let summary = crate::model::clip(first_line, 140);
+        let summary = sanitize_summary(&name, action, &args, first_line);
+        let err_text = if out.is_error {
+            crate::model::clip(&redact_url_queries(first_text), 240)
+        } else {
+            String::new()
+        };
         let captcha_line = first_text
             .lines()
             .find(|l| l.starts_with("captcha:") || l.starts_with("captcha grid") || l.starts_with("captcha challenge"))
@@ -278,7 +283,7 @@ impl Session {
         };
         let steps_part = compact_steps_label(&args);
         let extra = if out.is_error {
-            format!(" | err: {}", crate::model::clip(first_text, 200))
+            format!(" | err: {}", crate::model::clip(&err_text, 200))
         } else if let Some(ref cap) = captcha_line {
             format!(" | {summary} | {cap}")
         } else if !summary.is_empty() {
@@ -317,7 +322,7 @@ impl Session {
             trace["captcha"] = Value::from(cap);
         }
         if out.is_error {
-            trace["error"] = Value::from(crate::model::clip(first_text, 240));
+            trace["error"] = Value::from(err_text);
         }
         crate::log::trace_json(&trace);
         self.out.send(protocol::ok(&id, out.to_json()));
@@ -386,6 +391,41 @@ impl ToolOutput {
 
 fn strip_query(url: &str) -> &str {
     url.split(['?', '#']).next().unwrap_or(url)
+}
+
+/// Strip `?query` and `#fragment` from any `http://`/`https://` URLs embedded in log text.
+fn redact_url_queries(s: &str) -> String {
+    if !s.contains("http://") && !s.contains("https://") {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find("http://").into_iter().chain(rest.find("https://")).min() {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        let end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
+            .unwrap_or(after.len());
+        out.push_str(strip_query(&after[..end]));
+        rest = &after[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Privacy-safe summary line for logs: redacts response bodies from `net get`/`fetch`,
+/// `observe mode=text`, and `act` batches reading clipboard/page values, and strips URL query strings.
+fn sanitize_summary(tool: &str, action: Option<&str>, args: &Value, first_line: &str) -> String {
+    let sensitive_net = tool == "net" && matches!(action, Some("get" | "fetch"));
+    let sensitive_obs = tool == "observe" && action == Some("text");
+    let sensitive_act = tool == "act"
+        && args.get("steps").and_then(Value::as_array).is_some_and(|steps| {
+            steps.iter().any(|s| matches!(s.get("op").and_then(Value::as_str), Some("clipboard" | "read")))
+        });
+    if sensitive_net || sensitive_obs || sensitive_act {
+        return "(redacted)".into();
+    }
+    crate::model::clip(&redact_url_queries(first_line), 140)
 }
 
 fn panic_payload(p: &(dyn std::any::Any + Send)) -> String {
@@ -590,5 +630,21 @@ mod tests {
         assert!(!dumped_net.contains("api_key"), "query leaked: {dumped_net}");
         assert_eq!(clean_net["url"], json!("https://api.example.com/v1/me"));
         assert_eq!(clean_net["body_len"], json!(22));
+
+        // Output summary / error URL query and sensitive-tool redaction.
+        assert_eq!(
+            redact_url_queries("u3 rev 2 \"Auth\" https://app.example/cb?code=SECRET#hash ok"),
+            "u3 rev 2 \"Auth\" https://app.example/cb ok"
+        );
+        assert_eq!(sanitize_summary("net", Some("fetch"), &net_args, "POST -> 200 {\"token\":\"abc\"}"), "(redacted)");
+        assert_eq!(sanitize_summary("observe", Some("text"), &json!({"mode": "text"}), "private page text"), "(redacted)");
+        assert_eq!(
+            sanitize_summary("act", None, &json!({"steps": [{"op": "clipboard"}]}), "secret-clip"),
+            "(redacted)"
+        );
+        assert_eq!(
+            sanitize_summary("observe", None, &json!({}), "u1 rev 1 \"Home\" https://site.test/x?k=9"),
+            "u1 rev 1 \"Home\" https://site.test/x"
+        );
     }
 }

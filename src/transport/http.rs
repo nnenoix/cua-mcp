@@ -19,6 +19,9 @@ use crate::session::{Outbox, Session};
 
 const MAX_HEADERS: usize = 64 << 10;
 const MAX_BODY: usize = 4 << 20;
+const MAX_CONNS: usize = 16;
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(15);
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(120);
 
 pub fn token_path() -> std::path::PathBuf {
     crate::config::data_dir().join("http-token")
@@ -73,6 +76,8 @@ pub struct Server {
     sessions: Mutex<HashMap<String, Arc<HttpSession>>>,
     /// Requests read and not yet answered.
     in_flight: AtomicUsize,
+    /// Open TCP connections (bounded to prevent local thread/socket exhaustion).
+    active_conns: AtomicUsize,
 }
 
 /// Listen on 127.0.0.1:`port` on a thread of its own; None when HTTP cannot start.
@@ -253,14 +258,34 @@ fn respond(w: &mut TcpStream, status: &str, ctype: &str, extra: &[(&str, String)
 
 impl Server {
     fn new(engine: Arc<Engine>, state: Arc<MasterState>, port: u16, token: String) -> Server {
-        Server { engine, state, port, token, sessions: Mutex::new(HashMap::new()), in_flight: AtomicUsize::new(0) }
+        Server {
+            engine,
+            state,
+            port,
+            token,
+            sessions: Mutex::new(HashMap::new()),
+            in_flight: AtomicUsize::new(0),
+            active_conns: AtomicUsize::new(0),
+        }
     }
 
     fn accept(self: Arc<Self>, listener: TcpListener) {
         for conn in listener.incoming() {
-            let Ok(stream) = conn else { continue };
+            let Ok(mut stream) = conn else { continue };
+            let prev = self.active_conns.fetch_add(1, Ordering::SeqCst);
+            if prev >= MAX_CONNS {
+                self.active_conns.fetch_sub(1, Ordering::SeqCst);
+                let _ = respond(&mut stream, "503 Service Unavailable", "text/plain", &[], b"too many concurrent HTTP connections");
+                continue;
+            }
             let s = self.clone();
-            let _ = std::thread::Builder::new().name("http-conn".into()).spawn(move || s.connection(stream));
+            if std::thread::Builder::new()
+                .name("http-conn".into())
+                .spawn(move || s.connection(stream))
+                .is_err()
+            {
+                self.active_conns.fetch_sub(1, Ordering::SeqCst);
+            }
         }
     }
 
@@ -271,7 +296,10 @@ impl Server {
     }
 
     fn connection(self: Arc<Self>, stream: TcpStream) {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+        let _conn = InFlight::enter(&self.active_conns);
+        // `accept()` already incremented `active_conns` before spawning; compensate so net count is +1.
+        self.active_conns.fetch_sub(1, Ordering::SeqCst);
+        let _ = stream.set_read_timeout(Some(HEADER_READ_TIMEOUT));
         let Ok(mut w) = stream.try_clone() else { return };
         let mut r = BufReader::new(stream);
         loop {
@@ -283,6 +311,7 @@ impl Server {
                     return;
                 }
             };
+            let _ = r.get_ref().set_read_timeout(Some(IDLE_READ_TIMEOUT));
             *self.state.last_activity.lock().unwrap() = Instant::now();
             // A client that asked to close waits for the end of the stream, not for a timeout.
             let close = req.header("connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));

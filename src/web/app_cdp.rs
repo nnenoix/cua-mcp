@@ -319,7 +319,7 @@ impl Driver for AppCdpDriver {
         self.drv_for(port)?.net_body(tid, n)
     }
 
-    fn net_fetch(&self, handle: &str, url: &str, method: &str, headers: &str, body: &str) -> Result<String, String> {
+    fn net_fetch(&self, handle: &str, url: &str, method: &str, headers: &str, body: &str) -> Result<(String, String), String> {
         let (port, tid) = Self::split(handle)?;
         self.drv_for(port)?.net_fetch(tid, url, method, headers, body)
     }
@@ -369,18 +369,11 @@ impl Driver for AppCdpDriver {
         self.drv_for(port)?.console(tid, id)
     }
 
-    fn is_file_input(&self, handle: &str, key: &str) -> bool {
+    fn input_kind(&self, handle: &str, key: Option<&str>) -> crate::engine::InputKind {
         Self::split(handle)
             .ok()
-            .and_then(|(port, tid)| self.drv_for(port).ok().map(|d| d.is_file_input(tid, key)))
-            .unwrap_or(false)
-    }
-
-    fn is_password_input(&self, handle: &str, key: &str) -> bool {
-        Self::split(handle)
-            .ok()
-            .and_then(|(port, tid)| self.drv_for(port).ok().map(|d| d.is_password_input(tid, key)))
-            .unwrap_or(false)
+            .and_then(|(port, tid)| self.drv_for(port).ok().map(|d| d.input_kind(tid, key)))
+            .unwrap_or(crate::engine::InputKind::Normal)
     }
 
     fn is_captcha_target(&self, handle: &str, at: &crate::engine::Pointer) -> bool {

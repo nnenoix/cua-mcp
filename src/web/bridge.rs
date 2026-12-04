@@ -841,7 +841,7 @@ impl Driver for BridgeDriver {
         Err("response bodies of past requests are not exposed by MV3 without chrome.debugger; use `net action=fetch` to fetch the URL with the tab's cookies".into())
     }
 
-    fn net_fetch(&self, handle: &str, url: &str, method: &str, headers: &str, body: &str) -> Result<String, String> {
+    fn net_fetch(&self, handle: &str, url: &str, method: &str, headers: &str, body: &str) -> Result<(String, String), String> {
         let hdrs: Value = if headers.trim().is_empty() {
             json!({})
         } else {
@@ -854,15 +854,17 @@ impl Driver for BridgeDriver {
             return Err(err.to_string());
         }
         let status = v["status"].as_u64().ok_or("fetch failed without an HTTP status")?;
-        Ok(format!(
+        let final_url = v["url"].as_str().filter(|u| !u.is_empty()).unwrap_or(url).to_string();
+        let shown = format!(
             "{} {} -> {} {}\n{}{}",
             method,
-            url,
+            final_url,
             status,
             v["type"].as_str().unwrap_or(""),
             v["body"].as_str().unwrap_or(""),
             if v["len"].as_u64().unwrap_or(0) > 20_000 { "\n(body clipped at 20000 chars)" } else { "" }
-        ))
+        );
+        Ok((final_url, shown))
     }
 
     fn page_host(&self, handle: &str) -> Option<String> {
