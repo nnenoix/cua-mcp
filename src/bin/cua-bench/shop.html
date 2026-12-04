@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Shop · Sign in</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; background: #f6f7f9; color: #222; }
+  header { display: flex; gap: 16px; align-items: center; padding: 12px 24px; background: #fff; border-bottom: 1px solid #ddd; position: sticky; top: 0; }
+  header .grow { flex: 1; }
+  main { max-width: 860px; margin: 24px auto; padding: 0 16px; }
+  .card { background: #fff; border: 1px solid #ddd; border-radius: 8px; padding: 16px; margin-bottom: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 12px; }
+  label { display: block; margin: 8px 0 4px; }
+  input[type=text], input[type=email], input[type=password], select { width: 100%; padding: 8px; box-sizing: border-box; }
+  button { padding: 8px 14px; cursor: pointer; }
+  .hidden { display: none; }
+  #cookie { position: fixed; bottom: 0; left: 0; right: 0; background: #333; color: #fff; padding: 8px 24px; display: flex; gap: 12px; align-items: center; }
+  #backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: flex; align-items: center; justify-content: center; }
+  .pill { cursor: pointer; display: inline-block; padding: 4px 10px; border-radius: 12px; background: #e8eefc; margin-right: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <strong>Shop</strong>
+  <span class="grow"></span>
+  <a href="#help" id="help">Help</a>
+  <button id="cartBtn" class="hidden">Cart (0)</button>
+</header>
+<main id="app"></main>
+<div id="cookie">We use cookies. <button id="cookieOk">Accept</button></div>
+<script>
+const state = { user: null, cart: [], products: [], sort: 'name', q: '' };
+const app = document.getElementById('app');
+const cartBtn = document.getElementById('cartBtn');
+document.getElementById('cookieOk').onclick = () => document.getElementById('cookie').remove();
+document.getElementById('help').onclick = (e) => {
+  e.preventDefault();
+  if (confirm('Open the help center?')) {
+    const h = document.createElement('div');
+    h.className = 'card';
+    h.id = 'helpcard';
+    h.textContent = 'Help center: write to help@shop.test';
+    app.prepend(h);
+  }
+};
+cartBtn.onclick = () => showCart();
+
+function login() {
+  document.title = 'Shop · Sign in';
+  app.innerHTML = `
+    <div class="card">
+      <h2>Sign in</h2>
+      <label for="email">Email</label><input id="email" type="email" placeholder="you@example.com">
+      <label for="pw">Password</label><input id="pw" type="password">
+      <label><input id="remember" type="checkbox"> Remember me</label>
+      <p><button id="signin">Sign in</button> <span id="err" style="color:#b00"></span></p>
+    </div>`;
+  document.getElementById('signin').onclick = () => {
+    const e = document.getElementById('email').value, p = document.getElementById('pw').value;
+    if (!e.includes('@') || p.length < 4) { document.getElementById('err').textContent = 'Wrong email or password'; return; }
+    state.user = e;
+    app.innerHTML = '<div class="card">Loading…</div>';
+    setTimeout(products, 300);
+  };
+}
+
+async function load() {
+  const r = await fetch('/api/products?q=' + encodeURIComponent(state.q));
+  state.products = await r.json();
+}
+
+async function products() {
+  document.title = 'Shop · Products';
+  cartBtn.classList.remove('hidden');
+  await load();
+  render();
+}
+
+function render() {
+  const list = [...state.products].sort((a, b) => state.sort === 'price' ? a.price - b.price : a.name.localeCompare(b.name));
+  app.innerHTML = `
+    <div class="card">
+      <h2>Products</h2>
+      <p>Signed in as ${state.user}</p>
+      <label for="q">Search</label><input id="q" type="text" value="${state.q}" placeholder="Search products">
+      <label for="sort">Sort by</label>
+      <select id="sort"><option value="name">Name</option><option value="price">Price: low to high</option></select>
+      <p><span class="pill" data-tag="lamps">Lamps</span><span class="pill" data-tag="chairs">Chairs</span></p>
+    </div>
+    <div class="grid">${list.map(p => `
+      <div class="card"><h3>${p.name}</h3><p>$${p.price}</p>
+      <button aria-label="Add ${p.name} to cart" data-id="${p.id}">Add to cart</button></div>`).join('')}
+      ${list.length ? '' : '<div class="card">No products found</div>'}
+    </div>`;
+  document.getElementById('sort').value = state.sort;
+  document.getElementById('sort').onchange = (e) => { state.sort = e.target.value; render(); };
+  const q = document.getElementById('q');
+  q.onkeydown = async (e) => { if (e.key === 'Enter') { state.q = q.value; await load(); render(); } };
+  for (const b of app.querySelectorAll('button[data-id]')) b.onclick = () => {
+    state.cart.push(state.products.find(p => p.id == b.dataset.id));
+    cartBtn.textContent = `Cart (${state.cart.length})`;
+    b.textContent = 'Added'; b.disabled = true;
+  };
+  for (const s of app.querySelectorAll('.pill')) s.onclick = async () => { state.q = s.dataset.tag.slice(0, -1); await load(); render(); };
+}
+
+function showCart() {
+  document.title = 'Shop · Cart';
+  app.innerHTML = `
+    <div class="card"><h2>Cart (${state.cart.length})</h2>
+      ${state.cart.map(p => `<p>${p.name} — $${p.price}</p>`).join('')}
+      <p>Total: $${state.cart.reduce((s, p) => s + p.price, 0)}</p>
+      <button id="checkout" ${state.cart.length ? '' : 'disabled'}>Checkout</button>
+      <button id="back">Continue shopping</button>
+    </div>`;
+  document.getElementById('back').onclick = render;
+  document.getElementById('checkout').onclick = checkout;
+}
+
+function checkout() {
+  document.title = 'Shop · Checkout';
+  app.innerHTML = `
+    <div class="card"><h2>Shipping</h2>
+      <label for="name">Full name</label><input id="name" type="text">
+      <label for="addr">Address</label><input id="addr" type="text">
+      <label for="city">City</label>
+      <select id="city"><option value="">Choose…</option><option>Berlin</option><option>Paris</option><option>Madrid</option></select>
+      <fieldset><legend>Delivery</legend>
+        <label><input type="radio" name="dlv" value="post" checked> Post</label>
+        <label><input type="radio" name="dlv" value="courier"> Courier</label>
+      </fieldset>
+      <p><button id="place">Place order</button> <span id="cerr" style="color:#b00"></span></p>
+    </div>`;
+  document.getElementById('place').onclick = () => {
+    const ok = document.getElementById('name').value && document.getElementById('addr').value && document.getElementById('city').value;
+    if (!ok) { document.getElementById('cerr').textContent = 'Fill in all fields'; return; }
+    const d = document.createElement('div');
+    d.id = 'backdrop';
+    d.innerHTML = `<div class="card" role="dialog" aria-label="Confirm order" style="width:320px">
+      <p>Place the order for $${state.cart.reduce((s, p) => s + p.price, 0)}?</p>
+      <button id="confirm">Confirm</button> <button id="cancel">Cancel</button></div>`;
+    document.body.appendChild(d);
+    document.getElementById('cancel').onclick = () => d.remove();
+    document.getElementById('confirm').onclick = async () => {
+      const dlv = document.querySelector('input[name=dlv]:checked').value;
+      const r = await fetch('/api/order', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: state.cart.map(p => p.id), city: document.getElementById('city').value, dlv }) });
+      const j = await r.json();
+      d.remove();
+      document.title = 'Shop · Done';
+      app.innerHTML = `<div class="card"><h2>Thank you!</h2><p>Order #${j.order} (${dlv}) is on its way.</p></div>`;
+    };
+  };
+}
+
+login();
+</script>
+</body>
+</html>

@@ -1,0 +1,8 @@
+/target/
+*.log
+*.tmp
+*.old
+*.old.*
+*.pdb
+hudshots/
+PLAN_BACKGROUND_CONTROL.md

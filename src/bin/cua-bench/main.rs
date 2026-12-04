@@ -1,0 +1,1939 @@
+//! Automatic test bench for cua-mcp: gate checks, token meter, latency, stress.
+
+mod apps;
+mod audit;
+mod detect;
+mod e2e;
+mod gpumem;
+mod hud;
+mod isolate;
+mod live;
+mod menus;
+mod site;
+mod watchdog;
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+use cua_mcp::client::{Client, Elicit};
+use serde_json::{Value, json};
+
+struct Report {
+    rows: Vec<(String, bool, String)>,
+}
+
+impl Report {
+    fn new() -> Self {
+        Report { rows: Vec::new() }
+    }
+    fn check(&mut self, name: &str, ok: bool, detail: impl Into<String>) {
+        let detail = detail.into();
+        println!("{} {name}: {detail}", if ok { "PASS" } else { "FAIL" });
+        self.rows.push((name.to_string(), ok, detail));
+    }
+    fn finish(&self) -> i32 {
+        let failed = self.rows.iter().filter(|r| !r.1).count();
+        println!("== {} checks, {} failed", self.rows.len(), failed);
+        if failed == 0 { 0 } else { 1 }
+    }
+}
+
+fn exe() -> String {
+    let me = std::env::current_exe().unwrap();
+    me.with_file_name("cua-mcp.exe").to_string_lossy().into_owned()
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port()
+}
+
+struct TestInstance {
+    envs: Vec<(&'static str, String)>,
+    dir: std::path::PathBuf,
+    port: u16,
+}
+
+impl TestInstance {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("cua-bench-{tag}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let port = free_port();
+        let envs = vec![
+            ("CUA_INSTANCE", format!("cua-bench-{tag}-{}", std::process::id())),
+            ("CUA_DATA_DIR", dir.to_string_lossy().into_owned()),
+            ("CUA_HTTP_PORT", port.to_string()),
+        ];
+        TestInstance { envs, dir, port }
+    }
+
+    fn client(&self, elicit: Elicit) -> Result<Client, String> {
+        Client::spawn(&exe(), &[], &self.envs, elicit)
+    }
+}
+
+impl Drop for TestInstance {
+    fn drop(&mut self) {
+        remove_dir_patiently(&self.dir);
+    }
+}
+
+/// Remove a bench's folder once the processes that wrote into it (a master just killed, its
+/// browser, its agent) have let go of their files: a first try right after a kill fails halfway.
+fn remove_dir_patiently(dir: &std::path::Path) {
+    let until = Instant::now() + Duration::from_secs(5);
+    while dir.exists() && std::fs::remove_dir_all(dir).is_err() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+fn status(c: &Client) -> Value {
+    c.request("cua/status", json!({}), Duration::from_secs(10)).map(|v| v["result"].clone()).unwrap_or(Value::Null)
+}
+
+fn kill_pid(pid: u32) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(h, 0);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+fn http(port: u16, method: &str, headers: &[(&str, &str)], body: &str) -> (u16, String, String) {
+    let Ok(mut s) = TcpStream::connect(("127.0.0.1", port)) else { return (0, String::new(), String::new()) };
+    let _ = s.set_read_timeout(Some(Duration::from_secs(20)));
+    let mut req = format!("{method} /mcp HTTP/1.1\r\nContent-Length: {}\r\nConnection: close\r\n", body.len());
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    req.push_str("\r\n");
+    req.push_str(body);
+    let _ = s.write_all(req.as_bytes());
+    let mut raw = Vec::new();
+    let res = s.read_to_end(&mut raw);
+    let out = String::from_utf8_lossy(&raw).into_owned();
+    if std::env::var_os("CUA_BENCH_HTTP_DEBUG").is_some() {
+        println!("http {method}: {} bytes, read {res:?}: {}", raw.len(), out.chars().take(300).collect::<String>().replace("\r\n", " | "));
+    }
+    let (head, body) = out.split_once("\r\n\r\n").unwrap_or((&out, ""));
+    let code = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (code, head.to_string(), body.to_string())
+}
+
+fn phase0() -> i32 {
+    let mut r = Report::new();
+    let ti = TestInstance::new("p0");
+    let a = match ti.client(Elicit::Unsupported) {
+        Ok(c) => c,
+        Err(e) => {
+            r.check("client A initializes through the proxy", false, e);
+            return r.finish();
+        }
+    };
+    let sa = status(&a);
+    let master = sa["pid"].as_u64().unwrap_or(0) as u32;
+    r.check("client A initializes through the proxy", master != 0, format!("master pid {master}"));
+    r.check("master is a separate detached process", master != a.pid() && master != std::process::id(), format!("proxy {} master {master}", a.pid()));
+    let b = ti.client(Elicit::Unsupported).expect("client B");
+    let sb = status(&b);
+    r.check(
+        "two stdio clients share one master",
+        sb["pid"].as_u64() == Some(master as u64) && sb["sessions"].as_u64() == Some(2),
+        format!("B sees master {} with {} sessions", sb["pid"], sb["sessions"]),
+    );
+    let tools = b.list_tools().unwrap_or(Value::Null);
+    let names: Vec<&str> = tools.as_array().map(|a| a.iter().filter_map(|t| t["name"].as_str()).collect()).unwrap_or_default();
+    r.check("6 tools listed", names == ["target", "observe", "act", "vision", "net", "skill"], format!("{names:?}"));
+    let schema = serde_json::to_string(&tools).unwrap_or_default();
+    r.check(
+        "schemas are flat (no oneOf/anyOf/allOf/$ref)",
+        !["oneOf", "anyOf", "allOf", "$ref"].iter().any(|k| schema.contains(k)),
+        format!("{} bytes ~{} tokens", schema.len(), schema.len().div_ceil(3)),
+    );
+    a.close();
+    let t = Instant::now();
+    let mut alive = false;
+    while t.elapsed() < Duration::from_secs(5) {
+        let s = status(&b);
+        if s["pid"].as_u64() == Some(master as u64) && s["sessions"].as_u64() == Some(1) {
+            alive = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    r.check("closing client A keeps the master and client B alive", alive, format!("after {}ms", t.elapsed().as_millis()));
+    r.check("client B still works", b.list_tools().is_ok(), "tools/list ok");
+
+    // HTTP transport
+    let token = std::fs::read_to_string(ti.dir.join("http-token")).unwrap_or_default().trim().to_string();
+    let host = format!("127.0.0.1:{}", ti.port);
+    let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"bench","version":"1"}}}).to_string();
+    let bearer = format!("Bearer {token}");
+    let (c1, _, _) = http(ti.port, "POST", &[("Host", &host), ("Content-Type", "application/json")], &init);
+    r.check("HTTP without token -> 403", c1 == 403, format!("{c1}"));
+    let (c2, _, _) = http(ti.port, "POST", &[("Host", &host), ("Authorization", "Bearer wrong"), ("Content-Type", "application/json")], &init);
+    r.check("HTTP with wrong token -> 403", c2 == 403, format!("{c2}"));
+    let (c3, _, _) = http(
+        ti.port,
+        "POST",
+        &[("Host", &host), ("Authorization", &bearer), ("Origin", "https://evil.example"), ("Content-Type", "application/json")],
+        &init,
+    );
+    r.check("HTTP with foreign Origin -> 403", c3 == 403, format!("{c3}"));
+    let (c4, _, _) = http(ti.port, "POST", &[("Host", "evil.example"), ("Authorization", &bearer), ("Content-Type", "application/json")], &init);
+    r.check("HTTP with rebinding Host -> 403", c4 == 403, format!("{c4}"));
+    let t5 = Instant::now();
+    let (c5, head, body) = http(
+        ti.port,
+        "POST",
+        &[("Host", &host), ("Authorization", &bearer), ("Accept", "application/json, text/event-stream"), ("Content-Type", "application/json")],
+        &init,
+    );
+    let ms5 = t5.elapsed().as_millis();
+    r.check("HTTP honors Connection: close (the reply ends the connection)", c5 != 0 && ms5 < 2000, format!("{ms5} ms"));
+    let sid = head
+        .lines()
+        .find_map(|l| l.strip_prefix("Mcp-Session-Id: ").map(str::to_string))
+        .unwrap_or_default();
+    r.check("HTTP with token initializes", c5 == 200 && !sid.is_empty() && body.contains("protocolVersion"), format!("{c5} session {sid}"));
+    let list = json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}).to_string();
+    let (c6, _, body6) = http(
+        ti.port,
+        "POST",
+        &[("Host", &host), ("Authorization", &bearer), ("Mcp-Session-Id", &sid), ("Content-Type", "application/json")],
+        &list,
+    );
+    r.check("HTTP tools/list in session", c6 == 200 && body6.contains("\"act\""), format!("{c6}"));
+    let (c7, _, _) = http(ti.port, "POST", &[("Host", &host), ("Authorization", &bearer), ("Mcp-Session-Id", "nope")], &list);
+    r.check("HTTP unknown session -> 404", c7 == 404, format!("{c7}"));
+    let tok_acl = token_acl(&ti.dir.join("http-token"));
+    r.check("token file is readable by the user only", tok_acl.0, tok_acl.1);
+
+    b.close();
+    kill_pid(master);
+    r.finish()
+}
+
+/// (only one ACE for the current user, description)
+fn token_acl(path: &std::path::Path) -> (bool, String) {
+    let out = std::process::Command::new("icacls").arg(path).output();
+    match out {
+        Ok(o) => {
+            let s = String::from_utf8_lossy(&o.stdout).to_string();
+            let aces: Vec<&str> = s.lines().filter(|l| l.contains(":(")).collect();
+            (aces.len() == 1, aces.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" | "))
+        }
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+/// What the model knows about a target's elements, kept current from full lists and deltas.
+#[derive(Default)]
+struct Book {
+    els: BTreeMap<u32, (String, String)>,
+    rev: u64,
+}
+
+impl Book {
+    fn absorb(&mut self, text: &str) {
+        for line in text.lines() {
+            if let Some(r) = line.split(" rev ").nth(1).and_then(|s| s.split_whitespace().next()).and_then(|n| n.parse().ok())
+                && (line.starts_with('t') || line.starts_with('w') || line.starts_with('s')) {
+                    self.rev = r;
+                    if !line.contains("since") && !line.contains("unchanged") && !line.contains("find") {
+                        self.els.clear();
+                    }
+                }
+            if let Some(rest) = line.strip_prefix('-') {
+                for id in rest.split(',') {
+                    if let Ok(n) = id.trim().trim_start_matches('[').trim_end_matches(']').parse::<u32>() {
+                        self.els.remove(&n);
+                    }
+                }
+                continue;
+            }
+            let l = line.trim_start_matches(['+', '~']);
+            let Some(l) = l.strip_prefix('[') else { continue };
+            let Some((id, rest)) = l.split_once("] ") else { continue };
+            let Ok(id) = id.parse::<u32>() else { continue };
+            let (role, after) = rest.split_once(' ').unwrap_or((rest, ""));
+            let name = after.strip_prefix('"').and_then(|a| a.split_once('"')).map(|(n, _)| n).unwrap_or("");
+            self.els.insert(id, (role.to_string(), name.to_string()));
+        }
+    }
+
+    fn find(&self, role: &str, name: &str) -> Option<u32> {
+        self.els.iter().find(|(_, (r, n))| r == role && n == name).map(|(id, _)| *id)
+    }
+}
+
+fn all_chrome_windows() -> Vec<windows::Win32::Foundation::HWND> {
+    cua_mcp::win::running_processes()
+        .into_iter()
+        .filter(|(_, n)| n == "chrome.exe" || n == "msedge.exe")
+        .flat_map(|(pid, _)| cua_mcp::win::windows_of(pid))
+        .filter(|h| cua_mcp::win::class(*h).starts_with("Chrome_WidgetWin"))
+        .collect()
+}
+
+/// Programs Task Scheduler started in the last `window` (its Operational log, event 129), for
+/// tasks outside `\Microsoft\` and other than cua-mcp's: task path and process id.
+fn task_launches(window: Duration) -> Result<Vec<(String, u32)>, String> {
+    use std::os::windows::process::CommandExt;
+    let q = format!("*[System[(EventID=129) and TimeCreated[timediff(@SystemTime) <= {}]]]", window.as_millis());
+    let out = std::process::Command::new("wevtutil")
+        .args(["qe", "Microsoft-Windows-TaskScheduler/Operational", &format!("/q:{q}"), "/f:xml"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("wevtutil: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("the Task Scheduler log is not readable: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let xml = String::from_utf8_lossy(&out.stdout);
+    let field = |e: &str, name: &str| e.split(&format!("<Data Name='{name}'>")).nth(1).and_then(|x| x.split('<').next()).map(str::to_string);
+    Ok(xml
+        .split("<Event ")
+        .skip(1)
+        .filter_map(|e| Some((field(e, "TaskName")?, field(e, "ProcessID")?.parse().ok()?)))
+        .filter(|(t, _): &(String, u32)| !t.starts_with(r"\Microsoft\") && !t.trim_start_matches('\\').starts_with(cua_mcp::child_logon::AGENT_TASK_PREFIX))
+        .collect())
+}
+
+/// Processes in `session` that a logon task's program launched in `window` is, or started.
+fn logon_task_leftovers(session: u32, window: Duration) -> Result<Vec<String>, String> {
+    let launched = task_launches(window)?;
+    let pids: std::collections::HashMap<u32, String> = launched.into_iter().map(|(t, p)| (p, t)).collect();
+    Ok(cua_mcp::win::processes_with_parents()
+        .into_iter()
+        .filter(|(pid, ppid)| (pids.contains_key(pid) || pids.contains_key(ppid)) && cua_mcp::win::session_of(*pid) == Some(session))
+        .map(|(pid, ppid)| format!("{} pid {pid} ({})", pids.get(&pid).or(pids.get(&ppid)).cloned().unwrap_or_default(), cua_mcp::win::process_path(pid)))
+        .collect())
+}
+
+/// Lines of the test instance's logs that contain `needle`.
+fn master_log_lines(ti: &TestInstance, needle: &str) -> Vec<String> {
+    std::fs::read_dir(ti.dir.join("logs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .flat_map(|s| s.lines().filter(|l| l.contains(needle)).map(str::to_string).collect::<Vec<_>>())
+        .collect()
+}
+
+/// Windows the test instance's own browser (its profile is in the instance folder) showed on the
+/// user's desktop.
+fn agent_browser_shows(w: &watchdog::WatchLog, ti: &TestInstance) -> Vec<String> {
+    let profile = ti.dir.join("chrome-profile").to_string_lossy().to_lowercase();
+    w.browser_shows.iter().filter(|s| s.cmd.to_lowercase().contains(&profile)).map(|s| s.line.clone()).collect()
+}
+
+/// Failed Windows sign-ins (Security log event 4625) a browser made in the last `window`; Err if
+/// the log cannot be read (it needs an elevated run).
+fn browser_failed_signins(window: Duration) -> Result<Vec<String>, String> {
+    use std::os::windows::process::CommandExt;
+    let q = format!("*[System[(EventID=4625) and TimeCreated[timediff(@SystemTime) <= {}]]]", window.as_millis());
+    let out = std::process::Command::new("wevtutil")
+        .args(["qe", "Security", &format!("/q:{q}"), "/f:xml"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("wevtutil: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("the Security log is not readable (run elevated): {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let xml = String::from_utf8_lossy(&out.stdout);
+    Ok(xml
+        .split("<Event ")
+        .skip(1)
+        .filter_map(|e| {
+            let path = e.split("<Data Name='ProcessName'>").nth(1)?.split('<').next()?;
+            let exe = path.rsplit('\\').next()?.to_lowercase();
+            let at = e.split("SystemTime='").nth(1)?.split('\'').next()?;
+            (exe == "chrome.exe" || exe == "msedge.exe").then(|| format!("{at} {exe}"))
+        })
+        .collect())
+}
+
+/// This account's lockout counter (failed sign-ins) and its count of sign-ins, which a user can
+/// read without elevation.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct SigninCounters {
+    bad: u64,
+    logons: u64,
+}
+
+fn signin_counters() -> Result<SigninCounters, String> {
+    use std::os::windows::process::CommandExt;
+    let script = "$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name; \
+        Get-CimInstance Win32_NetworkLoginProfile | Where-Object Name -eq $me | \
+        ForEach-Object { '{0} {1}' -f $_.BadPasswordCount, $_.NumberOfLogons }";
+    let out = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("powershell: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut n = text.split_whitespace().map(str::parse::<u64>);
+    match (n.next(), n.next()) {
+        (Some(Ok(bad)), Some(Ok(logons))) => Ok(SigninCounters { bad, logons }),
+        _ => Err(format!("this account's sign-in counters are not readable: {:?}", text.trim())),
+    }
+}
+
+/// Watches for failed Windows sign-ins during a bench: the Security log when it is readable,
+/// else the account's lockout counter between the start and `browser_started`.
+struct SigninWatch {
+    since: Instant,
+    before: Result<SigninCounters, String>,
+    after: Option<Result<SigninCounters, String>>,
+}
+
+impl SigninWatch {
+    fn start() -> SigninWatch {
+        SigninWatch { since: Instant::now(), before: signin_counters(), after: None }
+    }
+
+    /// The agent's browser is up (it tries the password only at its start): a later sign-in, such
+    /// as the child session's, resets the lockout counter, so the counter is read now.
+    fn browser_started(&mut self) {
+        self.after = Some(signin_counters());
+    }
+
+    /// Failed sign-ins seen and where they were read, or why none can be vouched for.
+    fn failures(&self) -> Result<(Vec<String>, String), String> {
+        let log = match browser_failed_signins(self.since.elapsed() + Duration::from_secs(2)) {
+            Ok(v) => return Ok((v, "Security log".into())),
+            Err(e) => e,
+        };
+        let before = self.before.clone().map_err(|e| format!("{log}; {e}"))?;
+        let after = self.after.clone().unwrap_or_else(signin_counters).map_err(|e| format!("{log}; {e}"))?;
+        let seen = counter_failures(before, after).map_err(|e| format!("{log}; {e}"))?;
+        Ok((seen, format!("Security log not readable without elevation; lockout counter {} -> {}", before.bad, after.bad)))
+    }
+}
+
+/// Failed sign-ins between two readings of the account's counters. A sign-in in between resets
+/// the lockout counter, so then nothing can be said.
+fn counter_failures(before: SigninCounters, after: SigninCounters) -> Result<Vec<String>, String> {
+    if after.logons != before.logons {
+        return Err(format!("a sign-in between the readings reset the lockout counter ({} -> {} sign-ins)", before.logons, after.logons));
+    }
+    Ok(if after.bad > before.bad {
+        vec![format!("the account's lockout counter rose {} -> {}", before.bad, after.bad)]
+    } else {
+        Vec::new()
+    })
+}
+
+/// The check that the agent's browser never tried the user's Windows password.
+fn check_no_failed_signins(r: &mut Report, watch: &SigninWatch) {
+    let got = watch.failures();
+    r.check(
+        "the agent's browser made no failed Windows sign-in (Security log 4625, or the account's lockout counter)",
+        got.as_ref().is_ok_and(|(v, _)| v.is_empty()),
+        match got {
+            Ok((v, from)) if v.is_empty() => format!("none ({from})"),
+            Ok((v, from)) => format!("{} ({from})", v.join("; ")),
+            Err(e) => e,
+        },
+    );
+}
+
+fn act(c: &Client, tid: &str, rev: u64, steps: Value) -> Result<(bool, String), String> {
+    c.call("act", json!({"target_id": tid, "rev": rev, "steps": steps}))
+}
+
+fn stats(c: &Client, reset: bool) -> Value {
+    c.request("cua/stats", json!({"reset": reset}), Duration::from_secs(10)).map(|v| v["result"].clone()).unwrap_or(Value::Null)
+}
+
+fn web20(mode: &str) -> i32 {
+    let mut r = Report::new();
+    let port = site::start();
+    let mut ti = TestInstance::new("w20");
+    ti.envs.push(("CUA_CHROME_MODE", mode.to_string()));
+    let watch = watchdog::start();
+    let t0 = Instant::now();
+    let signins = SigninWatch::start();
+    let c = match ti.client(Elicit::Accept) {
+        Ok(c) => c,
+        Err(e) => {
+            r.check("client starts", false, e);
+            return r.finish();
+        }
+    };
+    let _ = c.list_tools();
+    let mut book = Book::default();
+    let url = format!("http://127.0.0.1:{port}/");
+    let mut run = || -> Result<(String, String), String> {
+        let (err, t) = c.call("target", json!({"action": "open_url", "url": url}))?;
+        if err {
+            return Err(format!("open_url: {t}"));
+        }
+        let tid = t.split_whitespace().next().unwrap_or("").to_string();
+        println!("--- call 1 (open_url) ->\n{t}");
+        book.absorb(&t);
+        let id = |role: &str, name: &str| book.find(role, name).ok_or_else(|| format!("no {role} \"{name}\" in:\n{t}"));
+        let steps = json!([
+            {"op": "type", "id": id("input", "Email")?, "text": "ada@example.com"},
+            {"op": "type", "id": id("input", "Password")?, "text": "secret1"},
+            {"op": "click", "id": id("check", "Remember me")?},
+            {"op": "click", "id": id("btn", "Sign in")?, "expect": "text:Products"}
+        ]);
+        let mut last = String::new();
+        let calls = [
+            steps,
+            json!([
+                {"op": "type", "name": "Search", "text": "lamp"},
+                {"op": "key", "key": "Enter", "expect": "text:Desk Lamp"},
+                {"op": "select", "name": "Sort by", "text": "Price: low to high"},
+                {"op": "click", "name": "Add Desk Lamp to cart"},
+                {"op": "click", "name": "Add Floor Lamp to cart"},
+                {"op": "click", "name": "Cart (2)", "expect": "text:Total"}
+            ]),
+            json!([
+                {"op": "click", "name": "Checkout", "expect": "text:Shipping"},
+                {"op": "type", "name": "Full name", "text": "Ada Lovelace"},
+                {"op": "type", "name": "Address", "text": "1 Main St"},
+                {"op": "select", "name": "City", "text": "Paris"},
+                {"op": "click", "name": "Courier"}
+            ]),
+            json!([
+                {"op": "click", "name": "Place order", "expect": "text:Place the order"},
+                {"op": "click", "name": "Confirm"},
+                {"op": "wait_for", "text": "Order #"},
+                {"op": "assert", "expect": "text:Thank you"}
+            ]),
+        ];
+        for (i, s) in calls.into_iter().enumerate() {
+            let (err, t) = act(&c, &tid, book.rev, s)?;
+            println!("--- call {} (act) ->\n{t}", i + 2);
+            book.absorb(&t);
+            if err {
+                return Err(format!("call {} failed: {t}", i + 2));
+            }
+            last = t;
+        }
+        Ok((tid, last))
+    };
+    let res = run();
+    let elapsed = t0.elapsed();
+    let ok = res.is_ok();
+    let m = c.meter.lock().unwrap().clone();
+    let steps_total = 1 + 4 + 6 + 5 + 4;
+    r.check("20-step web scenario succeeds", ok, match &res {
+        Ok((_, last)) => format!("{steps_total} steps in {:.1}s; last: {}", elapsed.as_secs_f64(), last.lines().next().unwrap_or("")),
+        Err(e) => e.clone(),
+    });
+    r.check("<= 5 MCP tool calls", m.calls <= 5, format!("{} calls", m.calls));
+    r.check(
+        "<= 6000 tokens incl. schemas (bytes/3 estimate)",
+        m.tokens() <= 6000,
+        format!("{} tokens = schemas {}B + results {}B", m.tokens(), m.schema_bytes, m.result_bytes),
+    );
+    for (name, bytes, el) in &m.per_call {
+        println!("  {name}: {bytes}B in {}ms", el.as_millis());
+    }
+    if let Ok((tid, _)) = &res {
+        // Latency of observe deltas on an unchanged page, measured inside the engine.
+        let _ = stats(&c, true);
+        for _ in 0..100 {
+            let _ = c.call("observe", json!({"target_id": tid}));
+        }
+        let s = stats(&c, true);
+        let p95 = s["observe"]["p95_ms"].as_f64().unwrap_or(f64::MAX);
+        r.check("observe delta <= 30 ms p95", p95 <= 30.0, format!("p50 {} ms, p95 {p95} ms (n=100)", s["observe"]["p50_ms"]));
+        // A step on an unchanged page: act overhead.
+        for _ in 0..50 {
+            let _ = c.call("act", json!({"target_id": tid, "steps": [{"op": "assert", "expect": "text:Thank you"}]}));
+        }
+        let s = stats(&c, true);
+        let ap95 = s["act"]["p95_ms"].as_f64().unwrap_or(f64::MAX);
+        r.check("act step <= 50 ms p95", ap95 <= 50.0, format!("p50 {} ms, p95 {ap95} ms (n=50)", s["act"]["p50_ms"]));
+        match web_steps_and_deltas(&ti, &c, &url, 30) {
+            Ok(w) => {
+                println!("    act, a type step that changes the page: p50 {} ms, p95 {} ms (n={})", w.typing["act"]["p50_ms"], w.typing["act"]["p95_ms"], w.n);
+                println!("    act, a click step that changes the page: p50 {} ms, p95 {} ms (n={})", w.clicking["act"]["p50_ms"], w.clicking["act"]["p95_ms"], w.n);
+                println!(
+                    "    observe of a change made since the last look: p50 {} / {} ms, p95 {} / {} ms after a type / click (n={} each); {} of {} reported it",
+                    w.typing["observe"]["p50_ms"],
+                    w.clicking["observe"]["p50_ms"],
+                    w.typing["observe"]["p95_ms"],
+                    w.clicking["observe"]["p95_ms"],
+                    w.n,
+                    w.deltas,
+                    2 * w.n
+                );
+            }
+            Err(e) => println!("    act and observe on a changing page not measured: {e}"),
+        }
+    }
+    let master = status(&c)["pid"].as_u64().unwrap_or(0) as u32;
+    if mode == "parked" {
+        // Agent windows sit on the agent's own desktop, off every monitor there, not minimized;
+        // none on the user's desktop.
+        fn shop_windows() -> Vec<String> {
+            all_chrome_windows()
+                .into_iter()
+                .filter(|h| cua_mcp::win::title(*h).starts_with("Shop"))
+                .map(|h| {
+                    let r = cua_mcp::win::frame_bounds(h).unwrap_or_default();
+                    format!("{}x{} at {},{} min={}", r.right - r.left, r.bottom - r.top, r.left, r.top, cua_mcp::win::is_minimized(h))
+                })
+                .collect()
+        }
+        let on_users = shop_windows();
+        let wins = cua_mcp::win::on_desktop(&cua_mcp::web::chrome::web_desktop(master), shop_windows).unwrap_or_else(|e| vec![e]);
+        let parked = on_users.is_empty() && !wins.is_empty() && wins.iter().all(|w| w.contains(" at -1") && w.ends_with("min=false"));
+        r.check(
+            "parked agent window is on the agent's desktop, off-screen and not minimized; none on yours",
+            parked,
+            format!("agent desktop: {}; yours: {}", wins.join("; "), on_users.join("; ")),
+        );
+    }
+    c.close();
+    kill_pid(master);
+    let w = watch.stop();
+    let v = w.violations();
+    for f in &w.fg {
+        println!("fg {} ms -> {} \"{}\" ({}) user_caused={} undo={}", f.at_ms, f.process, f.title, f.class, f.user_caused, f.undo);
+    }
+    for s in &w.browser_shows {
+        println!("{}", s.line);
+    }
+    let ours = agent_browser_shows(&w, &ti);
+    r.check(
+        "the agent browser showed no window on your desktop",
+        ours.is_empty(),
+        if ours.is_empty() { format!("{} windows of other browsers", w.browser_shows.len()) } else { ours.join("; ") },
+    );
+    check_no_failed_signins(&mut r, &signins);
+    r.check(
+        "FocusWatchdog: 0 violations",
+        v.is_empty(),
+        if v.is_empty() { format!("{} fg changes all user-caused, {} user input events", w.fg.len(), w.user_events) } else { v.join("; ") },
+    );
+    r.finish()
+}
+
+/// Engine-side `cua/stats` of a series of steps that change a page, and how many of the observes
+/// that followed them reported a change.
+struct WebSteps {
+    typing: Value,
+    clicking: Value,
+    deltas: usize,
+    n: usize,
+}
+
+/// On a fresh sign-in form, a second client types and clicks `n` times each; after every step
+/// `c`, whose last look predates it, observes the change.
+fn web_steps_and_deltas(ti: &TestInstance, c: &Client, url: &str, n: usize) -> Result<WebSteps, String> {
+    let (err, t) = c.call("target", json!({"action": "open_url", "url": url}))?;
+    if err {
+        return Err(format!("open_url: {t}"));
+    }
+    let tid = first_token(&t);
+    let b = ti.client(Elicit::Accept)?;
+    let res = (|| -> Result<WebSteps, String> {
+        let (err, seen) = b.call("observe", json!({"target_id": tid}))?;
+        if err {
+            return Err(format!("observe: {seen}"));
+        }
+        let mut book = Book::default();
+        book.absorb(&seen);
+        let email = book.find("input", "Email").ok_or_else(|| format!("no input \"Email\" in:\n{seen}"))?;
+        let remember = book.find("check", "Remember me").ok_or_else(|| format!("no check \"Remember me\" in:\n{seen}"))?;
+        let mut deltas = 0;
+        let mut series = |step: &dyn Fn(usize) -> Value| -> Result<Value, String> {
+            let _ = stats(c, true);
+            for i in 0..n {
+                let (err, t) = b.call("act", json!({"target_id": tid, "steps": [step(i)]}))?;
+                if err {
+                    return Err(format!("act: {t}"));
+                }
+                let (_, t) = c.call("observe", json!({"target_id": tid}))?;
+                if !t.contains(" unchanged since ") {
+                    deltas += 1;
+                }
+            }
+            Ok(stats(c, true))
+        };
+        let typing = series(&|i| json!({"op": "type", "id": email, "text": format!("user{i}@example.com")}))?;
+        let clicking = series(&|_| json!({"op": "click", "id": remember}))?;
+        Ok(WebSteps { typing, clicking, deltas, n })
+    })();
+    // The second client holds the tab's lease, so it closes it.
+    let _ = b.call("target", json!({"action": "close", "target_id": tid}));
+    b.close();
+    res
+}
+
+/// net policy, leases, dialogs, skills, text/find modes on the shop.
+fn webx() -> i32 {
+    let mut r = Report::new();
+    let port = site::start();
+    let mut ti = TestInstance::new("wx");
+    ti.envs.push(("CUA_CHROME_MODE", "headless".into()));
+    let base = format!("http://127.0.0.1:{port}");
+    let a = ti.client(Elicit::Accept).expect("client A");
+    let b = ti.client(Elicit::Decline).expect("client B");
+    let c = ti.client(Elicit::Unsupported).expect("client C");
+    let (_, t) = a.call("target", json!({"action": "open_url", "url": format!("{base}/")})).unwrap();
+    let tid = t.split_whitespace().next().unwrap_or("").to_string();
+
+    let (e, t) = a.call("act", json!({"target_id": tid, "steps": [{"op": "click", "name": "Help"}]})).unwrap();
+    let dialog_seen = !e && t.contains("OK (confirm: Open the help center?)") && t.contains("Cancel");
+    r.check("JS confirm dialog shows as elements", dialog_seen, t.lines().take(4).collect::<Vec<_>>().join(" | "));
+    let (e, t) = a
+        .call("act", json!({"target_id": tid, "steps": [{"op": "click", "name": "OK (confirm: Open the help center?)", "expect": "text:Help center"}]}))
+        .unwrap();
+    r.check("dialog accepted by clicking OK", !e, t.lines().next().unwrap_or("").to_string());
+
+    let (e, t) = b.call("act", json!({"target_id": tid, "steps": [{"op": "click", "name": "Help"}]})).unwrap();
+    r.check("second client cannot act on a leased tab", e && t.contains("leased by another client"), t.lines().next().unwrap_or(""));
+
+    let (e, t) = a
+        .call("act", json!({"target_id": tid, "steps": [
+            {"op": "type", "name": "Email", "text": "ada@example.com"},
+            {"op": "type", "name": "Password", "text": "secret1"},
+            {"op": "click", "name": "Sign in", "expect": "text:Signed in as"}
+        ]}))
+        .unwrap();
+    r.check("login by names", !e, t.lines().next().unwrap_or(""));
+    let (_, list) = a.call("net", json!({"target_id": tid, "action": "list", "filter": "api"})).unwrap();
+    let n = list.lines().find(|l| l.contains("/api/products")).and_then(|l| l.split_whitespace().next()).and_then(|s| s.trim_start_matches('#').parse::<u64>().ok());
+    r.check("net list shows the page's API call", n.is_some(), list.lines().nth(1).unwrap_or("").to_string());
+    if let Some(n) = n {
+        let (e, body) = a.call("net", json!({"target_id": tid, "action": "get", "n": n})).unwrap();
+        r.check("net get returns the response body (same origin allowed)", !e && body.contains("Desk Lamp"), crate_clip(&body));
+    }
+    let (e, t) = a.call("net", json!({"target_id": tid, "action": "fetch", "url": format!("{base}/api/products?q=chair")})).unwrap();
+    r.check("net fetch GET runs in the page", !e && t.contains("Office Chair"), crate_clip(&t));
+    let (e, t) = a.call("net", json!({"target_id": tid, "action": "fetch", "url": "https://example.com/"})).unwrap();
+    r.check("net fetch to a non-allowlisted domain is refused", e && t.contains("not in net_allowlist"), crate_clip(&t));
+    let (e, t) = a.call("net", json!({"target_id": tid, "action": "fetch", "url": format!("{base}/api/order"), "method": "POST", "body": "{}"})).unwrap();
+    r.check("net POST runs after the user accepts (elicitation)", !e && t.contains("\"order\""), crate_clip(&t));
+
+    // Text and find modes.
+    let (_, t) = a.call("observe", json!({"target_id": tid, "mode": "text"})).unwrap();
+    r.check("observe text mode", t.contains("Signed in as ada@example.com"), crate_clip(&t));
+    let (_, t) = a.call("observe", json!({"target_id": tid, "find": "lamp"})).unwrap();
+    r.check("observe find", t.contains("Add Desk Lamp to cart") && !t.contains("Chair"), crate_clip(&t));
+
+    // Typing into a drop-down picks the option; nothing leaks into the field focused before it.
+    let _ = a.call("act", json!({"target_id": tid, "steps": [
+        {"op": "click", "name": "Add Desk Lamp to cart"},
+        {"op": "click", "name": "Cart (1)", "expect": "text:Total"},
+        {"op": "click", "name": "Checkout", "expect": "text:Shipping"}
+    ]}));
+    let (e, t) = a
+        .call("act", json!({"target_id": tid, "steps": [
+            {"op": "type", "name": "Full name", "text": "Ada"},
+            {"op": "type", "name": "Address", "text": "1 Main St"},
+            {"op": "type", "name": "City", "text": "Paris"}
+        ]}))
+        .unwrap();
+    let (_, now) = a.call("observe", json!({"target_id": tid, "find": "Address"})).unwrap();
+    let (_, city) = a.call("observe", json!({"target_id": tid, "find": "City"})).unwrap();
+    r.check(
+        "type into a drop-down picks the option and leaves other fields alone",
+        !e && now.contains("=\"1 Main St\"") && city.contains("=\"Paris\""),
+        format!("{} | {} | {}", t.lines().next().unwrap_or(""), crate_clip(&now), crate_clip(&city)),
+    );
+
+    // Skill: record a login, replay it with another email on a new tab.
+    let (_, t2) = a.call("target", json!({"action": "open_url", "url": format!("{base}/")})).unwrap();
+    let t2id = t2.split_whitespace().next().unwrap_or("").to_string();
+    a.call("skill", json!({"action": "record", "target_id": t2id})).unwrap();
+    let (e, t) = a
+        .call("act", json!({"target_id": t2id, "steps": [
+            {"op": "type", "name": "Email", "text": "ada@example.com"},
+            {"op": "type", "name": "Password", "text": "secret1"},
+            {"op": "click", "name": "Remember me"},
+            {"op": "click", "name": "Sign in", "expect": "text:Signed in as"}
+        ]}))
+        .unwrap();
+    r.check("recorded login works", !e, t.lines().next().unwrap_or(""));
+    let (e, t) = a.call("skill", json!({"action": "save", "name": "shop-login", "params": "{\"email\":\"ada@example.com\"}"})).unwrap();
+    r.check("skill saved with a param", !e && t.contains("params [email]"), t.clone());
+    let (_, show) = a.call("skill", json!({"action": "show", "name": "shop-login"})).unwrap();
+    r.check("skill file uses stable locators, not ids", show.contains("css=#email") && !show.contains("#id="), crate_clip(&show));
+    let (e, t) = a.call("skill", json!({"action": "run", "name": "shop-login", "params": "{\"email\":\"bob@example.com\"}"})).unwrap();
+    let ran_ok = !e && t.contains("4/4 steps ok");
+    r.check("skill replays on a fresh tab with a new param", ran_ok, t.lines().next().unwrap_or(""));
+    let new_tab = t.split(" on ").nth(1).and_then(|s| s.split_whitespace().next()).unwrap_or("").to_string();
+    let (_, txt) = a.call("observe", json!({"target_id": new_tab, "mode": "text"})).unwrap();
+    r.check("replay used the new param", txt.contains("Signed in as bob@example.com"), crate_clip(&txt));
+    let ms: Option<u64> = t.split(" in ").nth(1).and_then(|s| s.trim_end_matches(|c: char| !c.is_ascii_digit()).split("ms").next()).and_then(|s| s.trim().parse().ok());
+    println!("  skill run took {ms:?} ms including page load and the sign-in delay");
+
+    // Decline / unsupported elicitation, once A lets go of its tabs.
+    a.close();
+    std::thread::sleep(Duration::from_millis(300));
+    let (e, t) = b.call("net", json!({"target_id": tid, "action": "fetch", "url": format!("{base}/api/order"), "method": "POST", "body": "{}"})).unwrap();
+    r.check("net POST is not sent when the user declines", e && t.contains("declined"), crate_clip(&t));
+    let (_, tc) = c.call("target", json!({"action": "open_url", "url": format!("{base}/")})).unwrap();
+    let tcid = tc.split_whitespace().next().unwrap_or("").to_string();
+    let (e, t) = c.call("net", json!({"target_id": tcid, "action": "fetch", "url": format!("{base}/api/order"), "method": "POST", "body": "{}"})).unwrap();
+    r.check("net POST fails closed without elicitation support", e && t.contains("does not support elicitation"), crate_clip(&t));
+
+    // Layout geometry audit catches overlapping buttons and clipped text without a screenshot.
+    let (e, tl) = b.call("target", json!({"action": "open_url", "url": format!("{base}/layout")})).unwrap();
+    let lid = first_token(&tl);
+    let (el, lay) = b.call("observe", json!({"target_id": lid, "mode": "layout"})).unwrap();
+    r.check(
+        "observe mode=layout flags overlapping buttons and clipped overflow",
+        !e && !el && lay.contains("overlap:") && lay.contains("Save") && lay.contains("Cancel") && lay.contains("clipped-x:"),
+        crate_clip(&lay),
+    );
+    let _ = b.call("target", json!({"action": "close", "target_id": lid}));
+
+    // Console errors, uncaught exceptions, HTTP 500 auto-surfacing, and <input type="file"> upload.
+    let (ed, td) = b.call("target", json!({"action": "open_url", "url": format!("{base}/debug")})).unwrap();
+    let did = first_token(&td);
+    let (ea, ta) = b
+        .call("act", json!({"target_id": did, "steps": [{"op": "click", "name": "Trigger Error", "expect": "text:TRIGGERED"}]}))
+        .unwrap();
+    let (_, con) = b.call("observe", json!({"target_id": did, "mode": "console"})).unwrap();
+    r.check(
+        "act auto-surfaces console.error, uncaught exception, and HTTP 500; mode=console lists warnings too",
+        !ed && !ea
+            && ta.contains("errors:")
+            && ta.contains("SAVE_FAILED")
+            && ta.contains("http 500")
+            && con.contains("SOFT_WARN")
+            && con.contains("BOOM_UNCAUGHT"),
+        format!("act={} | console={}", crate_clip(&ta), crate_clip(&con)),
+    );
+    let sample = std::env::temp_dir().join(format!("cua-upload-{}.txt", std::process::id()));
+    std::fs::write(&sample, "hello upload").unwrap();
+    let sample_name = sample.file_name().unwrap().to_string_lossy().into_owned();
+    // Relative path is rejected before even prompting.
+    let (erel, trel) = b
+        .call("act", json!({"target_id": did, "steps": [{"op": "type", "name": "Attachment", "text": "token"}]}))
+        .unwrap();
+    r.check("file upload rejects relative paths", erel && trel.contains("absolute local file path"), crate_clip(&trel));
+    // Client B declines elicitation -> file upload is blocked.
+    let (edec, tdec) = b
+        .call("act", json!({"target_id": did, "steps": [{"op": "type", "name": "Attachment", "text": sample.to_string_lossy()}]}))
+        .unwrap();
+    r.check("file upload is blocked when user declines elicitation", edec && tdec.contains("declined"), crate_clip(&tdec));
+    let _ = b.call("target", json!({"action": "close", "target_id": did}));
+
+    // Client D accepts elicitation -> real file upload succeeds via DOM.setFileInputFiles.
+    let d_ok = ti.client(Elicit::Accept).expect("client D");
+    let (_, td2) = d_ok.call("target", json!({"action": "open_url", "url": format!("{base}/debug")})).unwrap();
+    let did2 = first_token(&td2);
+    let (eu, tu) = d_ok
+        .call("act", json!({"target_id": did2, "steps": [{"op": "type", "name": "Attachment", "text": sample.to_string_lossy(), "expect": format!("text:UPLOADED:{sample_name}")}]}))
+        .unwrap();
+    let _ = std::fs::remove_file(&sample);
+    r.check("type on <input type=file> uploads a real file after user confirms", !eu && tu.contains(&format!("UPLOADED:{sample_name}")), crate_clip(&tu));
+    let _ = d_ok.call("target", json!({"action": "close", "target_id": did2}));
+    d_ok.close();
+
+    // Cross-origin OOPIF iframe (127.0.0.1 page embedding http://localhost iframe): observe + real isTrusted click.
+    let (eo, to) = b.call("target", json!({"action": "open_url", "url": format!("{base}/oopif")})).unwrap();
+    let oid = first_token(&to);
+    std::thread::sleep(Duration::from_millis(400));
+    let (eo2, to2) = b.call("observe", json!({"target_id": oid, "mode": "full"})).unwrap();
+    // Verify DCond::Changed does NOT fire spuriously on an idle page with an OOPIF.
+    let (ech, tch) = b
+        .call("act", json!({"target_id": oid, "steps": [{"op": "wait_for", "expect": "changed", "timeout_ms": 300}]}))
+        .unwrap();
+    r.check("wait_for changed does not false-positive on an idle page with an OOPIF", ech && tch.contains("not met within"), crate_clip(&tch));
+    let (eo3, to3) = b
+        .call("act", json!({"target_id": oid, "steps": [{"op": "click", "name": "CrossOriginBtn", "expect": "text:OOPIF_TRUSTED:true"}]}))
+        .unwrap();
+    r.check(
+        "cross-origin OOPIF iframe elements are observed and receive real isTrusted clicks",
+        !eo && !eo2 && !eo3 && to2.contains("CrossOriginBtn") && to3.contains("OOPIF_TRUSTED:true"),
+        format!("obs={} | act={}", crate_clip(&to2), crate_clip(&to3)),
+    );
+    let _ = b.call("target", json!({"action": "close", "target_id": oid}));
+
+    let master = status(&b)["pid"].as_u64().unwrap_or(0) as u32;
+    b.close();
+    c.close();
+    kill_pid(master);
+    r.finish()
+}
+
+/// Classic Win32 app through UIA, launched parked: no focus, no pointer.
+fn desk() -> i32 {
+    let mut r = Report::new();
+    let mut ti = TestInstance::new("dk");
+    if std::env::var_os("CUA_TRACE_UIA").is_some() {
+        ti.envs.push(("CUA_TRACE_UIA", "1".into()));
+    }
+    let watch = watchdog::start();
+    let c = ti.client(Elicit::Accept).expect("client");
+    let (e, t) = c.call("target", json!({"action": "launch", "app": "fx-win32", "isolate": "none"})).unwrap();
+    println!("--- launch ->\n{t}");
+    r.check("launch fx-win32 parked, first element list", !e && t.contains("btn \"Add\""), t.lines().next().unwrap_or(""));
+    let wid = t.split_whitespace().next().unwrap_or("").to_string();
+    let parked = fx_win32_window().map(|h| (cua_mcp::win::frame_bounds(h).unwrap_or_default(), cua_mcp::win::is_minimized(h)));
+    r.check(
+        "window restored off-screen, not minimized",
+        parked.is_some_and(|(rc, min)| rc.left <= -10000 && !min),
+        format!("{parked:?}"),
+    );
+    let (e, t) = c
+        .call("act", json!({"target_id": wid, "steps": [
+            {"op": "click", "name": "Add"},
+            {"op": "click", "name": "Add"},
+            {"op": "click", "name": "Add", "expect": "text:Count: 3"},
+            {"op": "type", "name": "Name:", "text": "Ada"},
+            {"op": "click", "name": "Agree to terms"},
+            {"op": "select", "name": "City:", "text": "Paris"},
+            {"op": "click", "name": "Submit", "expect": "text:Submitted: Ada, Paris, agree=true"}
+        ]}))
+        .unwrap();
+    println!("--- act ->\n{t}");
+    r.check("7 background steps on a Win32 form", !e, t.lines().next().unwrap_or(""));
+    let _ = stats(&c, true);
+    for _ in 0..100 {
+        let _ = c.call("observe", json!({"target_id": wid}));
+    }
+    let s = stats(&c, true);
+    let p95 = s["observe"]["p95_ms"].as_f64().unwrap_or(f64::MAX);
+    r.check("UIA observe delta <= 30 ms p95", p95 <= 30.0, format!("p50 {} ms, p95 {p95} ms (n=100)", s["observe"]["p50_ms"]));
+    match observe_after_outside_change(&c, &wid, 50) {
+        Ok((s, deltas)) => println!(
+            "    UIA observe of a change made outside cua-mcp since the last look: p50 {} ms, p95 {} ms (n=50); {deltas} of 50 reported it",
+            s["observe"]["p50_ms"], s["observe"]["p95_ms"]
+        ),
+        Err(e) => println!("    UIA observe of a change not measured: {e}"),
+    }
+    let (e, t) = c.call("target", json!({"action": "close", "target_id": wid})).unwrap();
+    r.check("close the launched window", !e, t);
+    let master = status(&c)["pid"].as_u64().unwrap_or(0) as u32;
+    c.close();
+    kill_pid(master);
+    let w = watch.stop();
+    let v = w.violations();
+    r.check("FocusWatchdog: 0 violations", v.is_empty(), if v.is_empty() { format!("{} fg changes, all user-caused", w.fg.len()) } else { v.join("; ") });
+    if std::env::var_os("CUA_TRACE_UIA").is_some() {
+        let log = std::fs::read_to_string(ti.dir.join("logs").join("master.log")).unwrap_or_default();
+        for l in log.lines().filter(|l| l.contains("uia ")).rev().take(6) {
+            println!("  {l}");
+        }
+    }
+    r.finish()
+}
+
+/// The fx-win32 test window, wherever it is parked.
+fn fx_win32_window() -> Option<windows::Win32::Foundation::HWND> {
+    cua_mcp::win::app_windows()
+        .into_iter()
+        .chain(cua_mcp::win::running_processes().into_iter().filter(|(_, n)| n == "fx-win32.exe").flat_map(|(p, _)| cua_mcp::win::windows_of(p)))
+        .find(|h| cua_mcp::win::title(*h) == "FX Win32 Test")
+}
+
+/// The fx-win32 Name field is set `n` times from outside cua-mcp, each change then observed: the
+/// engine-side `cua/stats` of those observes and how many reported a change.
+fn observe_after_outside_change(c: &Client, wid: &str, n: usize) -> Result<(Value, usize), String> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTEXT};
+    let top = fx_win32_window().ok_or("the fx-win32 window is gone")?;
+    let field = cua_mcp::win::children_of(top).into_iter().find(|h| cua_mcp::win::class(*h).eq_ignore_ascii_case("Edit")).ok_or("fx-win32 has no Name field")?;
+    let _ = stats(c, true);
+    let mut deltas = 0;
+    for i in 0..n {
+        let text: Vec<u16> = format!("Outside {i}").encode_utf16().chain(Some(0)).collect();
+        let mut res = 0usize;
+        // WM_SETTEXT is marshalled across processes; the call returns once the field holds the text.
+        let sent = unsafe { SendMessageTimeoutW(field, WM_SETTEXT, WPARAM(0), LPARAM(text.as_ptr() as isize), SMTO_ABORTIFHUNG, 2000, Some(&mut res)) };
+        if sent.0 == 0 {
+            return Err("fx-win32 did not take the text".into());
+        }
+        let (_, t) = c.call("observe", json!({"target_id": wid}))?;
+        if !t.contains(" unchanged since ") {
+            deltas += 1;
+        }
+    }
+    Ok((stats(c, true), deltas))
+}
+
+/// `o1 cx,cy wxh "text"` lines of a vision ocr result.
+fn ocr_lines(t: &str) -> Vec<(f64, f64, f64, f64, String)> {
+    t.lines()
+        .filter(|l| l.starts_with('o') && l.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+        .filter_map(|l| {
+            let mut it = l.splitn(4, ' ');
+            it.next()?;
+            let (cx, cy) = it.next()?.split_once(',')?;
+            let (w, h) = it.next()?.split_once('x')?;
+            let text = it.next()?.trim().trim_matches('"').to_string();
+            Some((cx.parse().ok()?, cy.parse().ok()?, w.parse().ok()?, h.parse().ok()?, text))
+        })
+        .collect()
+}
+
+/// `b1 cx,cy wxh` lines of a vision boxes result.
+fn box_list(t: &str) -> Vec<(f64, f64, f64, f64)> {
+    t.lines()
+        .filter(|l| l.starts_with('b') && l.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            it.next()?;
+            let (cx, cy) = it.next()?.split_once(',')?;
+            let (w, h) = it.next()?.split_once('x')?;
+            Some((cx.parse().ok()?, cy.parse().ok()?, w.parse().ok()?, h.parse().ok()?))
+        })
+        .collect()
+}
+
+fn inside(b: &(f64, f64, f64, f64), x: f64, y: f64) -> bool {
+    (x - b.0).abs() <= b.2 / 2.0 && (y - b.1).abs() <= b.3 / 2.0
+}
+
+/// Center of the OCR line whose text is exactly `want`.
+fn ocr_at(lines: &[(f64, f64, f64, f64, String)], want: &str) -> Option<(f64, f64)> {
+    // OCR may read a capital at the start of a short word as small ("play" at 125 %).
+    lines.iter().find(|l| l.4.eq_ignore_ascii_case(want)).map(|l| (l.0, l.1))
+}
+
+/// Edit distance over lowercase letters and digits.
+fn distance(a: &str, b: &str) -> usize {
+    let norm = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<Vec<char>>();
+    let (a, b) = (norm(a), norm(b));
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.iter().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            cur[j + 1] = (prev[j] + usize::from(ca != cb)).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
+/// An OCR line that reads as `want` up to a quarter of its letters.
+fn ocr_near(lines: &[(f64, f64, f64, f64, String)], want: &str) -> bool {
+    let n = want.chars().filter(|c| c.is_alphanumeric()).count();
+    lines.iter().any(|l| distance(&l.4, want) * 4 <= n)
+}
+
+fn webp_ok(b64: &str) -> (bool, usize) {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD.decode(b64).unwrap_or_default();
+    (bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP", bytes.len())
+}
+
+fn first_token(t: &str) -> String {
+    t.split_whitespace().next().unwrap_or("").to_string()
+}
+
+fn clipboard_seq() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+/// Until the processes of `session` use under 2 % of a core for two seconds (a fresh session has
+/// finished starting its shell), at most `max`; how long that took.
+fn wait_session_quiet(session: u32, max: Duration) -> Duration {
+    let cpu = || -> u64 {
+        cua_mcp::win::running_processes()
+            .into_iter()
+            .filter(|(pid, _)| cua_mcp::win::session_of(*pid) == Some(session))
+            .filter_map(|(pid, _)| cua_mcp::win::process_usage(pid).map(|u| u.cpu_ms))
+            .sum()
+    };
+    let t = Instant::now();
+    let (mut at, mut used) = (Instant::now(), cpu());
+    let mut quiet = 0;
+    while t.elapsed() < max && quiet < 4 {
+        std::thread::sleep(Duration::from_millis(500));
+        let (now, u) = (Instant::now(), cpu());
+        let load = u.saturating_sub(used) as f64 / now.duration_since(at).as_millis().max(1) as f64;
+        quiet = if load < 0.02 { quiet + 1 } else { 0 };
+        (at, used) = (now, u);
+    }
+    t.elapsed()
+}
+
+/// The real child session. scale 100: apps that need real input (hotkeys, typing only in front,
+/// clicks checked against the real cursor) work there, while the user's focus, cursor and clipboard
+/// stay untouched. scale 150: custom-drawn and DirectX windows at 150 % (a DPI-unaware one
+/// bitmap-scaled by Windows) are read and clicked by pixels without a miss.
+fn child(scale: u32) -> i32 {
+    let mut r = Report::new();
+    if !cua_mcp::child::enabled() {
+        println!("child sessions are off on this PC: run `cua-mcp child enable` first");
+        return 2;
+    }
+    // A fixed instance name: an agent left in the child session by an earlier run finds this master.
+    let mut ti = TestInstance::new("ch");
+    let name = "cua-bench-child".to_string();
+    for e in ti.envs.iter_mut() {
+        if e.0 == "CUA_INSTANCE" {
+            e.1 = name.clone();
+        }
+    }
+    ti.envs.push(("CUA_CHILD_SCALE", scale.to_string()));
+    ti.envs.push(("CUA_ISOLATE", "child".into()));
+    let clip_before = clipboard_seq();
+    let watch = watchdog::start();
+    let c = ti.client(Elicit::Accept).expect("client");
+    let t0 = Instant::now();
+    let app = if scale == 100 { "fx-fgonly" } else { "fx-dx" };
+    let (e, t) = c.call("target", json!({"action": "isolate", "app": app})).unwrap();
+    println!("--- isolate {app} ->\n{t}");
+    let sid = first_token(&t);
+    r.check("isolate: child session up, agent in, app started", !e && sid.starts_with('s'), format!("{} in {} ms", t.lines().next().unwrap_or(""), t0.elapsed().as_millis()));
+    let st = status(&c);
+    r.check(
+        "the agent runs in the child session with real input",
+        st["agent"]["real_input"] == true && st["agent"]["session"] == st["child_session"] && !st["child_session"].is_null(),
+        format!("agent {} child session {}", st["agent"], st["child_session"]),
+    );
+    both_isolation_modes(&c, &mut r, &sid);
+    let session = st["child_session"].as_u64().map(|s| s as u32);
+    let mut ids = vec![sid.clone()];
+    if scale == 100 {
+        let (e, t) = c.call("act", json!({"target_id": sid, "steps": [{"op": "type", "text": "hello"}, {"op": "key", "key": "Ctrl+S"}]})).unwrap();
+        let (_, o) = c.call("vision", json!({"target_id": sid, "mode": "ocr"})).unwrap();
+        println!("--- after type + Ctrl+S ->\n{t}\n{o}");
+        r.check("real keyboard: typing while in front and the Ctrl+S hotkey", !e && o.contains("Typed: hello") && o.contains("Ctrl+S"), crate_clip(&o));
+        let lines = ocr_lines(&o);
+        match ocr_at(&lines, "Real click") {
+            Some((x, y)) => {
+                let (e, _) = c.call("act", json!({"target_id": sid, "steps": [{"op": "click", "x": x, "y": y}]})).unwrap();
+                let (_, o) = c.call("vision", json!({"target_id": sid, "mode": "ocr"})).unwrap();
+                r.check("real mouse: the click lands with the real cursor on the button", !e && o.contains("Click: real"), crate_clip(&o));
+            }
+            None => r.check("real mouse: the click lands with the real cursor on the button", false, "no \"Real click\" label"),
+        }
+        let (e, _) = c.call("act", json!({"target_id": sid, "steps": [{"op": "key", "key": "Ctrl+C"}]})).unwrap();
+        let (_, o) = c.call("vision", json!({"target_id": sid, "mode": "ocr"})).unwrap();
+        r.check("Ctrl+C copies inside the child session", !e && o.contains("Ctrl+C"), crate_clip(&o));
+        // A custom-drawn window gives no change signal, so a step there waits SETTLE_FIRST for one.
+        let _ = stats(&c, true);
+        for _ in 0..10 {
+            let _ = c.call("act", json!({"target_id": sid, "steps": [{"op": "key", "key": "Ctrl+S"}]}));
+        }
+        let s = stats(&c, true);
+        println!("--- custom-drawn window, a key with no change it can report: act p50 {} ms, p95 {} ms (n=10)", s["act"]["p50_ms"], s["act"]["p95_ms"]);
+        let name = "act with real input <= 50 ms p95 (real clicks on a change UI Automation sees)";
+        let (e, t) = c.call("target", json!({"action": "isolate", "app": "fx-win32"})).unwrap();
+        let wid = first_token(&t);
+        if !e && wid.starts_with('s') {
+            ids.push(wid.clone());
+            let _ = c.call("observe", json!({"target_id": wid}));
+            // Timed once the fresh session has settled: its shell starts for the first seconds.
+            let waited = session.map(|s| wait_session_quiet(s, Duration::from_secs(60))).unwrap_or_default();
+            println!("--- the child session settled in {} ms", waited.as_millis());
+            let _ = stats(&c, true);
+            let mut failed = 0;
+            let mut seen: Vec<u128> = Vec::new();
+            for _ in 0..100 {
+                let t = Instant::now();
+                failed += usize::from(!matches!(c.call("act", json!({"target_id": wid, "steps": [{"op": "click", "name": "Add"}]})), Ok((false, _))));
+                seen.push(t.elapsed().as_millis());
+            }
+            let s = stats(&c, true);
+            seen.sort_unstable();
+            println!("--- slowest calls as the client saw them: {:?} ms", &seen[seen.len() - 6..]);
+            r.check(
+                name,
+                failed == 0 && s["act"]["p95_ms"].as_f64().unwrap_or(f64::MAX) <= 50.0,
+                format!("p50 {} ms, p95 {} ms (n=100, {failed} failed)", s["act"]["p50_ms"], s["act"]["p95_ms"]),
+            );
+        } else {
+            r.check(name, false, t.lines().next().unwrap_or(""));
+        }
+    } else {
+        let did = sid.clone();
+        let (e, t) = c.call("target", json!({"action": "isolate", "app": "fx-canvas", "args": "--unaware"})).unwrap();
+        let cid = first_token(&t);
+        ids.push(cid.clone());
+        r.check("isolate a DPI-unaware canvas app", !e && cid.starts_with('s'), t.lines().next().unwrap_or(""));
+        for (id, labels, click, after) in [
+            (&did, ["DX Test", "Play", "Settings", "Exit"], "Settings", "Pressed: Settings"),
+            (&cid, ["Canvas Test", "Save", "Open", "Quit"], "Open", "Clicked: Open"),
+        ] {
+            let (e, o) = c.call("vision", json!({"target_id": id, "mode": "ocr"})).unwrap();
+            println!("--- {id} ocr at {scale}% ->\n{o}");
+            let lines = ocr_lines(&o);
+            let missing: Vec<&str> = labels.into_iter().filter(|w| ocr_at(&lines, w).is_none()).collect();
+            r.check(&format!("{id} at {scale}%: OCR reads every label"), !e && missing.is_empty(), format!("missing {missing:?}"));
+            let (_, b) = c.call("vision", json!({"target_id": id, "mode": "boxes"})).unwrap();
+            let boxes = box_list(&b);
+            let hit = ocr_at(&lines, click).is_some_and(|(x, y)| boxes.iter().any(|bx| inside(bx, x, y) && bx.2 >= 140.0));
+            r.check(&format!("{id} at {scale}%: the button box is scaled (>= 140 px wide)"), hit, crate_clip(&b));
+            match ocr_at(&lines, click) {
+                Some((x, y)) => {
+                    let (e, _) = c.call("act", json!({"target_id": id, "steps": [{"op": "click", "x": x, "y": y}]})).unwrap();
+                    let (_, o2) = c.call("vision", json!({"target_id": id, "mode": "ocr"})).unwrap();
+                    r.check(&format!("{id} at {scale}%: pixel click on \"{click}\" lands"), !e && o2.contains(after), crate_clip(&o2));
+                }
+                None => r.check(&format!("{id} at {scale}%: pixel click on \"{click}\" lands"), false, "label not found"),
+            }
+        }
+    }
+    // At least 10 s into the run, when even slow startup apps would be up.
+    std::thread::sleep(Duration::from_secs(10).saturating_sub(t0.elapsed()));
+    let started = session.map(cua_mcp::child_logon::startup_apps_in).unwrap_or_default();
+    r.check(
+        "the user's startup apps stayed out of the child session",
+        session.is_some() && started.is_empty(),
+        format!("child session {session:?} after {} s, startup apps there: {started:?}", t0.elapsed().as_secs()),
+    );
+    // Task Scheduler starts the user's logon tasks at this sign-in too; the master ends those copies
+    // and whatever they started.
+    let copies = session.map(cua_mcp::logon_tasks::copies_in).unwrap_or(Ok(Vec::new()));
+    let left = session.map(|s| logon_task_leftovers(s, t0.elapsed() + Duration::from_secs(5))).unwrap_or(Ok(Vec::new()));
+    let ended = master_log_lines(&ti, ": ended pid ");
+    r.check(
+        "no copy of the user's logon tasks, or anything one started, runs in the child session",
+        copies.as_ref().is_ok_and(Vec::is_empty) && left.as_ref().is_ok_and(Vec::is_empty),
+        format!("task instances there: {copies:?}; their processes there: {left:?}; ended by the master: {}", ended.len()),
+    );
+    master_log_lines(&ti, "child session").iter().for_each(|l| println!("  {l}"));
+    for id in &ids {
+        let _ = c.call("target", json!({"action": "close", "target_id": id}));
+    }
+    let master = st["pid"].as_u64().unwrap_or(0) as u32;
+    // Every run ends with the session gone, so the next one signs in afresh.
+    let off = c.request("cua/child_logoff", json!({}), Duration::from_secs(30));
+    r.check(
+        "cua/child_logoff returns once the child session is gone",
+        off.as_ref().is_ok_and(|v| v["result"]["logged_off"] == true && v["result"]["child_session"].is_null()),
+        format!("{off:?}"),
+    );
+    c.close();
+    kill_pid(master);
+    let w = watch.stop();
+    let v = w.violations();
+    r.check("FocusWatchdog: 0 violations on the user's desktop", v.is_empty(), if v.is_empty() { format!("{} fg changes, all user-caused", w.fg.len()) } else { v.join("; ") });
+    let clip_after = clipboard_seq();
+    r.check("the user's clipboard is untouched", clip_after == clip_before, format!("sequence {clip_before} -> {clip_after}"));
+    r.finish()
+}
+
+/// One master, both isolation modes: `isolate: "desktop"` brings the hidden desktop's agent in
+/// beside the child session's, `isolate: "child"` stays with the latter, and each target is served
+/// by its own agent. `child_sid` is the target the child bench already opened there.
+fn both_isolation_modes(c: &Client, r: &mut Report, child_sid: &str) {
+    let mut opened = Vec::new();
+    for mode in ["desktop", "child"] {
+        let (e, t) = c.call("target", json!({"action": "isolate", "app": "fx-win32", "isolate": mode})).unwrap_or_else(|e| (true, e));
+        let id = first_token(&t);
+        r.check(&format!("isolate: \"{mode}\" from the same master: an s-target with its element list"), !e && id.starts_with('s') && t.contains("btn \"Add\""), t.lines().next().unwrap_or(""));
+        opened.push(id);
+    }
+    let (did, cid) = (opened[0].clone(), opened[1].clone());
+    for id in [&did, &cid] {
+        let (e, t) = c.call("act", json!({"target_id": id, "steps": [{"op": "click", "name": "Add", "expect": "text:Count: 1"}]})).unwrap_or_else(|e| (true, e));
+        r.check(&format!("{id}: a click through its own agent lands while the other mode's runs"), !e, t.lines().next().unwrap_or(""));
+    }
+    let (_, list) = c.call("target", json!({"action": "list"})).unwrap_or_else(|e| (true, e));
+    let listed = |id: &str, label: &str| list.lines().any(|l| l.starts_with(&format!("{id} {label} \"")));
+    r.check(
+        "target list labels each isolated target with its mode",
+        listed(&did, "isolated") && listed(&cid, "isolated child") && listed(child_sid, "isolated child"),
+        crate_clip(&list),
+    );
+    let st = status(c);
+    let (desk, child) = (&st["agents"]["desktop"], &st["agents"]["child"]);
+    r.check(
+        "cua/status: both agents at once, the hidden desktop's in this session without real input, the child's with it; agent is the child's",
+        desk["real_input"] == false
+            && desk["session"] == cua_mcp::win::current_session()
+            && child["real_input"] == true
+            && child["session"] == st["child_session"]
+            && desk["pid"] != child["pid"]
+            && st["agent"] == *child,
+        format!("agents {} agent {} child session {}", st["agents"], st["agent"], st["child_session"]),
+    );
+    for id in [&did, &cid] {
+        let (e, t) = c.call("target", json!({"action": "close", "target_id": id})).unwrap_or_else(|e| (true, e));
+        r.check(&format!("close {id} through its own agent"), !e, t);
+    }
+}
+
+/// The session-agent path without a child session: a test agent in this session (background
+/// input only) serves `target isolate`; it is killed mid-run and must come back by itself.
+fn agentrpc() -> i32 {
+    let mut r = Report::new();
+    let mut ti = TestInstance::new("ag");
+    ti.envs.push(("CUA_AGENT_TEST", "1".into()));
+    let watch = watchdog::start();
+    let c = ti.client(Elicit::Accept).expect("client");
+    let t0 = Instant::now();
+    let (e, t) = c.call("target", json!({"action": "isolate", "app": "fx-win32"})).unwrap();
+    println!("--- isolate ->\n{t}");
+    let sid = first_token(&t);
+    r.check("isolate starts the agent and the app, first list", !e && sid.starts_with('s') && t.contains("btn \"Add\""), format!("{} in {} ms", t.lines().next().unwrap_or(""), t0.elapsed().as_millis()));
+    let st = status(&c);
+    let agent_pid = st["agent"]["pid"].as_u64().unwrap_or(0) as u32;
+    r.check("status shows the agent (test mode: no real input)", agent_pid != 0 && st["agent"]["real_input"] == false, format!("{}", st["agent"]));
+    let (e, t) = c
+        .call("act", json!({"target_id": sid, "steps": [
+            {"op": "click", "name": "Add"},
+            {"op": "click", "name": "Add", "expect": "text:Count: 2"},
+            {"op": "type", "name": "Name:", "text": "Ada"},
+            {"op": "click", "name": "Agree to terms"},
+            {"op": "select", "name": "City:", "text": "Madrid"},
+            {"op": "click", "name": "Submit", "expect": "text:Submitted: Ada, Madrid, agree=true"}
+        ]}))
+        .unwrap();
+    println!("--- act ->\n{t}");
+    r.check("6 steps through the agent", !e, t.lines().next().unwrap_or(""));
+    let (e, t) = c.call("vision", json!({"target_id": sid, "mode": "ocr"})).unwrap();
+    r.check("vision through the agent (frame as PNG over the pipe)", !e && t.contains("Submitted"), crate_clip(&t));
+    let (_, t) = c.call("target", json!({"action": "list"})).unwrap();
+    r.check("target list includes the session target", t.lines().any(|l| l.starts_with(&sid)), crate_clip(&t));
+    let _ = stats(&c, true);
+    for _ in 0..50 {
+        let _ = c.call("observe", json!({"target_id": sid}));
+    }
+    let s = stats(&c, true);
+    let p95 = s["observe"]["p95_ms"].as_f64().unwrap_or(f64::MAX);
+    r.check("observe through the agent <= 30 ms p95", p95 <= 30.0, format!("p50 {} ms, p95 {p95} ms (n=50)", s["observe"]["p50_ms"]));
+    kill_pid(agent_pid);
+    std::thread::sleep(Duration::from_millis(300));
+    let t1 = Instant::now();
+    let (e, t) = c.call("observe", json!({"target_id": sid, "mode": "full"})).unwrap();
+    let st = status(&c);
+    let new_pid = st["agent"]["pid"].as_u64().unwrap_or(0) as u32;
+    r.check(
+        "agent killed: the next call restarts it and the target survives",
+        !e && new_pid != 0 && new_pid != agent_pid && t.contains("=\"Ada\""),
+        format!("new agent pid {new_pid} in {} ms; {}", t1.elapsed().as_millis(), crate_clip(&t)),
+    );
+    let (e, t) = c.call("target", json!({"action": "close", "target_id": sid})).unwrap();
+    r.check("close the session target", !e, t);
+    let master = st["pid"].as_u64().unwrap_or(0) as u32;
+    c.close();
+    kill_pid(new_pid);
+    kill_pid(master);
+    let w = watch.stop();
+    let v = w.violations();
+    r.check("FocusWatchdog: 0 violations", v.is_empty(), if v.is_empty() { format!("{} fg changes, all user-caused", w.fg.len()) } else { v.join("; ") });
+    r.finish()
+}
+
+/// A pixel-only app (custom-drawn GDI or DirectX): launch parked, read every label by OCR, find
+/// the buttons as boxes, click one by pixels and read the result. Returns the target id.
+fn pixel_app(c: &Client, r: &mut Report, app: &str, labels: &[&str], buttons: &[&str], click: &str, after: &str) -> String {
+    let (e, t) = c.call("target", json!({"action": "launch", "app": app, "isolate": "none"})).unwrap();
+    let id = first_token(&t);
+    r.check(&format!("{app}: launch parked"), !e && id.starts_with('w'), t.lines().next().unwrap_or(""));
+    let (e, t) = c.call("vision", json!({"target_id": id, "mode": "ocr"})).unwrap();
+    println!("--- {app} ocr ->\n{t}");
+    let lines = ocr_lines(&t);
+    let missing: Vec<&str> = labels.iter().copied().filter(|w| ocr_at(&lines, w).is_none()).collect();
+    r.check(&format!("{app}: OCR reads every label of the parked window"), !e && missing.is_empty(), format!("missing {missing:?}"));
+    let (e, t) = c.call("vision", json!({"target_id": id, "mode": "boxes"})).unwrap();
+    println!("--- {app} boxes ->\n{t}");
+    let boxes = box_list(&t);
+    let hits = buttons
+        .iter()
+        .filter(|w| ocr_at(&lines, w).is_some_and(|(x, y)| boxes.iter().any(|b| inside(b, x, y) && b.2 >= 100.0 && b.3 >= 30.0)))
+        .count();
+    r.check(&format!("{app}: boxes find the drawn buttons whole"), !e && hits == buttons.len(), format!("{hits}/{}, {} boxes", buttons.len(), boxes.len()));
+    match ocr_at(&lines, click) {
+        Some((x, y)) => {
+            let (e, t) = c.call("act", json!({"target_id": id, "steps": [{"op": "click", "x": x, "y": y}]})).unwrap();
+            let (_, t2) = c.call("vision", json!({"target_id": id, "mode": "ocr"})).unwrap();
+            r.check(&format!("{app}: pixel click on \"{click}\" lands (posted, cursor untouched)"), !e && t2.contains(after), format!("{} | {}", t.lines().next().unwrap_or(""), crate_clip(&t2)));
+        }
+        None => r.check(&format!("{app}: pixel click on \"{click}\" lands (posted, cursor untouched)"), false, "label not found"),
+    }
+    id
+}
+
+fn window_titled(exe: &str, title: &str) -> Option<windows::Win32::Foundation::HWND> {
+    cua_mcp::win::running_processes()
+        .into_iter()
+        .filter(|(_, n)| n == exe)
+        .flat_map(|(p, _)| cua_mcp::win::windows_of(p))
+        .find(|h| cua_mcp::win::title(*h) == title)
+}
+
+/// OpenGL (legacy WGL, fx-gl) through the vision path, apart from `vision`: it renders, yet its
+/// frames do not reach DWM while the window is parked. Also what a GL target costs in GPU memory.
+fn vision_gl() -> i32 {
+    let mut r = Report::new();
+    let ti = TestInstance::new("vigl");
+    let watch = watchdog::start();
+    let c = ti.client(Elicit::Accept).expect("client");
+    let gid = pixel_app(&c, &mut r, "fx-gl", &["GL Test", "Start", "Options", "Quit", "Clicked: none"], &["Start", "Options", "Quit"], "Options", "Clicked: Options");
+    unsafe { std::env::set_var("CUA_CAPTURE", "wgc") };
+    let got = window_titled("fx-gl.exe", "FX GL Test").ok_or("no window".to_string()).and_then(cua_mcp::vision::capture_window).and_then(|f| {
+        let full = cua_mcp::vision::Region { x: 0, y: 0, w: f.width, h: f.height };
+        cua_mcp::vision::ocr::recognize(&f, full, "FX GL Test")
+    });
+    unsafe { std::env::remove_var("CUA_CAPTURE") };
+    r.check("WGC fallback reads fx-gl.exe", got.as_ref().is_ok_and(|l| l.iter().any(|l| l.text == "GL Test")), got.map(|l| l.len().to_string() + " lines").unwrap_or_else(|e| e));
+    // Where nobody sees the desktop, the window keeps its place on a monitor: no help to OpenGL either.
+    let (e, t) = c.call("target", json!({"action": "isolate", "app": "fx-gl"})).unwrap_or_else(|e| (true, e));
+    let sid = first_token(&t);
+    let (_, o) = c.call("vision", json!({"target_id": sid, "mode": "ocr"})).unwrap_or_default();
+    let missing: Vec<&str> = ["GL Test", "Start", "Options", "Quit"].into_iter().filter(|w| !o.contains(w)).collect();
+    r.check("fx-gl on the hidden desktop: OCR reads its labels", !e && missing.is_empty(), format!("missing {missing:?}; {}", o.lines().next().unwrap_or("")));
+    let _ = c.call("target", json!({"action": "close", "target_id": sid}));
+    std::thread::sleep(Duration::from_secs(10));
+    let st = status(&c);
+    let pid = st["pid"].as_u64().unwrap_or(0) as u32;
+    let open = gpumem::usage(pid, "Dedicated Usage");
+    let _ = c.call("target", json!({"action": "close", "target_id": gid}));
+    std::thread::sleep(Duration::from_secs(5));
+    let closed = gpumem::usage(pid, "Dedicated Usage");
+    r.check(
+        "a GL target and its captures leave 0 dedicated VRAM in the master",
+        open == Some(0) && closed == Some(0),
+        format!("dedicated {open:?} B while open, {closed:?} B after close"),
+    );
+    c.close();
+    kill_pid(pid);
+    let w = watch.stop();
+    let v = w.violations();
+    r.check("FocusWatchdog: 0 violations", v.is_empty(), if v.is_empty() { format!("{} fg changes, all user-caused", w.fg.len()) } else { v.join("; ") });
+    r.finish()
+}
+
+/// Pixels: capture of parked windows (GDI children, GDI canvas, DirectX), CV boxes, OCR, crops,
+/// pixel clicks, the web path through CDP screenshots, the WGC fallback; no GPU memory at idle.
+fn vision() -> i32 {
+    let mut r = Report::new();
+    let port = site::start();
+    let mut ti = TestInstance::new("vi");
+    ti.envs.push(("CUA_CHROME_MODE", "headless".into()));
+    let watch = watchdog::start();
+    let c = ti.client(Elicit::Accept).expect("client");
+
+    let cid = pixel_app(&c, &mut r, "fx-canvas", &["Canvas Test", "Save", "Open", "Quit", "Clicked: none"], &["Save", "Open", "Quit"], "Open", "Clicked: Open");
+    let did = pixel_app(&c, &mut r, "fx-dx", &["DX Test", "Play", "Settings", "Exit", "Pressed: none"], &["Play", "Settings", "Exit"], "Settings", "Pressed: Settings");
+    if let Some(h) = window_titled("fx-dx.exe", "FX DX Test") {
+        println!("    fx-dx window dpi {} scale {:.2} at {:?}", cua_mcp::win::dpi_of(h), cua_mcp::win::logical_scale(h), cua_mcp::win::frame_bounds(h).unwrap_or_default());
+    }
+    let raw = c
+        .request("tools/call", json!({"name": "vision", "arguments": {"target_id": cid, "mode": "crop", "region": "30,70,520,60"}}), Duration::from_secs(30))
+        .unwrap_or(Value::Null);
+    let content = raw["result"]["content"].as_array().cloned().unwrap_or_default();
+    let img = content.iter().find(|p| p["type"] == "image");
+    let (ok, n) = img.map(|i| webp_ok(i["data"].as_str().unwrap_or(""))).unwrap_or((false, 0));
+    let mime_ok = img.is_some_and(|i| i["mimeType"] == "image/webp");
+    r.check("crop is a small WebP of the region", ok && mime_ok && n < 40_000, format!("{n} bytes; {}", content.first().and_then(|p| p["text"].as_str()).unwrap_or("")));
+
+    // A Win32 form: its child controls never paint off-screen, yet vision must see them.
+    let (e, t) = c.call("target", json!({"action": "launch", "app": "fx-win32", "isolate": "none"})).unwrap();
+    let wid = first_token(&t);
+    r.check("fx-win32: launch parked", !e && t.contains("btn \"Add\""), t.lines().next().unwrap_or(""));
+    let (e, t) = c.call("vision", json!({"target_id": wid, "mode": "ocr"})).unwrap();
+    println!("--- fx-win32 ocr ->\n{t}");
+    let wl = ocr_lines(&t);
+    let (_, tb) = c.call("vision", json!({"target_id": wid, "mode": "boxes"})).unwrap();
+    let wb = box_list(&tb);
+    let want = ["Count: 0", "Add", "Name:", "Agree to terms", "City:", "Submit", "Not submitted"];
+    let read = want.iter().filter(|w| ocr_near(&wl, w)).count();
+    let boxed = ["Add", "Submit"].into_iter().filter(|w| ocr_at(&wl, w).is_some_and(|(x, y)| wb.iter().any(|b| inside(b, x, y)))).count();
+    r.check(
+        "fx-win32 (8 pt text): OCR reads >= 6/7 child labels within 25%, boxes cover the buttons",
+        !e && read >= want.len() - 1 && boxed == 2,
+        format!("ocr {read}/{}, boxed {boxed}/2", want.len()),
+    );
+    // A frame taken right after an action shows its result (GDI paints are not read from DWM's
+    // lagging copy).
+    let (e, _) = c.call("act", json!({"target_id": wid, "steps": [{"op": "click", "name": "Add"}]})).unwrap();
+    let (_, t) = c.call("vision", json!({"target_id": wid, "mode": "ocr"})).unwrap();
+    r.check("fx-win32: a frame right after a click shows its result", !e && ocr_near(&ocr_lines(&t), "Count: 1"), crate_clip(&t));
+
+    // The web path: CDP screenshot of a headless tab.
+    let (e, t) = c.call("target", json!({"action": "open_url", "url": format!("http://127.0.0.1:{port}/")})).unwrap();
+    let tid = first_token(&t);
+    let (e2, t2) = c.call("vision", json!({"target_id": tid, "mode": "ocr"})).unwrap();
+    r.check("web tab: OCR over the CDP screenshot reads the login form", !e && !e2 && t2.contains("Sign in"), crate_clip(&t2));
+
+    // The WGC fallback still sees custom-drawn and DirectX windows (run here, in the bench process).
+    unsafe { std::env::set_var("CUA_CAPTURE", "wgc") };
+    for (exe, title, label) in [("fx-canvas.exe", "FX Canvas Test", "Canvas Test"), ("fx-dx.exe", "FX DX Test", "DX Test")] {
+        let got = window_titled(exe, title).ok_or("no window".to_string()).and_then(cua_mcp::vision::capture_window).and_then(|f| {
+            let full = cua_mcp::vision::Region { x: 0, y: 0, w: f.width, h: f.height };
+            cua_mcp::vision::ocr::recognize(&f, full, title)
+        });
+        let ok = got.as_ref().is_ok_and(|l| l.iter().any(|l| l.text == label));
+        r.check(&format!("WGC fallback reads {exe}"), ok, got.map(|l| l.into_iter().map(|l| l.text).collect::<Vec<_>>().join(" | ")).unwrap_or_else(|e| e));
+    }
+    unsafe { std::env::remove_var("CUA_CAPTURE") };
+
+    // Latency series in this build.
+    let _ = stats(&c, true);
+    for _ in 0..50 {
+        let _ = c.call("vision", json!({"target_id": cid, "mode": "boxes"}));
+        let _ = c.call("vision", json!({"target_id": did, "mode": "boxes"}));
+    }
+    for _ in 0..20 {
+        let _ = c.call("vision", json!({"target_id": did, "mode": "ocr"}));
+        let _ = c.call("vision", json!({"target_id": did, "mode": "crop", "region": "0,0,300,150"}));
+    }
+    let s = stats(&c, true);
+    let ms = |k: &str, f: &str| s[k][f].as_f64().unwrap_or(f64::MAX);
+    r.check(
+        "vision boxes (capture + CV) <= 50 ms p95",
+        ms("vision.boxes", "p95_ms") <= 50.0,
+        format!("p50 {} ms, p95 {} ms (n=100)", ms("vision.boxes", "p50_ms"), ms("vision.boxes", "p95_ms")),
+    );
+    println!(
+        "    ocr p50 {} p95 {} ms; crop p50 {} p95 {} ms (n=20 each)",
+        ms("vision.ocr", "p50_ms"),
+        ms("vision.ocr", "p95_ms"),
+        ms("vision.crop", "p50_ms"),
+        ms("vision.crop", "p95_ms")
+    );
+
+    // Idle: nothing on the GPU, small working set.
+    std::thread::sleep(Duration::from_secs(10));
+    let st = status(&c);
+    let pid = st["pid"].as_u64().unwrap_or(0) as u32;
+    let idle = (gpumem::usage(pid, "Dedicated Usage"), gpumem::usage(pid, "Shared Usage"));
+    r.check(
+        "idle: 0 dedicated VRAM in the master",
+        idle.0 == Some(0),
+        format!("dedicated {:?} B, shared {:?} B", idle.0, idle.1),
+    );
+    let ws = st["working_set"].as_u64().unwrap_or(u64::MAX);
+    r.check("idle: master working set < 80 MB", ws < 80 << 20, format!("{:.1} MB, {} handles, {} threads", ws as f64 / 1048576.0, st["handles"], st["threads"]));
+
+    for id in [&cid, &did, &wid, &tid] {
+        let _ = c.call("target", json!({"action": "close", "target_id": id}));
+    }
+    c.close();
+    kill_pid(pid);
+
+    // A master that captured through WGC (its fallback for windows DWM's copy misses) gives the
+    // GPU memory back too.
+    let mut tw = TestInstance::new("viwgc");
+    tw.envs.push(("CUA_CAPTURE", "wgc".into()));
+    let cw = tw.client(Elicit::Accept).expect("client");
+    let (_, t) = cw.call("target", json!({"action": "launch", "app": "fx-canvas", "isolate": "none"})).unwrap_or_default();
+    let id = first_token(&t);
+    // DWM composes a parked window only once its copy is asked for: the real fallback runs right
+    // after PrintWindow, so ask for it here too.
+    if let Some(h) = window_titled("fx-canvas.exe", "FX Canvas Test") {
+        let _ = print_window(h, 3);
+    }
+    let (e, t) = cw.call("vision", json!({"target_id": id, "mode": "ocr"})).unwrap_or_else(|e| (true, e));
+    std::thread::sleep(Duration::from_secs(10));
+    let st = status(&cw);
+    let wpid = st["pid"].as_u64().unwrap_or(0) as u32;
+    let vram = gpumem::usage(wpid, "Dedicated Usage");
+    r.check(
+        "WGC captures (in their helper) leave 0 dedicated VRAM in the master",
+        !e && t.contains("Canvas Test") && vram == Some(0),
+        format!("dedicated {vram:?} B; {}", t.lines().next().unwrap_or("")),
+    );
+    let _ = cw.call("target", json!({"action": "close", "target_id": id}));
+    cw.close();
+    kill_pid(wpid);
+    let w = watch.stop();
+    let v = w.violations();
+    r.check("FocusWatchdog: 0 violations", v.is_empty(), if v.is_empty() { format!("{} fg changes, all user-caused", w.fg.len()) } else { v.join("; ") });
+    r.finish()
+}
+
+/// Save what vision sees as PNG: `cua-bench shot <app|url> <out-prefix>`; one crop right after
+/// launch, one a second later.
+fn shot(what: &str, prefix: &str) -> i32 {
+    let ti = TestInstance::new("shot");
+    let c = ti.client(Elicit::Accept).expect("client");
+    // `isolate:<app>` isolates it (CUA_ISOLATE picks the hidden desktop or the child session).
+    let args = match what.strip_prefix("isolate:") {
+        Some(app) => json!({"action": "isolate", "app": app}),
+        None if what.starts_with("http") => json!({"action": "open_url", "url": what}),
+        None => json!({"action": "launch", "app": what}),
+    };
+    let (e, t) = c.call("target", args).unwrap();
+    println!("{t}");
+    if e {
+        let pid = status(&c)["pid"].as_u64().unwrap_or(0) as u32;
+        c.close();
+        kill_pid(pid);
+        return 1;
+    }
+    let id = first_token(&t);
+    for (i, wait) in [0u64, 1000].into_iter().enumerate() {
+        std::thread::sleep(Duration::from_millis(wait));
+        let raw = c
+            .request("tools/call", json!({"name": "vision", "arguments": {"target_id": id, "mode": "crop"}}), Duration::from_secs(30))
+            .unwrap_or(Value::Null);
+        let content = raw["result"]["content"].as_array().cloned().unwrap_or_default();
+        let Some(img) = content.iter().find(|p| p["type"] == "image") else {
+            println!("no image: {raw}");
+            continue;
+        };
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(img["data"].as_str().unwrap_or("")).unwrap_or_default();
+        let path = format!("{prefix}-{i}.png");
+        match webp_to_png(&bytes, &path) {
+            Ok((w, h)) => println!("{path}: {w}x{h} ({})", content[0]["text"].as_str().unwrap_or("")),
+            Err(e) => println!("{path}: {e}"),
+        }
+    }
+    let _ = c.call("target", json!({"action": "close", "target_id": id}));
+    let pid = status(&c)["pid"].as_u64().unwrap_or(0) as u32;
+    c.close();
+    kill_pid(pid);
+    0
+}
+
+/// An app isolated on the hidden desktop: its first element list, then what OCR reads of it there.
+fn isoshot(app: &str) -> i32 {
+    let ti = TestInstance::new("isoshot");
+    let c = ti.client(Elicit::Accept).expect("client");
+    let (e, t) = c.call("target", json!({"action": "isolate", "app": app})).unwrap_or_else(|e| (true, e));
+    println!("{t}");
+    if !e {
+        let id = first_token(&t);
+        std::thread::sleep(Duration::from_millis(800));
+        let (_, o) = c.call("vision", json!({"target_id": id, "mode": "ocr"})).unwrap_or_default();
+        println!("{o}");
+    }
+    let pid = status(&c)["pid"].as_u64().unwrap_or(0) as u32;
+    c.close();
+    kill_pid(pid);
+    0
+}
+
+fn webp_to_png(webp: &[u8], path: &str) -> Result<(u32, u32), String> {
+    let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(webp)).map_err(|e| e.to_string())?;
+    let (w, h) = dec.dimensions();
+    let alpha = dec.has_alpha();
+    let mut buf = vec![0u8; dec.output_buffer_size().ok_or("too large")?];
+    dec.read_image(&mut buf).map_err(|e| e.to_string())?;
+    let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
+    enc.set_color(if alpha { png::ColorType::Rgba } else { png::ColorType::Rgb });
+    enc.set_depth(png::BitDepth::Eight);
+    let mut wr = enc.write_header().map_err(|e| e.to_string())?;
+    wr.write_image_data(&buf).map_err(|e| e.to_string())?;
+    Ok((w, h))
+}
+
+/// Which part of the master holds GPU memory: WGC capture, CDP screenshots, OCR.
+/// GPU memory of a master that captures through WGC: after one capture, after the device is
+/// released, after more captures (a leak per capture grows, a one-time residue does not).
+fn gpuprobe() -> i32 {
+    let port = site::start();
+    let mut ti = TestInstance::new("gp");
+    ti.envs.push(("CUA_CHROME_MODE", "headless".into()));
+    ti.envs.push(("CUA_CAPTURE", "wgc".into()));
+    let c = ti.client(Elicit::Accept).expect("client");
+    let pid = status(&c)["pid"].as_u64().unwrap_or(0) as u32;
+    let show = |label: &str| {
+        let st = status(&c);
+        println!(
+            "{label:<34} dedicated {:>10?} shared {:>10?} ws {:.1} MB",
+            gpumem::usage(pid, "Dedicated Usage"),
+            gpumem::usage(pid, "Shared Usage"),
+            st["working_set"].as_f64().unwrap_or(0.0) / 1048576.0
+        );
+    };
+    show("master started");
+    let (_, t) = c.call("target", json!({"action": "open_url", "url": format!("http://127.0.0.1:{port}/")})).unwrap();
+    let tid = first_token(&t);
+    show("web tab opened");
+    let _ = c.call("vision", json!({"target_id": tid, "mode": "crop"}));
+    show("CDP screenshot + webp");
+    let _ = c.call("vision", json!({"target_id": tid, "mode": "ocr"}));
+    show("OCR (no WGC)");
+    std::thread::sleep(Duration::from_secs(10));
+    show("10 s later");
+    let (_, t) = c.call("target", json!({"action": "launch", "app": "fx-canvas", "isolate": "none"})).unwrap();
+    let cid = first_token(&t);
+    let _ = c.call("vision", json!({"target_id": cid, "mode": "boxes"}));
+    show("WGC capture + CV");
+    std::thread::sleep(Duration::from_secs(10));
+    show("10 s later (device released?)");
+    let _ = c.call("vision", json!({"target_id": cid, "mode": "boxes"}));
+    std::thread::sleep(Duration::from_secs(10));
+    show("1 more capture, 10 s later");
+    for _ in 0..5 {
+        let _ = c.call("vision", json!({"target_id": cid, "mode": "boxes"}));
+    }
+    std::thread::sleep(Duration::from_secs(10));
+    show("5 more captures, 10 s later");
+    for id in [&tid, &cid] {
+        let _ = c.call("target", json!({"action": "close", "target_id": id}));
+    }
+    c.close();
+    kill_pid(pid);
+    0
+}
+
+fn save_frame(f: &cua_mcp::engine::Frame, path: &str) {
+    let mut rgba = f.bgra.clone();
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[3] = 255;
+    }
+    let file = std::fs::File::create(path).unwrap();
+    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), f.width, f.height);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    enc.write_header().unwrap().write_image_data(&rgba).unwrap();
+    println!("{path}: {}x{}", f.width, f.height);
+}
+
+/// GDI capture through WM_PRINT: the window paints itself and its children into memory.
+fn print_window(h: windows::Win32::Foundation::HWND, flags: u32) -> Option<cua_mcp::engine::Frame> {
+    use windows::Win32::Graphics::Gdi::*;
+    use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+    let (_, _, w, ht) = cua_mcp::win::client_rect_screen(h)?;
+    unsafe {
+        let screen = GetDC(None);
+        let mem = CreateCompatibleDC(Some(screen));
+        let bi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -ht,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bmp = CreateDIBSection(Some(mem), &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+        let old = SelectObject(mem, bmp.into());
+        let ok = PrintWindow(h, mem, PRINT_WINDOW_FLAGS(flags)).as_bool();
+        let n = (w * ht * 4) as usize;
+        let bgra = std::slice::from_raw_parts(bits as *const u8, n).to_vec();
+        SelectObject(mem, old);
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+        if !ok {
+            println!("PrintWindow(flags {flags}) failed");
+        }
+        Some(cua_mcp::engine::Frame { width: w as u32, height: ht as u32, bgra })
+    }
+}
+
+/// Start a fixture with its first window directly off-screen; returns (pid, hwnd).
+fn start_offscreen(app: &str, title: &str) -> Option<(u32, windows::Win32::Foundation::HWND)> {
+    use windows::Win32::System::Threading::*;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
+    let exe = std::env::current_exe().unwrap().with_file_name(format!("{app}.exe"));
+    let mut cmd: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain(Some(0)).collect();
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESHOWWINDOW | STARTF_USEPOSITION,
+        wShowWindow: SW_SHOWNOACTIVATE.0 as u16,
+        dwX: cua_mcp::win::PARK_X as u32,
+        dwY: cua_mcp::win::PARK_Y as u32,
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessW(None, Some(windows::core::PWSTR(cmd.as_mut_ptr())), None, None, false, BELOW_NORMAL_PRIORITY_CLASS, None, None, &si, &mut pi)
+            .ok()?;
+        let _ = windows::Win32::Foundation::CloseHandle(pi.hThread);
+        let _ = windows::Win32::Foundation::CloseHandle(pi.hProcess);
+    }
+    let t0 = Instant::now();
+    loop {
+        if let Some(h) = cua_mcp::win::windows_of(pi.dwProcessId).into_iter().find(|h| cua_mcp::win::title(*h) == title) {
+            cua_mcp::win::park_offscreen(h);
+            return Some((pi.dwProcessId, h));
+        }
+        if t0.elapsed() > Duration::from_secs(10) {
+            kill_pid(pi.dwProcessId);
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
+
+/// EXPERIMENT: OCR of small Win32 text at several enlargements.
+fn ocrscale() -> i32 {
+    let Some((pid, h)) = start_offscreen("fx-win32", "FX Win32 Test") else { return 1 };
+    std::thread::sleep(Duration::from_millis(500));
+    let f = cua_mcp::vision::capture_window(h).unwrap();
+    let full = cua_mcp::vision::Region { x: 0, y: 0, w: f.width, h: f.height };
+    let show = |name: &str, fr: &cua_mcp::engine::Frame, k: f64| {
+        let r = cua_mcp::vision::Region { x: 0, y: 0, w: fr.width, h: fr.height };
+        let t = Instant::now();
+        let lines = cua_mcp::vision::ocr::recognize_scaled(fr, r, "FX Win32 Test", k).unwrap_or_default();
+        println!("{name:<16} {:>4.0} ms: {}", t.elapsed().as_secs_f64() * 1000.0, lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" | "));
+    };
+    let nearest = |n: u32| {
+        let (w, h) = (f.width * n, f.height * n);
+        let mut b = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let s = (((y / n) * f.width + x / n) * 4) as usize;
+                let o = ((y * w + x) * 4) as usize;
+                b[o..o + 4].copy_from_slice(&f.bgra[s..s + 4]);
+            }
+        }
+        cua_mcp::engine::Frame { width: w, height: h, bgra: b }
+    };
+    let gray = |fr: &cua_mcp::engine::Frame| {
+        let mut g = fr.clone();
+        let lum: Vec<u8> = fr.bgra.chunks_exact(4).map(|p| ((p[2] as u32 * 77 + p[1] as u32 * 150 + p[0] as u32 * 29) >> 8) as u8).collect();
+        let (lo, hi) = (*lum.iter().min().unwrap() as f64, *lum.iter().max().unwrap() as f64);
+        for (px, l) in g.bgra.chunks_exact_mut(4).zip(lum) {
+            let v = ((l as f64 - lo) / (hi - lo).max(1.0) * 255.0) as u8;
+            px[..3].copy_from_slice(&[v, v, v]);
+        }
+        g
+    };
+    for n in [2, 3, 4] {
+        show(&format!("nearest x{n}"), &nearest(n), 1.0);
+    }
+    for k in [2.0, 3.0, 4.0] {
+        show(&format!("bilinear x{k}"), &f, k);
+    }
+    let g = gray(&f);
+    for k in [3.0, 4.0] {
+        show(&format!("gray+bilin x{k}"), &g, k);
+    }
+    let _ = full;
+    kill_pid(pid);
+    0
+}
+
+/// EXPERIMENT: which capture method sees parked windows correctly, and how fast: WGC vs
+/// PrintWindow (client only) vs PrintWindow (client, full content), on GDI children, GDI canvas, DX.
+fn capturetest(prefix: &str) -> i32 {
+    for (app, title) in [("fx-win32", "FX Win32 Test"), ("fx-canvas", "FX Canvas Test"), ("fx-dx", "FX DX Test"), ("fx-gl", "FX GL Test")] {
+        let Some((pid, h)) = start_offscreen(app, title) else {
+            println!("{app}: no window");
+            continue;
+        };
+        std::thread::sleep(Duration::from_millis(600));
+        println!("== {app} at {:?}", cua_mcp::win::frame_bounds(h));
+        let times = |name: &str, f: &dyn Fn() -> Option<cua_mcp::engine::Frame>| {
+            let mut ms = Vec::new();
+            let mut last = None;
+            for _ in 0..6 {
+                let t = Instant::now();
+                last = f();
+                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            ms.remove(0);
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!("  {name:<14} median {:.1} ms, max {:.1} ms", ms[ms.len() / 2], ms[ms.len() - 1]);
+            if let Some(fr) = last {
+                save_frame(&fr, &format!("{prefix}-{app}-{name}.png"));
+            }
+        };
+        times("wgc", &|| cua_mcp::vision::capture_window(h).map_err(|e| println!("  wgc: {e}")).ok());
+        times("print", &|| print_window(h, 1));
+        times("print-full", &|| print_window(h, 3));
+        kill_pid(pid);
+    }
+    0
+}
+
+fn crate_clip(s: &str) -> String {
+    let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    one.chars().take(140).collect()
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match args.first().map(String::as_str) {
+        Some("phase0") => phase0(),
+        Some("web20") => web20(args.get(1).map(String::as_str).unwrap_or("headless")),
+        Some("webx") => webx(),
+        Some("desk") => desk(),
+        Some("vision") if args.get(1).map(String::as_str) == Some("gl") => vision_gl(),
+        Some("vision") => vision(),
+        Some("detect") => detect::detect(),
+        Some("hud") => hud::hud(),
+        Some("live") => live::live(),
+        Some("audit") => audit::audit(),
+        Some("apps") => apps::apps(args.get(1).map(String::as_str).unwrap_or("wpf")),
+        Some("isolate") => isolate::isolate(args.get(1).map(String::as_str) == Some("electron")),
+        Some("watch") => {
+            // FocusWatchdog around a run started elsewhere: until <stopfile> appears (at most <secs>).
+            let stop = std::path::PathBuf::from(args.get(1).map(String::as_str).unwrap_or("watch.stop"));
+            let secs: u64 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(1800);
+            let w = watchdog::start();
+            let t0 = Instant::now();
+            while !stop.exists() && t0.elapsed() < Duration::from_secs(secs) {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let log = w.stop();
+            let v = log.violations();
+            println!("watched {:.0} s: {} fg changes, {} user input events, violations: {}", t0.elapsed().as_secs_f64(), log.fg.len(), log.user_events, v.len());
+            for x in &v {
+                println!("  {x}");
+            }
+            if v.is_empty() { 0 } else { 1 }
+        }
+        Some("site") => {
+            // Serve the shop fixture for a live client run, until killed (30 min at most).
+            let port = site::start();
+            println!("http://127.0.0.1:{port}/");
+            std::thread::sleep(Duration::from_secs(1800));
+            0
+        }
+        Some("hudshots") => hud::hudshots(args.get(1).map(String::as_str).unwrap_or("hudshots")),
+        Some("agentrpc") => agentrpc(),
+        // The user's logon tasks the child-session watch knows, with their trigger delays.
+        Some("logontasks") => match cua_mcp::logon_tasks::list() {
+            Ok(v) => {
+                v.iter().for_each(|(p, d)| println!("{p}  delay {} s", d.as_secs()));
+                println!("{} logon tasks", v.len());
+                0
+            }
+            Err(e) => {
+                println!("{e}");
+                1
+            }
+        },
+        // Failed Windows sign-ins by a browser in the last <minutes> (the check web20 and e2e run).
+        Some("signins") => {
+            let mins = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(30u64);
+            match browser_failed_signins(Duration::from_secs(mins * 60)) {
+                Ok(v) => {
+                    v.iter().for_each(|l| println!("{l}"));
+                    println!("{} failed sign-ins by a browser in {mins} min", v.len());
+                    0
+                }
+                Err(e) => {
+                    println!("{e}");
+                    1
+                }
+            }
+        }
+        Some("e2e") => e2e::e2e(),
+        Some("childgpu") => e2e::gpu_in_child(),
+        Some("menus") => menus::menus(),
+        Some("child") => child(args.get(1).and_then(|v| v.parse().ok()).unwrap_or(100)),
+        Some("shot") => shot(args.get(1).map(String::as_str).unwrap_or("fx-win32"), args.get(2).map(String::as_str).unwrap_or("shot")),
+        Some("isoshot") => isoshot(args.get(1).map(String::as_str).unwrap_or("fx-gl")),
+        Some("gpuprobe") => gpuprobe(),
+        Some("ocrscale") => ocrscale(),
+        Some("capturetest") => capturetest(args.get(1).map(String::as_str).unwrap_or("cap")),
+        _ => {
+            eprintln!("usage: cua-bench phase0 | web20 [headless|parked] | webx | desk | hud | hudshots <dir> | live | audit | apps [wpf|electron|winui] | isolate [electron] | vision [gl] | isoshot <app> | capturetest <prefix> | site | watch <stopfile> [secs] | agentrpc | child [100|150] | shot <app|url> <prefix> | gpuprobe");
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_lockout_counter_vouches_only_when_no_sign_in_reset_it() {
+        let at = |bad, logons| SigninCounters { bad, logons };
+        assert_eq!(counter_failures(at(0, 896), at(0, 896)), Ok(Vec::new()));
+        assert_eq!(counter_failures(at(2, 896), at(3, 896)).map(|v| v.len()), Ok(1), "a failed sign-in raises the counter");
+        assert!(counter_failures(at(1, 896), at(0, 897)).is_err(), "a sign-in in between hides what came before it");
+    }
+}

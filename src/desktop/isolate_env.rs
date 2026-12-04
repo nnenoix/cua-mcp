@@ -1,0 +1,291 @@
+//! Profile and environment isolation for apps started inside `target isolate` (hidden desktop or
+//! child session): keeps a second copy of a single-instance app (VS Code, Telegram, Discord,
+//! Chrome...) from finding the user's open instance through shared profile files and raising it
+//! onto the user's screen.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::win;
+
+/// Single-instance Chromium / Electron executables that honor `--user-data-dir`.
+const CHROMIUM_APPS: &[&str] = &[
+    "antigravity.exe",
+    "brave.exe",
+    "chrome.exe",
+    "claude.exe",
+    "code - insiders.exe",
+    "code.exe",
+    "cursor.exe",
+    "discord.exe",
+    "electron.exe",
+    "ms-teams.exe",
+    "msedge.exe",
+    "notion.exe",
+    "obsidian.exe",
+    "opera.exe",
+    "slack.exe",
+    "spotify.exe",
+    "teams.exe",
+    "vivaldi.exe",
+];
+
+const VSCODE_FAMILY: &[&str] = &["code.exe", "code - insiders.exe", "cursor.exe"];
+const BROWSER_FAMILY: &[&str] = &["chrome.exe", "msedge.exe", "brave.exe", "vivaldi.exe", "opera.exe"];
+const WORKDIR_APPS: &[&str] = &["telegram.exe"];
+const GLOBAL_MUTEX_APPS: &[&str] = &["steam.exe", "docker desktop.exe", "ngenuity.exe"];
+
+/// Launch adjustments for an isolated app start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IsolatedPlan {
+    pub args: String,
+    /// When set, `APPDATA`, `LOCALAPPDATA`, `TEMP`, `TMP` overrides for `CreateProcessW`.
+    pub env: Option<Vec<(String, String)>>,
+    /// Directory created as Chromium `--user-data-dir` (needs `chrome::prepare_profile` for browsers).
+    pub browser_profile: Option<PathBuf>,
+    /// Directories to ensure exist before spawning.
+    pub dirs: Vec<PathBuf>,
+    /// One-line explanation for `note:` when isolation redirected the app's profile.
+    pub note: Option<String>,
+}
+
+pub fn is_chromium_app(exe_name: &str) -> bool {
+    let lower = exe_name.to_ascii_lowercase();
+    CHROMIUM_APPS.contains(&lower.as_str())
+}
+
+fn has_profile_flag(args: &str) -> bool {
+    let lower = args.to_ascii_lowercase();
+    lower.contains("--user-data-dir") || lower.contains("-workdir")
+}
+
+fn slug_of(exe_name: &str) -> String {
+    let stem = exe_name.strip_suffix(".exe").or_else(|| exe_name.strip_suffix(".EXE")).unwrap_or(exe_name);
+    let s: String = stem
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let trimmed = s.trim_matches('-');
+    if trimmed.is_empty() { "app".into() } else { trimmed.to_string() }
+}
+
+fn quote_path(p: &Path) -> String {
+    let s = p.to_string_lossy();
+    if s.contains(' ') { format!("\"{s}\"") } else { s.into_owned() }
+}
+
+/// Compute launch arguments and profile environment overrides for starting `exe` in isolation.
+pub fn plan(exe: &str, args: &str, another_instance_running: bool, data_dir: &Path) -> IsolatedPlan {
+    let name = win::exe_name(exe);
+    let lower = name.to_ascii_lowercase();
+    let root = data_dir.join("iso-profiles").join(slug_of(&name));
+    let chromium = is_chromium_app(&lower);
+    let custom_profile = has_profile_flag(args);
+
+    let mut out_args = args.to_string();
+    let mut dirs = Vec::new();
+    let mut browser_profile = None;
+    let mut redirected = false;
+
+    if chromium && !custom_profile {
+        let user_data = root.join("user-data");
+        dirs.push(user_data.clone());
+        let mut extra = format!("--user-data-dir={}", quote_path(&user_data));
+        if VSCODE_FAMILY.contains(&lower.as_str()) && !args.to_ascii_lowercase().contains("--new-window") {
+            extra.push_str(" --new-window");
+        }
+        // Prepend profile flags before caller args so a `--` positional separator never swallows them.
+        out_args = if out_args.trim().is_empty() { extra } else { format!("{extra} {out_args}") };
+        if BROWSER_FAMILY.contains(&lower.as_str()) {
+            browser_profile = Some(user_data);
+        }
+        redirected = true;
+    } else if WORKDIR_APPS.contains(&lower.as_str()) && !custom_profile {
+        let workdir = root.join("workdir");
+        dirs.push(workdir.clone());
+        let extra = format!("-workdir {}", quote_path(&workdir));
+        out_args = if out_args.trim().is_empty() { extra } else { format!("{extra} {out_args}") };
+        redirected = true;
+    }
+
+    let env = if another_instance_running && !custom_profile {
+        let roaming = root.join("Roaming");
+        let local = root.join("Local");
+        let temp = root.join("Temp");
+        dirs.push(roaming.clone());
+        dirs.push(local.clone());
+        dirs.push(temp.clone());
+        redirected = true;
+        Some(vec![
+            ("APPDATA".into(), roaming.to_string_lossy().into_owned()),
+            ("LOCALAPPDATA".into(), local.to_string_lossy().into_owned()),
+            ("TEMP".into(), temp.to_string_lossy().into_owned()),
+            ("TMP".into(), temp.to_string_lossy().into_owned()),
+        ])
+    } else {
+        None
+    };
+
+    let note = if another_instance_running && GLOBAL_MUTEX_APPS.contains(&lower.as_str()) {
+        Some(format!(
+            "{name} uses a global single-instance lock while already running on your desktop; prefer its CDP port (e.g. Steam -cef-enable-debugging + target attach_cdp), web client, or CLI/API instead of cloning the GUI"
+        ))
+    } else if redirected && another_instance_running {
+        Some(format!(
+            "another {name} is already running outside isolation, so this copy uses an isolated profile under {} to avoid waking your window (use target list to drive the open one)",
+            root.display()
+        ))
+    } else {
+        None
+    };
+
+    IsolatedPlan { args: out_args, env, browser_profile, dirs, note }
+}
+
+/// True when any process with the same executable name is already running outside `own_pids` and
+/// their descendant trees (so Chromium/Electron helper child processes we spawned are not treated
+/// as a conflicting external user instance). Also prunes dead entries from `own_pids`.
+pub fn another_instance_running(exe: &str, own_pids: &mut HashSet<u32>) -> bool {
+    let want = win::exe_name(exe).to_ascii_lowercase();
+    let procs = win::running_processes();
+    let live_pids: HashSet<u32> = procs.iter().map(|(p, _)| *p).collect();
+    own_pids.retain(|p| live_pids.contains(p));
+
+    // Expand `own_pids` to include all live descendants via parent links.
+    let mut own_tree: HashSet<u32> = own_pids.clone();
+    if !own_tree.is_empty() {
+        let links = win::processes_with_parents();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(pid, ppid) in &links {
+                if own_tree.contains(&ppid) && own_tree.insert(pid) {
+                    changed = true;
+                }
+            }
+        }
+    }
+    procs.into_iter().any(|(pid, name)| name == want && !own_tree.contains(&pid))
+}
+
+/// Prepare directories (and Chrome's blank-password Local State when launching a browser).
+pub fn prepare(plan: &IsolatedPlan) {
+    for d in &plan.dirs {
+        let _ = std::fs::create_dir_all(d);
+    }
+    if let Some(p) = &plan.browser_profile {
+        let _ = crate::web::chrome::prepare_profile(p);
+    }
+}
+
+/// Build a sorted UTF-16 environment block (`KEY=VALUE\0...\0\0`) for `CreateProcessW` with
+/// `CREATE_UNICODE_ENVIRONMENT`, merging `overrides` over `base` case-insensitively.
+pub fn build_env_block(base: impl IntoIterator<Item = (String, String)>, overrides: &[(String, String)]) -> Vec<u16> {
+    let mut map: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let clean = |s: &str| !s.is_empty() && !s.contains('\0');
+    for (k, v) in base {
+        if clean(&k) && !v.contains('\0') {
+            map.insert(k.to_ascii_uppercase(), (k, v));
+        }
+    }
+    for (k, v) in overrides {
+        if clean(k) && !v.contains('\0') {
+            map.insert(k.to_ascii_uppercase(), (k.clone(), v.clone()));
+        }
+    }
+    let mut out = Vec::new();
+    for (k, v) in map.into_values() {
+        out.extend(k.encode_utf16());
+        out.push(b'=' as u16);
+        out.extend(v.encode_utf16());
+        out.push(0);
+    }
+    if out.is_empty() {
+        out.push(0);
+    }
+    out.push(0);
+    out
+}
+
+/// Current process environment merged with `overrides`.
+pub fn env_block(overrides: &[(String, String)]) -> Vec<u16> {
+    let base = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)));
+    build_env_block(base, overrides)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chromium_app_gets_isolated_user_data_dir_unless_caller_passed_one() {
+        let dir = Path::new(r"C:\data\cua");
+        let p = plan(r"C:\Users\x\Code.exe", "", true, dir);
+        assert!(p.args.contains("--user-data-dir="), "{}", p.args);
+        assert!(p.args.contains("--new-window"), "{}", p.args);
+        assert!(p.env.is_some());
+        assert!(p.note.as_deref().is_some_and(|n| n.contains("Code.exe")));
+
+        let pos = plan(r"C:\Users\x\Code.exe", "-- file.txt", false, dir);
+        assert!(pos.args.ends_with("-- file.txt"), "profile flags must precede `--`: {}", pos.args);
+
+        let custom = plan(r"C:\Users\x\Code.exe", r"--user-data-dir=D:\my\prof", true, dir);
+        assert_eq!(custom.args, r"--user-data-dir=D:\my\prof");
+        assert!(custom.env.is_none());
+        assert!(custom.note.is_none());
+    }
+
+    #[test]
+    fn browser_profile_is_flagged_for_blank_password_prep() {
+        let p = plan(r"C:\Program Files\Google\Chrome\Application\chrome.exe", "", false, Path::new(r"C:\data"));
+        assert!(p.browser_profile.is_some());
+        assert!(p.args.contains("--user-data-dir="));
+        assert!(p.env.is_none(), "no conflicting instance running");
+    }
+
+    #[test]
+    fn non_chromium_app_redirects_profile_env_only_when_another_copy_runs() {
+        let dir = Path::new(r"C:\data");
+        let clean = plan(r"C:\Tools\MyTool.exe", "", false, dir);
+        assert_eq!(clean.args, "");
+        assert!(clean.env.is_none());
+        assert!(clean.note.is_none());
+
+        let conflict = plan(r"C:\Tools\MyTool.exe", "", true, dir);
+        assert_eq!(conflict.args, "");
+        let env = conflict.env.expect("env overrides");
+        assert!(env.iter().any(|(k, v)| k == "APPDATA" && v.contains("mytool")));
+        assert!(env.iter().any(|(k, v)| k == "LOCALAPPDATA" && v.contains("mytool")));
+        assert!(env.iter().any(|(k, _)| k == "TEMP"));
+        assert!(conflict.note.is_some());
+    }
+
+    #[test]
+    fn telegram_gets_workdir_claude_gets_user_data_and_steam_warns_global_mutex() {
+        let dir = Path::new(r"C:\data");
+        let tg = plan(r"C:\Tools\Telegram.exe", "", true, dir);
+        assert!(tg.args.contains("-workdir "), "{}", tg.args);
+        assert!(tg.env.is_some());
+
+        let cl = plan(r"C:\Apps\claude.exe", "", false, dir);
+        assert!(cl.args.contains("--user-data-dir="), "{}", cl.args);
+
+        let st = plan(r"C:\Steam\steam.exe", "", true, dir);
+        assert!(st.note.as_deref().is_some_and(|n| n.contains("global single-instance lock")));
+    }
+
+    #[test]
+    fn env_block_is_sorted_case_insensitively_and_double_nul_terminated() {
+        let base = vec![("Path".into(), "C:\\Win".into()), ("appdata".into(), "C:\\Old".into()), ("Zeta".into(), "1".into())];
+        let ov = vec![("APPDATA".into(), "C:\\Iso\\Roaming".into()), ("TEMP".into(), "C:\\Iso\\Temp".into())];
+        let block = build_env_block(base, &ov);
+        assert_eq!(&block[block.len() - 2..], &[0, 0]);
+        let entries: Vec<String> = block[..block.len() - 1]
+            .split(|&u| u == 0)
+            .filter(|s| !s.is_empty())
+            .map(String::from_utf16_lossy)
+            .collect();
+        assert_eq!(entries, vec!["APPDATA=C:\\Iso\\Roaming", "Path=C:\\Win", "TEMP=C:\\Iso\\Temp", "Zeta=1"]);
+        assert_eq!(build_env_block(Vec::new(), &[]), vec![0, 0]);
+    }
+}
