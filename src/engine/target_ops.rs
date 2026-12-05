@@ -1,0 +1,708 @@
+//! The target tool (open, launch, isolate, attach, close, list, resize, vfocus) and the user tab pool.
+
+use std::fmt::Write as _;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::{
+    DAction, Driver, Engine, Kind, Lease, ResizeSpec, SETTLE_MS, TargetInfo, ToolOutput, app_wait, arg_str, compact_read_text, is_app_id,
+    parse_resize_spec,
+};
+use crate::config::Isolate;
+use crate::model;
+use crate::session::Session;
+
+impl Engine {
+    /// Where `target isolate` runs `app`: the mode asked for; else packaged apps and known real-input
+    /// apps (`cfg.child_apps`) go to the child session when child sessions are on; else the configured mode.
+    fn isolate_mode(&self, args: &Value, app: &str) -> Result<Isolate, String> {
+        if let Some(m) = arg_str(args, "isolate") {
+            return Isolate::from_name(m).ok_or_else(|| format!("isolate is desktop or child, not '{m}'"));
+        }
+        let child_on = || self.drivers.isolate.as_ref().is_some_and(|i| (i.child_enabled)());
+        Ok(if (is_app_id(app) || self.cfg.prefers_child(app)) && child_on() {
+            Isolate::Child
+        } else {
+            self.cfg.isolate
+        })
+    }
+
+    /// Target kind for `launch` or `isolate`. When `cfg.launch_isolated` is on and isolation is
+    /// available, `launch` isolates by default so newly started apps never touch the user's screen
+    /// or focus (unless `isolate: "none"` is asked for, which is still refused while a game or
+    /// full-screen app owns the screen).
+    fn launch_kind(&self, action: &str, args: &Value, app: &str) -> Result<Kind, String> {
+        let kind = if action == "isolate" {
+            Kind::Session(self.isolate_mode(args, app)?)
+        } else {
+            match arg_str(args, "isolate") {
+                Some("none") => Kind::Window,
+                Some(m) => Kind::Session(Isolate::from_name(m).ok_or_else(|| format!("isolate is desktop, child or none, not '{m}'"))?),
+                None if self.cfg.launch_isolated && self.drivers.isolate.is_some() => {
+                    let child_on = self.drivers.isolate.as_ref().is_some_and(|i| (i.child_enabled)());
+                    if is_app_id(app) && !child_on {
+                        Kind::Window
+                    } else {
+                        Kind::Session(self.isolate_mode(args, app)?)
+                    }
+                }
+                None => Kind::Window,
+            }
+        };
+        if kind == Kind::Window
+            && let Some(why) = (self.foreground_blocker)(&self.cfg.games)
+        {
+            return Err(format!(
+                "refused to launch on your desktop while {why}; use isolate: \"desktop\" or \"child\" so the full-screen window is untouched"
+            ));
+        }
+        Ok(kind)
+    }
+
+    /// Atomically claim an idle/reusable agent-opened user Chrome tab for `open_url browser=user`.
+    /// Never claims tabs opened by the user themselves (only `reg.opened` entries).
+    fn claim_reusable_user_tab(&self, session: u64, url: &str) -> Option<(String, TargetInfo)> {
+        let want_host = crate::net::host_of(url);
+        let now = Instant::now();
+        let mut reg = self.reg.lock().unwrap();
+        let mut leases = self.leases.lock().unwrap();
+        let mut cands: Vec<(bool, Instant, String)> = Vec::new();
+        for id in &reg.opened {
+            let Some(info) = reg.entries.get(id) else { continue };
+            if info.kind != Kind::User {
+                continue;
+            }
+            let lease = leases.get(id);
+            if lease.is_some_and(|l| l.session != session && l.until > now) {
+                continue;
+            }
+            let free = reg.reusable.contains(id)
+                || !reg.opened_by.contains_key(id)
+                || lease.is_none_or(|l| l.until <= now);
+            if !free {
+                continue;
+            }
+            let same_host = want_host.is_some() && crate::net::host_of(&info.app) == want_host;
+            let last = reg.last_used.get(id).copied().unwrap_or(self.started);
+            cands.push((same_host, last, id.clone()));
+        }
+        // Prefer same-host reusable tab, then least-recently-used so the most recent read stays warm.
+        cands.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let (_, _, chosen) = cands.into_iter().next()?;
+        let info = reg.entries.get(&chosen)?.clone();
+        reg.reusable.remove(&chosen);
+        reg.opened_by.insert(chosen.clone(), session);
+        reg.last_used.insert(chosen.clone(), now);
+        leases.insert(chosen.clone(), Lease { session, until: now + Duration::from_secs(self.cfg.lease_secs) });
+        Some((chosen, info))
+    }
+
+    fn close_pooled_targets(&self, ids: Vec<(String, TargetInfo)>) {
+        if ids.is_empty() {
+            return;
+        }
+        let Some(d) = self.running(Kind::User) else { return };
+        for (id, info) in ids {
+            let lock = self.op_lock(&id);
+            let Ok(_g) = lock.try_lock() else { continue };
+            let _ = d.close(&info.handle);
+            drop(_g);
+            self.forget(&id);
+        }
+    }
+
+    /// Close excess idle/reusable agent-opened user Chrome tabs beyond `cfg.user_tab_pool`.
+    pub fn trim_user_tab_pool(&self) {
+        let now = Instant::now();
+        let excess: Vec<(String, TargetInfo)> = {
+            let reg = self.reg.lock().unwrap();
+            let leases = self.leases.lock().unwrap();
+            let mut idle: Vec<(Instant, String, TargetInfo)> = Vec::new();
+            for id in &reg.opened {
+                let Some(info) = reg.entries.get(id) else { continue };
+                if info.kind != Kind::User {
+                    continue;
+                }
+                let lease = leases.get(id);
+                let is_idle = reg.reusable.contains(id)
+                    || !reg.opened_by.contains_key(id)
+                    || lease.is_none_or(|l| l.until <= now);
+                if is_idle {
+                    let last = reg.last_used.get(id).copied().unwrap_or(self.started);
+                    idle.push((last, id.clone(), info.clone()));
+                }
+            }
+            if idle.len() <= self.cfg.user_tab_pool {
+                return;
+            }
+            idle.sort_by_key(|(t, _, _)| *t);
+            let drop_n = idle.len() - self.cfg.user_tab_pool;
+            idle.into_iter().take(drop_n).map(|(_, id, info)| (id, info)).collect()
+        };
+        self.close_pooled_targets(excess);
+    }
+
+    /// Reap idle agent-opened user Chrome tabs whose `last_used` exceeded `cfg.user_tab_ttl_secs`,
+    /// and enforce `cfg.user_tab_pool`. Never touches user-owned tabs.
+    pub fn reap_idle_user_tabs(&self) {
+        self.trim_user_tab_pool();
+        if self.cfg.user_tab_ttl_secs == 0 {
+            return;
+        }
+        let ttl = Duration::from_secs(self.cfg.user_tab_ttl_secs);
+        let now = Instant::now();
+        let expired: Vec<(String, TargetInfo)> = {
+            let reg = self.reg.lock().unwrap();
+            let leases = self.leases.lock().unwrap();
+            let mut out = Vec::new();
+            for id in &reg.opened {
+                let Some(info) = reg.entries.get(id) else { continue };
+                if info.kind != Kind::User {
+                    continue;
+                }
+                let lease = leases.get(id);
+                let is_idle = reg.reusable.contains(id)
+                    || !reg.opened_by.contains_key(id)
+                    || lease.is_none_or(|l| l.until <= now);
+                if is_idle
+                    && let Some(last) = reg.last_used.get(id)
+                    && now.saturating_duration_since(*last) >= ttl
+                {
+                    out.push((id.clone(), info.clone()));
+                }
+            }
+            out
+        };
+        self.close_pooled_targets(expired);
+    }
+
+    // ---------- target ----------
+
+    pub(super) fn tool_target(&self, sess: &Session, args: &Value) -> Result<ToolOutput, String> {
+        let action = arg_str(args, "action").ok_or("target needs action")?;
+        match action {
+            "list" => self.target_list(arg_str(args, "filter")),
+            "allow_captcha" => {
+                self.captcha_sessions.lock().unwrap().insert(sess.id);
+                crate::log!("session {} enabled CAPTCHA for session lifetime via target allow_captcha", sess.id);
+                Ok(ToolOutput::text(format!(
+                    "CAPTCHA interaction allowed for the lifetime of session {} (auto-revoked when this session closes; passwords remain gated)",
+                    sess.id
+                )))
+            }
+            "user" => {
+                self.user_driver(true)?;
+                self.target_list(arg_str(args, "filter"))
+            }
+            "attach_cdp" => {
+                let items = self.app_cdp.attach(arg_str(args, "url"))?;
+                let mut out = String::new();
+                let mut reg = self.reg.lock().unwrap();
+                for info in items {
+                    let id = reg.id_for(info.clone());
+                    let _ = writeln!(
+                        out,
+                        "{id} {} \"{}\" {}",
+                        info.kind.label(),
+                        model::clip(&info.title, 70).replace('"', "'"),
+                        model::clip(&info.app, 80)
+                    );
+                }
+                if out.is_empty() {
+                    out.push_str("(attached, no page targets)\n");
+                }
+                Ok(ToolOutput::text(out))
+            }
+            "open_url" => {
+                let urls = arg_str_list(args, "urls", "url", "open_url")?;
+                if urls.len() > 12 {
+                    return Err("open_url accepts at most 12 urls in one batch".into());
+                }
+                let read = args.get("read").and_then(Value::as_bool).unwrap_or(false);
+                let kind = if arg_str(args, "browser") == Some("user") { Kind::User } else { Kind::Tab };
+                let d = self.driver(kind)?;
+                if urls.len() == 1 {
+                    return self.open_or_reuse_url(sess.id, kind, &urls[0], read, d, true);
+                }
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let out_slots: Mutex<Vec<Option<Result<String, String>>>> = Mutex::new(vec![None; urls.len()]);
+                let workers = urls.len().min(2);
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        let d = d.clone();
+                        let next = &next;
+                        let out_slots = &out_slots;
+                        let urls = &urls;
+                        s.spawn(move || loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= urls.len() {
+                                break;
+                            }
+                            let res = self
+                                .open_or_reuse_url(sess.id, kind, &urls[idx], read, d.clone(), false)
+                                .map(|o| o.first_text().to_string());
+                            out_slots.lock().unwrap()[idx] = Some(res);
+                        });
+                    }
+                });
+                let results: Vec<Result<String, String>> = out_slots
+                    .into_inner()
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.unwrap_or_else(|| Err("open_url worker panicked".into())))
+                    .collect();
+                if kind == Kind::User && read {
+                    self.trim_user_tab_pool();
+                }
+                let mut out = String::new();
+                let mut ok_count = 0usize;
+                for (i, r) in results.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str("\n---\n");
+                    }
+                    match r {
+                        Ok(txt) => {
+                            ok_count += 1;
+                            out.push_str(txt.trim_end());
+                        }
+                        Err(e) => {
+                            let _ = write!(out, "error opening {}: {e}", urls[i]);
+                        }
+                    }
+                }
+                if ok_count == 0 {
+                    return Err(out);
+                }
+                Ok(ToolOutput::text(out))
+            }
+            "launch" | "isolate" => {
+                if action == "isolate"
+                    && arg_str(args, "app").is_none()
+                    && let Some(tid) = arg_str(args, "target_id")
+                {
+                    let mode = match arg_str(args, "isolate") {
+                        Some(m) => Isolate::from_name(m).ok_or_else(|| format!("isolate is desktop or child, not '{m}'"))?,
+                        None => Isolate::Child,
+                    };
+                    return self.promote_target_tool(sess.id, tid, mode);
+                }
+                let app = arg_str(args, "app").ok_or_else(|| format!("{action} needs app"))?;
+                let launch_args = arg_str(args, "args").unwrap_or("");
+                let kind = self.launch_kind(action, args, app)?;
+                let d = self.driver(kind)?;
+                let info = d.launch(app, launch_args)?;
+                let out = self.opened_launched(sess.id, info, d, Some((app.to_string(), launch_args.to_string())))?;
+                Ok(out)
+            }
+            "close" => {
+                let ids = arg_str_list(args, "target_ids", "target_id", "close")?;
+                if ids.len() == 1 {
+                    let id = &ids[0];
+                    let (info, d) = self.resolve(id)?;
+                    self.lease(sess.id, id)?;
+                    let lock = self.op_lock(id);
+                    let _g = lock.lock().unwrap();
+                    d.close(&info.handle)?;
+                    self.forget(id);
+                    return Ok(ToolOutput::text(format!("closed {id}")));
+                }
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let out_slots = Mutex::new(vec![None; ids.len()]);
+                let workers = ids.len().min(2);
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        let next = &next;
+                        let out_slots = &out_slots;
+                        let ids = &ids;
+                        s.spawn(move || loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= ids.len() {
+                                break;
+                            }
+                            let id = &ids[idx];
+                            let res = (|| -> Result<(), String> {
+                                let (info, d) = self.resolve(id)?;
+                                self.lease(sess.id, id)?;
+                                let lock = self.op_lock(id);
+                                let _g = lock.lock().unwrap();
+                                d.close(&info.handle)?;
+                                self.forget(id);
+                                Ok(())
+                            })();
+                            out_slots.lock().unwrap()[idx] = Some((id.clone(), res));
+                        });
+                    }
+                });
+                let results: Vec<(String, Result<(), String>)> = out_slots
+                    .into_inner()
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.unwrap_or_else(|| ("?".into(), Err("close worker panicked".into()))))
+                    .collect();
+                let mut closed = Vec::new();
+                let mut errs = Vec::new();
+                for (id, r) in results {
+                    match r {
+                        Ok(()) => closed.push(id),
+                        Err(e) => errs.push(format!("{id}: {e}")),
+                    }
+                }
+                if closed.is_empty() {
+                    return Err(errs.join("; "));
+                }
+                let mut text = format!("closed {}", closed.join(", "));
+                if !errs.is_empty() {
+                    let _ = write!(text, "\nerrors: {}", errs.join("; "));
+                }
+                Ok(ToolOutput::text(text))
+            }
+            "resize" => {
+                let id = arg_str(args, "target_id").ok_or("resize needs target_id")?;
+                let raw = arg_str(args, "size").ok_or("resize needs size (e.g. \"1280x800\", \"390x844 mobile\", or \"reset\")")?;
+                let spec = parse_resize_spec(raw)?;
+                let (info, d) = self.resolve(id)?;
+                self.lease(sess.id, id)?;
+                let lock = self.op_lock(id);
+                let _g = lock.lock().unwrap();
+                d.resize(&info.handle, &spec)?;
+                crate::vision::forget(id);
+                let desc = match spec {
+                    ResizeSpec::Reset => format!("reset viewport of {id}"),
+                    ResizeSpec::Size { width, height, dpr, mobile } => {
+                        format!("resized {id} to {width}x{height}{}{}", if mobile { " mobile" } else { "" }, if (dpr - 1.0).abs() > 0.01 { format!(" @{dpr}x") } else { String::new() })
+                    }
+                };
+                Ok(ToolOutput::text(desc))
+            }
+            "vfocus" => {
+                let id = arg_str(args, "target_id").ok_or("vfocus needs target_id")?;
+                let (info, d) = self.resolve(id)?;
+                if info.kind != Kind::Window {
+                    return Err(format!("vfocus applies only to Session 1 desktop windows (w*), not {id}"));
+                }
+                self.lease(sess.id, id)?;
+                let lock = self.op_lock(id);
+                let _g = lock.lock().unwrap();
+                d.attach_vfocus(&info.handle, &self.cfg.games)?;
+                Ok(ToolOutput::text(format!("vfocus attached to {id} ({})", info.app)))
+            }
+            "vfocus_detach" => {
+                let id = arg_str(args, "target_id").ok_or("vfocus_detach needs target_id")?;
+                let (info, d) = self.resolve(id)?;
+                self.lease(sess.id, id)?;
+                let lock = self.op_lock(id);
+                let _g = lock.lock().unwrap();
+                d.detach_vfocus(&info.handle)?;
+                Ok(ToolOutput::text(format!("vfocus detached from {id}")))
+            }
+            other => Err(format!("unknown target action '{other}'")),
+        }
+    }
+
+    /// Open the start target of a skill and return its id.
+    pub fn open_for_skill(&self, session: u64, start: &crate::skill::Start) -> Result<String, String> {
+        let kind = start.target_kind()?;
+        if kind == Kind::Window
+            && let Some(why) = (self.foreground_blocker)(&self.cfg.games)
+        {
+            return Err(format!("refused to launch on your desktop while {why}; re-record the skill on an isolated target"));
+        }
+        let d = self.driver(kind)?;
+        let info = match kind {
+            Kind::Tab | Kind::User => d.open_url(&start.open)?,
+            Kind::Window | Kind::Session(_) => d.launch(&start.open, "")?,
+            Kind::AppCdp => return Err("skills cannot reopen an external CDP app; attach it first with target attach_cdp".into()),
+        };
+        app_wait(|| d.settle(&info.handle, Duration::from_millis(SETTLE_MS)));
+        let id = self.register_opened(info);
+        self.lease(session, &id)?;
+        Ok(id)
+    }
+
+    /// A new target is ready: register it and return its first element list right away.
+    fn opened_launched(
+        &self,
+        session: u64,
+        info: TargetInfo,
+        d: Arc<dyn Driver>,
+        launch: Option<(String, String)>,
+    ) -> Result<ToolOutput, String> {
+        let out = self.opened_with_read(session, info.clone(), d, false)?;
+        if let Some((app, args)) = launch {
+            let mut reg = self.reg.lock().unwrap();
+            if let Some(id) = reg.by_handle.get(&(info.kind, info.handle)).cloned() {
+                reg.launch_meta.insert(id, (app, args));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Re-launch an existing target in `mode` (e.g. promoting `desktop` -> `child` for real input),
+    /// keeping the same `target_id`. Closes the previous instance only if cua-mcp opened it.
+    pub(super) fn promote_in_place(&self, id: &str, mode: Isolate) -> Result<(TargetInfo, Arc<dyn Driver>), String> {
+        let (old_info, old_drv) = self.resolve(id)?;
+        if old_info.kind == Kind::Session(mode) {
+            return Ok((old_info, old_drv));
+        }
+        let (app, launch_args, was_opened) = {
+            let reg = self.reg.lock().unwrap();
+            let opened = reg.opened.contains(id);
+            let meta = reg
+                .launch_meta
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| (old_info.app.clone(), String::new()));
+            (meta.0, meta.1, opened)
+        };
+        if app.is_empty() || matches!(old_info.kind, Kind::Tab | Kind::User | Kind::AppCdp) {
+            return Err(format!("cannot promote {id} to isolate: {}", mode.name()));
+        }
+        let new_drv = self.driver(Kind::Session(mode))?;
+        let new_info = new_drv.launch(&app, &launch_args)?;
+        app_wait(|| new_drv.settle(&new_info.handle, Duration::from_millis(SETTLE_MS)));
+        if was_opened {
+            let _ = old_drv.close(&old_info.handle);
+        }
+        old_drv.forget(&old_info.handle);
+        {
+            let mut reg = self.reg.lock().unwrap();
+            reg.replace(id, new_info.clone());
+            reg.opened.insert(id.to_string());
+            reg.launch_meta.insert(id.to_string(), (app, launch_args));
+            reg.mutated.remove(id);
+        }
+        self.views.lock().unwrap().remove(id);
+        crate::vision::forget(id);
+        Ok((new_info, new_drv))
+    }
+
+    fn promote_target_tool(&self, session: u64, id: &str, mode: Isolate) -> Result<ToolOutput, String> {
+        self.lease(session, id)?;
+        let lock = self.op_lock(id);
+        let _g = lock.lock().unwrap();
+        let (info, d) = self.promote_in_place(id, mode)?;
+        let (rev, snap) = self.snap(id, &info, d.as_ref(), false)?;
+        let mut out = ToolOutput::text(self.render_for(session, id, rev, &snap, true));
+        out.push_line(&format!("note: promoted {id} to isolate: {}", mode.name()));
+        Ok(out)
+    }
+
+    /// True when an error from a hidden-desktop (`Isolate::Desktop`) target means the action needs
+    /// real keyboard/mouse/clipboard in the child session.
+    pub(super) fn is_desktop_capability_refusal(err: &str) -> bool {
+        err.contains("needs a real keyboard state")
+            || err.contains("needs the real pointer")
+            || err.contains("has no background action")
+            || err.contains("takes no background input")
+            || err.contains("clipboard is blocked on WinSta0")
+    }
+
+    pub(super) fn can_auto_promote_to_child(&self, id: &str, kind: Kind) -> bool {
+        if kind != Kind::Session(Isolate::Desktop) {
+            return false;
+        }
+        if !self.drivers.isolate.as_ref().is_some_and(|i| (i.child_enabled)()) {
+            return false;
+        }
+        let reg = self.reg.lock().unwrap();
+        reg.opened.contains(id) && reg.launch_meta.contains_key(id) && !reg.mutated.contains(id)
+    }
+
+    fn render_opened_locked(&self, session: u64, id: &str, info: &TargetInfo, d: &dyn Driver, read: bool) -> Result<ToolOutput, String> {
+        app_wait(|| d.settle(&info.handle, Duration::from_millis(SETTLE_MS)));
+        let (rev, snap) = self.snap(id, info, d, false)?;
+        let mut out = if read {
+            let raw = d.text(&info.handle).unwrap_or_default();
+            let body = compact_read_text(&raw, 2_200);
+            let mut s = format!(
+                "{id} rev {rev} \"{}\" {} ({} elements)\n{body}",
+                model::clip(&snap.title, 80).replace('"', "'"),
+                snap.location,
+                snap.elements.len()
+            );
+            if body.is_empty() {
+                s.push_str("(no visible text)");
+            }
+            ToolOutput::text(s)
+        } else {
+            ToolOutput::text(self.render_for(session, id, rev, &snap, true))
+        };
+        if let Some(n) = d.take_note(&info.handle) {
+            out.push_line(&format!("note: {n}"));
+        }
+        Ok(out)
+    }
+
+    fn opened_with_read(&self, session: u64, info: TargetInfo, d: Arc<dyn Driver>, read: bool) -> Result<ToolOutput, String> {
+        let id = self.register_opened_by(info.clone(), session);
+        let lock = self.op_lock(&id);
+        let _g = lock.lock().unwrap();
+        self.render_opened_locked(session, &id, &info, d.as_ref(), read)
+    }
+
+    /// Open `url`, or on `Kind::User` reuse an idle/reusable agent-opened tab via `Navigate` to avoid
+    /// tab pile-up in the user's Chrome. Never touches tabs opened by the user themselves.
+    fn open_or_reuse_url(
+        &self,
+        session: u64,
+        kind: Kind,
+        url: &str,
+        read: bool,
+        d: Arc<dyn Driver>,
+        trim_now: bool,
+    ) -> Result<ToolOutput, String> {
+        let group = (kind == Kind::User).then(|| Self::session_group(session));
+        if kind == Kind::User {
+            self.reap_idle_user_tabs();
+            while let Some((id, info)) = self.claim_reusable_user_tab(session, url) {
+                let lock = self.op_lock(&id);
+                let g = lock.lock().unwrap();
+                if !d.alive(&info.handle) {
+                    drop(g);
+                    self.forget(&id);
+                    continue;
+                }
+                if let Some(ref grp) = group {
+                    d.assign_tab_group(&info.handle, grp, true);
+                }
+                if let Err(e) = d.perform(&info.handle, &DAction::Navigate { url: url.to_string() }) {
+                    if !d.alive(&info.handle) {
+                        drop(g);
+                        self.forget(&id);
+                        continue;
+                    }
+                    drop(g);
+                    if read {
+                        self.reg.lock().unwrap().reusable.insert(id.clone());
+                    }
+                    return Err(e);
+                }
+                let out = self.render_opened_locked(session, &id, &info, d.as_ref(), read);
+                drop(g);
+                if read {
+                    self.reg.lock().unwrap().reusable.insert(id);
+                    if trim_now {
+                        self.trim_user_tab_pool();
+                    }
+                }
+                return out;
+            }
+        }
+        let info = d.open_url_in_group(url, group.as_deref())?;
+        let id = self.register_opened_by(info.clone(), session);
+        let _ = self.lease(session, &id);
+        let lock = self.op_lock(&id);
+        let g = lock.lock().unwrap();
+        let out = self.render_opened_locked(session, &id, &info, d.as_ref(), read);
+        drop(g);
+        if kind == Kind::User && read {
+            self.reg.lock().unwrap().reusable.insert(id);
+            if trim_now {
+                self.trim_user_tab_pool();
+            }
+        }
+        out
+    }
+
+    pub(super) fn target_list(&self, filter: Option<&str>) -> Result<ToolOutput, String> {
+        self.reap_idle_user_tabs();
+        let mut found: Vec<TargetInfo> = Vec::new();
+        let mut notes = Vec::new();
+        if let Some(w) = self.web(false)? {
+            match w.list(filter) {
+                Ok(v) => found.extend(v),
+                Err(e) => notes.push(format!("browser: {e}")),
+            }
+        } else {
+            notes.push("no agent browser yet (target open_url starts it)".to_string());
+        }
+        if let Some(d) = &self.drivers.desktop {
+            match d.list(filter) {
+                Ok(v) => found.extend(v),
+                Err(e) => notes.push(format!("desktop: {e}")),
+            }
+        }
+        for mode in Isolate::ALL {
+            if let Some(s) = self.running(Kind::Session(mode)) {
+                match s.list(filter) {
+                    Ok(v) => found.extend(v),
+                    Err(e) => notes.push(format!("isolated ({}): {e}", mode.name())),
+                }
+            }
+        }
+        match self.user_driver(false)? {
+            Some(u) => match u.list(filter) {
+                Ok(v) => found.extend(v),
+                Err(e) => notes.push(format!("your browser: {e}")),
+            },
+            None if self.drivers.user.is_some() && self.cfg.user_chrome_dir.is_none() && crate::web::bridge::connected() => {
+                notes.push("your browser MV3 bridge is connected (zero Allow dialogs): target action=user lists its tabs".to_string())
+            }
+            None if self.drivers.user.is_some() && crate::web::chrome::user_endpoint(&self.cfg).is_ok() => {
+                notes.push("your browser allows remote debugging: target action=user connects to its tabs".to_string())
+            }
+            None => {}
+        }
+        if self.app_cdp.has_attached() {
+            match self.app_cdp.list(filter) {
+                Ok(v) => found.extend(v),
+                Err(e) => notes.push(format!("app cdp: {e}")),
+            }
+        }
+        let mut out = String::new();
+        let stale: Vec<String> = {
+            let mut reg = self.reg.lock().unwrap();
+            let live: Vec<(Kind, String)> = found.iter().map(|i| (i.kind, i.handle.clone())).collect();
+            let stale = if filter.is_none() {
+                reg.entries
+                    .iter()
+                    .filter(|(_, i)| !live.contains(&(i.kind, i.handle.clone())) && self.running(i.kind).is_some())
+                    .map(|(id, _)| id.clone())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            for info in found {
+                let id = reg.id_for(info.clone());
+                let _ = writeln!(
+                    out,
+                    "{id} {} \"{}\" {}",
+                    info.kind.label(),
+                    model::clip(&info.title, 70).replace('"', "'"),
+                    model::clip(&info.app, 80)
+                );
+            }
+            stale
+        };
+        for id in stale {
+            self.forget(&id);
+        }
+        if out.is_empty() {
+            out.push_str("(no targets)\n");
+        }
+        for n in notes {
+            let _ = writeln!(out, "({n})");
+        }
+        Ok(ToolOutput::text(out))
+    }
+}
+
+/// Extract a non-empty string list from `array_key` (falling back to single `single_key`).
+fn arg_str_list(args: &Value, array_key: &str, single_key: &str, action: &str) -> Result<Vec<String>, String> {
+    if let Some(arr) = args.get(array_key) {
+        let items = arr.as_array().ok_or_else(|| format!("{action} {array_key} must be an array of strings"))?;
+        let mut out = Vec::with_capacity(items.len());
+        for v in items {
+            let s = v.as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| format!("{action} {array_key} entries must be non-empty strings"))?;
+            out.push(s.to_string());
+        }
+        if out.is_empty() {
+            return Err(format!("{action} {array_key} must not be empty"));
+        }
+        return Ok(out);
+    }
+    let one = arg_str(args, single_key).ok_or_else(|| format!("{action} needs {single_key} or {array_key}"))?;
+    Ok(vec![one.to_string()])
+}

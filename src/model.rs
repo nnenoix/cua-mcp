@@ -395,11 +395,27 @@ pub fn format_delta(target: &str, from: u64, rev: u64, d: &Delta, s: &Snapshot) 
     }
     if !d.removed.is_empty() {
         out.push('-');
-        for (i, id) in d.removed.iter().enumerate() {
-            if i > 0 {
+        let mut i = 0usize;
+        let mut first = true;
+        while i < d.removed.len() {
+            let start = d.removed[i];
+            let mut end = start;
+            while i + 1 < d.removed.len() && d.removed[i + 1] == end + 1 {
+                i += 1;
+                end = d.removed[i];
+            }
+            if !first {
                 out.push(',');
             }
-            let _ = write!(out, "[{id}]");
+            first = false;
+            if end >= start + 2 {
+                let _ = write!(out, "[{start}-{end}]");
+            } else if end == start + 1 {
+                let _ = write!(out, "[{start}],[{end}]");
+            } else {
+                let _ = write!(out, "[{start}]");
+            }
+            i += 1;
         }
         out.push('\n');
     }
@@ -469,6 +485,8 @@ pub struct TargetView {
     history: VecDeque<(u64, Arc<Snapshot>)>,
     pub ids: IdMap,
     pub locators: HashMap<u32, String>,
+    /// A look an agent batch took after its last step, used once by the next snapshot.
+    pub primed: Option<RawSnapshot>,
 }
 
 impl TargetView {

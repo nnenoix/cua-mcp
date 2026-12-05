@@ -1,0 +1,223 @@
+//! Password and CAPTCHA grants, and the elicitation that asks the user for them.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use super::Engine;
+use crate::session::Session;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AuthScope {
+    Password,
+    Captcha,
+}
+
+impl AuthScope {
+    fn label(self) -> &'static str {
+        match self {
+            AuthScope::Password => "entering a password",
+            AuthScope::Captcha => "clicking/solving CAPTCHA",
+        }
+    }
+}
+
+fn is_local_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    h.is_empty() || h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+/// Release the target `op_lock` while waiting on user confirmation (`without_slot`), preventing
+/// worker-pool deadlock when other calls queue on the same target.
+pub(super) fn elicit_unlocked<'a>(
+    sess: &Session,
+    msg: &str,
+    timeout: Duration,
+    op_lock: Option<(&'a Mutex<()>, &mut Option<std::sync::MutexGuard<'a, ()>>)>,
+) -> Result<bool, String> {
+    if let Some((lock, guard)) = op_lock {
+        let _ = guard.take();
+        let res = sess.elicit_confirm(msg, timeout);
+        *guard = Some(lock.lock().unwrap());
+        res
+    } else {
+        sess.elicit_confirm(msg, timeout)
+    }
+}
+
+impl Engine {
+    /// Grant CAPTCHA interaction for the full lifetime of `target_id` (or every live session other than `caller_id`).
+    pub fn grant_captcha_sessions(&self, target_id: Option<u64>, caller_id: u64) -> Result<Vec<u64>, String> {
+        let live = self.live_sessions.lock().unwrap();
+        let mut granted = Vec::new();
+        match target_id {
+            Some(sid) => {
+                if !live.contains_key(&sid) {
+                    return Err(format!("session {sid} is not active"));
+                }
+                self.captcha_sessions.lock().unwrap().insert(sid);
+                granted.push(sid);
+            }
+            None => {
+                let mut cap = self.captcha_sessions.lock().unwrap();
+                for &sid in live.keys() {
+                    if sid != caller_id {
+                        cap.insert(sid);
+                        granted.push(sid);
+                    }
+                }
+                granted.sort_unstable();
+            }
+        }
+        Ok(granted)
+    }
+
+    /// Revoke CAPTCHA permission from `target_id` (or all sessions if None).
+    pub fn revoke_captcha_sessions(&self, target_id: Option<u64>) -> Vec<u64> {
+        let mut cap = self.captcha_sessions.lock().unwrap();
+        let mut revoked = Vec::new();
+        match target_id {
+            Some(sid) => {
+                if cap.remove(&sid) {
+                    revoked.push(sid);
+                }
+            }
+            None => {
+                revoked.extend(cap.drain());
+                revoked.sort_unstable();
+            }
+        }
+        revoked
+    }
+
+    pub fn captcha_status(&self, caller_id: u64) -> Value {
+        let live = self.live_sessions.lock().unwrap();
+        let cap = self.captcha_sessions.lock().unwrap();
+        let mut rows: Vec<(u64, String, bool)> = live
+            .iter()
+            .filter(|&(&sid, _)| sid != caller_id)
+            .map(|(&sid, name)| (sid, name.clone(), cap.contains(&sid)))
+            .collect();
+        rows.sort_by_key(|(sid, _, _)| *sid);
+        serde_json::json!({
+            "sessions": rows.into_iter().map(|(id, client, captcha_allowed)| serde_json::json!({
+                "id": id,
+                "client": client,
+                "captcha_allowed": captcha_allowed,
+            })).collect::<Vec<_>>()
+        })
+    }
+
+    fn auth_host_allowed(&self, host: &str) -> bool {
+        if self.watch_config {
+            let cfg_path = self.data_dir.join("config.json");
+            let mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+            let mut cache = self.live_auth_allow.lock().unwrap();
+            if cache.0 != mtime {
+                cache.1 = if mtime.is_some() { crate::config::read_auth_allowlist(&self.data_dir) } else { Vec::new() };
+                cache.0 = mtime;
+            }
+            if mtime.is_some() {
+                return crate::config::host_in_allowlist(host, &cache.1);
+            }
+        }
+        self.cfg.auth_allowed(host)
+    }
+
+    pub(super) fn password_already_allowed(&self, elicit: Option<&Session>, host: &str) -> bool {
+        if is_local_host(host) || self.auth_host_allowed(host) {
+            return true;
+        }
+        let Some(sess) = elicit else { return false };
+        let key = (sess.id, host.trim().to_ascii_lowercase(), AuthScope::Password);
+        let now = Instant::now();
+        self.auth_grants.lock().unwrap().get(&key).is_some_and(|exp| *exp > now)
+    }
+
+    /// Enforce user confirmation for password entry (per-site, allowlist or TTL grant) and CAPTCHA
+    /// interaction (session-lifetime grant via elicitation or `cua-mcp captcha allow`, revoked on session close).
+    pub(super) fn require_auth_grant<'a>(
+        &self,
+        elicit: Option<&Session>,
+        host: &str,
+        scope: AuthScope,
+        op_lock: Option<(&'a Mutex<()>, &mut Option<std::sync::MutexGuard<'a, ()>>)>,
+    ) -> Result<(), String> {
+        if is_local_host(host) {
+            return Ok(());
+        }
+        if scope == AuthScope::Captcha {
+            let host_key = host.trim().to_ascii_lowercase();
+            let Some(sess) = elicit else {
+                return Err(format!("{} on {host} blocked: no active session to ask the user for confirmation", scope.label()));
+            };
+            if self.captcha_sessions.lock().unwrap().contains(&sess.id) {
+                return Ok(());
+            }
+            let msg = format!(
+                "Allow {} for the entire lifetime of this agent session (session {}, revoked automatically when the session ends)?",
+                scope.label(),
+                sess.id
+            );
+            return match elicit_unlocked(sess, &msg, Duration::from_secs(120), op_lock) {
+                Ok(true) => {
+                    self.captcha_sessions.lock().unwrap().insert(sess.id);
+                    Ok(())
+                }
+                Ok(false) => Err(format!(
+                    "the user declined {} for session {} (if your client auto-declines MCP elicitation, ask the user in chat and once approved call target action=\"allow_captcha\", or run cua-mcp captcha allow {})",
+                    scope.label(),
+                    sess.id,
+                    sess.id
+                )),
+                Err(e) => Err(format!(
+                    "{} on {host_key} blocked: {e} (ask the user in chat and once approved call target action=\"allow_captcha\", or run cua-mcp captcha allow {})",
+                    scope.label(),
+                    sess.id
+                )),
+            };
+        }
+        if scope == AuthScope::Password && self.auth_host_allowed(host) {
+            return Ok(());
+        }
+        let host_key = host.trim().to_ascii_lowercase();
+        let allow_hint = if scope == AuthScope::Password && !host_key.is_empty() {
+            format!(" (or allow this domain via: cua-mcp auth allow {host_key})")
+        } else {
+            String::new()
+        };
+        let Some(sess) = elicit else {
+            return Err(format!("{} on {host} blocked: no active session to ask the user for confirmation{allow_hint}", scope.label()));
+        };
+        let key = (sess.id, host_key.clone(), scope);
+        let now = Instant::now();
+        {
+            let mut g = self.auth_grants.lock().unwrap();
+            g.retain(|_, exp| *exp > now);
+            if g.get(&key).is_some_and(|exp| *exp > now) {
+                return Ok(());
+            }
+        }
+        let ttl_secs = self.cfg.auth_grant_secs;
+        let ttl_desc = if ttl_secs >= 60 {
+            format!("{} min", ttl_secs.div_ceil(60))
+        } else {
+            format!("{ttl_secs}s")
+        };
+        let msg = format!(
+            "Allow {} on {host_key} for this agent session (valid for {ttl_desc}, this site only)?",
+            scope.label()
+        );
+        match elicit_unlocked(sess, &msg, Duration::from_secs(120), op_lock) {
+            Ok(true) => {
+                if ttl_secs > 0 {
+                    self.auth_grants.lock().unwrap().insert(key, Instant::now() + Duration::from_secs(ttl_secs));
+                }
+                Ok(())
+            }
+            Ok(false) => Err(format!("the user declined {} on {host_key}", scope.label())),
+            Err(e) => Err(format!("{} on {host_key} blocked: {e}{allow_hint}", scope.label())),
+        }
+    }
+}

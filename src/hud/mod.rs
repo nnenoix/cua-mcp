@@ -762,6 +762,26 @@ mod tests {
 
     #[test]
     fn live_win32_occlusion_and_target_bound_zorder() {
+        use windows::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_CONTROL_FLAGS, HDESK, OpenDesktopW, SetThreadDesktop};
+        // A desktop nobody sees: the test windows never reach the user's screen and nothing else covers them.
+        let name = format!("cua-test-hud-{}", std::process::id());
+        crate::win::hidden_desktop(&name).unwrap();
+        let d = unsafe { OpenDesktopW(&windows::core::HSTRING::from(name.as_str()), DESKTOP_CONTROL_FLAGS(0), false, 0x1000_0000) }.expect("open the test desktop");
+        let raw = d.0 as usize;
+        let run = std::thread::spawn(move || {
+            unsafe { SetThreadDesktop(HDESK(raw as *mut core::ffi::c_void)) }.expect("move to the test desktop");
+            occlusion_and_target_bound_zorder();
+        })
+        .join();
+        unsafe {
+            let _ = CloseDesktop(d);
+        }
+        if let Err(panic) = run {
+            std::panic::resume_unwind(panic);
+        }
+    }
+
+    fn occlusion_and_target_bound_zorder() {
         use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_VISIBLE};
         let inst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
         let make_win = |ex, x, y, w, h| unsafe {

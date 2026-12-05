@@ -2,12 +2,16 @@
 
 pub mod app_cdp;
 pub mod bridge;
+mod captcha;
 pub mod cdp;
 pub mod chrome;
+mod input;
 pub mod keys;
+mod nav;
+mod observe;
+mod upload;
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -17,10 +21,11 @@ use serde_json::{Value, json};
 
 use self::cdp::{Cdp, PageState};
 use self::chrome::Chrome;
+use self::nav::normalize_url;
+pub(crate) use self::upload::parse_upload_paths;
 use crate::config::{ChromeMode, Config};
 use crate::engine::{DAction, DCond, Driver, Frame, Kind, Pointer, SessionSnapshot, TargetInfo};
-use crate::model::{Flags, RawElement, RawSnapshot, Rect, Role};
-use crate::steps::{Button, Chord, Mods};
+use crate::model::{RawSnapshot, Rect};
 
 const AGENT_JS: &str = include_str!("agent.js");
 const T_CALL: Duration = Duration::from_secs(15);
@@ -103,62 +108,6 @@ fn origin_of(url: &str) -> Option<String> {
     Some(format!("{}://{}", scheme.to_ascii_lowercase(), host_port.to_ascii_lowercase()))
 }
 
-pub(crate) fn is_captcha_hint(text: &str) -> bool {
-    let l = text.to_lowercase();
-    const MARKERS: &[&str] = &[
-        "recaptcha",
-        "hcaptcha",
-        "h-captcha",
-        "turnstile",
-        "challenges.cloudflare.com",
-        "smartcaptcha",
-        "arkoselabs",
-        "funcaptcha",
-        "geetest",
-        "datadome",
-        "px-captcha",
-        "perimeterx",
-        "aws-waf-captcha",
-        "friendlycaptcha",
-        "frc-captcha",
-        "mcaptcha",
-        "altcha",
-        "g-recaptcha",
-        "cf-turnstile",
-        "captcha",
-        "i'm not a robot",
-        "i am not a robot",
-        "not a robot",
-        "verify you are human",
-        "verify you're human",
-        "confirm you are human",
-        "prove you are human",
-        "human verification",
-        "are you human",
-        "are you a robot",
-        "я не робот",
-        "вы не робот",
-        "не робот",
-        "подтвердите, что вы человек",
-        "подтвердите что вы человек",
-        "подтвердите, что вы не робот",
-        "проверка, что вы не робот",
-        "проверка, что вы человек",
-        "проверка безопасности",
-        "нажмите, чтобы подтвердить",
-    ];
-    MARKERS.iter().any(|m| l.contains(m))
-}
-
-fn normalize_url(u: &str) -> String {
-    let u = u.trim();
-    if u.contains("://") || u.starts_with("about:") || u.starts_with("data:") || u.starts_with("file:") {
-        u.to_string()
-    } else {
-        format!("https://{u}")
-    }
-}
-
 impl WebDriver {
     pub fn new(cfg: Config) -> Arc<WebDriver> {
         WebDriver::with(cfg, WebMode::Agent)
@@ -212,19 +161,22 @@ impl WebDriver {
             }
             // Never detach while an API request or SSE stream is actively receiving data, or Chrome
             // drops the in-flight DevTools network buffer before `net get` can read it.
-            let busy_net = self
-                .sessions
-                .lock()
-                .unwrap()
-                .get(&tid)
-                .cloned()
-                .and_then(|sid| cdp.page(&sid))
-                .is_some_and(|ps| {
-                    let d = ps.data.lock().unwrap();
-                    let recent_net = d.last_net_activity.is_some_and(|t| t.elapsed() < ttl);
-                    let active_stream = d.inflight.values().any(|t| t.elapsed() < Duration::from_secs(180));
-                    recent_net || active_stream
-                });
+            let max_net_grace = ttl.saturating_mul(3);
+            let idle = self.last_use.lock().unwrap().get(&tid).map(|t| t.elapsed()).unwrap_or(Duration::ZERO);
+            let busy_net = idle < max_net_grace
+                && self
+                    .sessions
+                    .lock()
+                    .unwrap()
+                    .get(&tid)
+                    .cloned()
+                    .and_then(|sid| cdp.page(&sid))
+                    .is_some_and(|ps| {
+                        let d = ps.data.lock().unwrap();
+                        let recent_net = d.last_net_activity.is_some_and(|t| t.elapsed() < ttl);
+                        let active_stream = d.inflight.values().any(|t| t.elapsed() < Duration::from_secs(180));
+                        recent_net || active_stream
+                    });
             if busy_net {
                 continue;
             }
@@ -483,7 +435,6 @@ impl WebDriver {
         if eager_runtime {
             let _ = cdp.send_pipelined(Some(&sid), "Runtime.enable", json!({}));
         }
-        let _ = cdp.send_pipelined(Some(&sid), "DOM.enable", json!({}));
         let _ = cdp.send_pipelined(Some(&sid), "Network.enable", json!({"maxTotalBufferSize": 25_000_000, "maxResourceBufferSize": 10_000_000}));
         let _ = cdp.send_pipelined(Some(&sid), "Page.setInterceptFileChooserDialog", json!({"enabled": true}));
         // Suppress native desktop FedCmAccountSelectionView dialogs on background tabs (avoids
@@ -600,26 +551,6 @@ impl WebDriver {
         View::from_page(&v).ok_or_else(|| format!("the page reported no usable viewport: {v}"))
     }
 
-    fn mouse(&self, target: &str, kind: &str, pos: (f64, f64), btn: (&str, i64, i64), mods: Mods) -> Result<(), String> {
-        let (cdp, sid, ps) = self.attach(target)?;
-        let (x, y) = pos;
-        let (button, buttons, count) = btn;
-        let mut p = json!({"type": kind, "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": count});
-        let mask = keys::mod_mask(mods) | ps.data.lock().unwrap().held_mods;
-        if mask != 0 {
-            p["modifiers"] = Value::from(mask);
-        }
-        cdp.call_unless(
-            Some(&sid),
-            "Input.dispatchMouseEvent",
-            p,
-            T_CALL,
-            || ps.data.lock().unwrap().dialog.is_some(),
-        )?;
-        ps.data.lock().unwrap().last_mouse = Some((x, y));
-        Ok(())
-    }
-
     fn subframe_backend_node(&self, cdp: &Cdp, parent_sid: &str, frame_id: &str) -> Option<i64> {
         let owner = cdp.call(Some(parent_sid), "DOM.getFrameOwner", json!({"frameId": frame_id}), Duration::from_secs(2)).ok()?;
         owner["backendNodeId"].as_i64()
@@ -723,7 +654,6 @@ impl WebDriver {
             if !self.is_live() && !self.cfg.stealth {
                 let _ = cdp.call(Some(&child_sid), "Runtime.enable", json!({}), Duration::from_secs(3));
             }
-            let _ = cdp.call(Some(&child_sid), "DOM.enable", json!({}), Duration::from_secs(3));
             let _ = cdp.call(Some(&child_sid), "Emulation.setFocusEmulationEnabled", json!({"enabled": true}), Duration::from_secs(3));
             if let Some(sf) = ps.data.lock().unwrap().subframes.get_mut(frame_id)
                 && sf.session_id == child_sid
@@ -794,168 +724,6 @@ impl WebDriver {
         Err("iframe is not responding".into())
     }
 
-    /// Set file(s) on an `<input type="file">` via CDP `DOM.setFileInputFiles`, retrying once on
-    /// stale execution context.
-    fn set_files(&self, target: &str, frame_id: Option<&str>, inner_key: &str, raw_paths: &str) -> Result<(), String> {
-        let files = parse_upload_paths(raw_paths)?;
-        let (cdp, parent_sid, ps) = self.attach(target)?;
-        for attempt in 0..2 {
-            let (sid, ctx) = match frame_id {
-                Some(fid) => self.subframe_context(&cdp, &ps, fid)?,
-                None => {
-                    let c = self.context(&cdp, &parent_sid, &ps)?;
-                    (parent_sid.clone(), c)
-                }
-            };
-            let r = match cdp.call(
-                Some(&sid),
-                "Runtime.evaluate",
-                json!({"expression": format!("__cua.el({})", js_str(inner_key)), "contextId": ctx, "returnByValue": false}),
-                T_CALL,
-            ) {
-                Ok(r) => r,
-                Err(e) if attempt == 0 && (e.contains("context") || e.contains("navigated")) => {
-                    self.clear_context(&ps, frame_id, &sid);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            if let Some(ex) = r.get("exceptionDetails") {
-                let desc = ex["exception"]["description"].as_str().or(ex["text"].as_str()).unwrap_or("error").to_string();
-                if attempt == 0 && (desc.contains("__cua") || desc.contains("context")) {
-                    self.clear_context(&ps, frame_id, &sid);
-                    continue;
-                }
-                return Err(format!("file input lookup failed: {}", crate::model::clip(&desc, 200)));
-            }
-            let obj_id = r["result"]["objectId"].as_str().ok_or("file input element is gone")?.to_string();
-            let res = cdp.call(Some(&sid), "DOM.setFileInputFiles", json!({"objectId": obj_id, "files": files}), T_CALL);
-            let _ = cdp.call(Some(&sid), "Runtime.releaseObject", json!({"objectId": obj_id}), Duration::from_secs(2));
-            return res.map(|_| ());
-        }
-        Err("file input is not responding".into())
-    }
-
-    fn set_files_via_chooser(&self, target: &str, raw_paths: &str) -> Result<(), String> {
-        let files = parse_upload_paths(raw_paths)?;
-        let (cdp, sid, ps) = self.attach(target)?;
-        let chooser = ps
-            .data
-            .lock()
-            .unwrap()
-            .file_chooser
-            .take()
-            .ok_or("no intercepted file chooser is open")?;
-        let target_sid = chooser.session_id.as_deref().unwrap_or(&sid);
-        cdp.call(
-            Some(target_sid),
-            "DOM.setFileInputFiles",
-            json!({"backendNodeId": chooser.backend_node_id, "files": files}),
-            T_CALL,
-        )
-        .map(|_| ())
-    }
-
-    fn inject_files(&self, target: &str, into: Option<&str>, files: &[String], drop: bool) -> Result<(), String> {
-        use base64::Engine as _;
-        const MAX_INJECT_BYTES: usize = 25 * 1024 * 1024;
-        let mut total = 0usize;
-        let mut payload = Vec::with_capacity(files.len());
-        for path in files {
-            let bytes = std::fs::read(path).map_err(|e| format!("read upload file '{path}': {e}"))?;
-            total = total.saturating_add(bytes.len());
-            if total > MAX_INJECT_BYTES {
-                return Err(format!("paste_file/drop_file total size exceeds {} MB limit", MAX_INJECT_BYTES / (1024 * 1024)));
-            }
-            let name = Path::new(path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file")
-                .to_string();
-            let mime = mime_for_path(path);
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            payload.push(json!({"name": name, "mime": mime, "b64": b64}));
-        }
-        let js_fn = r#"function(files, isDrop) {
-            const el = (this && this.nodeType === 1) ? this : (document.activeElement || document.body);
-            if (!el) return 'no target element';
-            const dt = new DataTransfer();
-            for (const f of files) {
-                const bin = atob(f.b64);
-                const bytes = new Uint8Array(bin.length);
-                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-                dt.items.add(new File([bytes], f.name, { type: f.mime, lastModified: Date.now() }));
-            }
-            if (isDrop) {
-                for (const t of ['dragenter', 'dragover', 'drop']) {
-                    const ev = new DragEvent(t, { bubbles: true, cancelable: true, composed: true, dataTransfer: dt });
-                    el.dispatchEvent(ev);
-                }
-            } else {
-                if (typeof el.focus === 'function') { try { el.focus({ preventScroll: true }); } catch (e) {} }
-                const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, composed: true, clipboardData: dt });
-                el.dispatchEvent(ev);
-            }
-            return 'ok';
-        }"#;
-        let (cdp, parent_sid, ps) = self.attach(target)?;
-        if let Some(k) = into {
-            self.hud_key(target, k, false, if drop { "перетаскивание файла" } else { "вставка файла" });
-            let (frame_id, inner_key) = match parse_frame_key(k) {
-                Some((fid, ik)) => (Some(fid), ik),
-                None => (None, k),
-            };
-            let (sid, ctx) = match frame_id {
-                Some(fid) => self.subframe_context(&cdp, &ps, fid)?,
-                None => {
-                    let c = self.context(&cdp, &parent_sid, &ps)?;
-                    (parent_sid.clone(), c)
-                }
-            };
-            let r = cdp.call(
-                Some(&sid),
-                "Runtime.evaluate",
-                json!({"expression": format!("__cua.el({})", js_str(inner_key)), "contextId": ctx, "returnByValue": false}),
-                T_CALL,
-            )?;
-            let iso_oid = r["result"]["objectId"].as_str().ok_or("target element is gone")?.to_string();
-            let desc = cdp.call(Some(&sid), "DOM.describeNode", json!({"objectId": iso_oid}), T_CALL);
-            let _ = cdp.call(Some(&sid), "Runtime.releaseObject", json!({"objectId": iso_oid}), Duration::from_secs(2));
-            let bid = desc?["node"]["backendNodeId"].as_i64().ok_or("target element has no DOM node")?;
-            let resolved = cdp.call(Some(&sid), "DOM.resolveNode", json!({"backendNodeId": bid}), T_CALL)?;
-            let main_oid = resolved["object"]["objectId"].as_str().ok_or("could not resolve target in main world")?.to_string();
-            let call_res = cdp.call(
-                Some(&sid),
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": main_oid,
-                    "functionDeclaration": js_fn,
-                    "arguments": [{"value": payload}, {"value": drop}],
-                    "returnByValue": true
-                }),
-                T_CALL,
-            );
-            let _ = cdp.call(Some(&sid), "Runtime.releaseObject", json!({"objectId": main_oid}), Duration::from_secs(2));
-            let out = call_res?;
-            if let Some(ex) = out.get("exceptionDetails") {
-                return Err(format!("file inject failed: {}", ex["exception"]["description"].as_str().unwrap_or("?")));
-            }
-            if out["result"]["value"].as_str() != Some("ok") {
-                return Err(format!("file inject failed: {}", out["result"]["value"]));
-            }
-            return Ok(());
-        }
-        let expr = format!("({js_fn}).call(null, {}, {})", Value::Array(payload), if drop { "true" } else { "false" });
-        let out = cdp.call(Some(&parent_sid), "Runtime.evaluate", json!({"expression": expr, "returnByValue": true}), T_CALL)?;
-        if let Some(ex) = out.get("exceptionDetails") {
-            return Err(format!("file inject failed: {}", ex["exception"]["description"].as_str().unwrap_or("?")));
-        }
-        if out["result"]["value"].as_str() != Some("ok") {
-            return Err(format!("file inject failed: {}", out["result"]["value"]));
-        }
-        Ok(())
-    }
-
     fn clear_context(&self, ps: &PageState, frame_id: Option<&str>, sid: &str) {
         let mut d = ps.data.lock().unwrap();
         match frame_id {
@@ -1007,495 +775,6 @@ impl WebDriver {
         let _ = self.eval(target, &expr, false, Duration::from_secs(1));
     }
 
-    /// CSS-pixel point (and optional element bounding box) for a pointer, scrolling the element into view.
-    fn css_point(&self, target: &str, at: &Pointer) -> Result<(f64, f64, Option<Rect>), String> {
-        let box_from = |r: &Value, ox: f64, oy: f64| -> Option<Rect> {
-            let (rx, ry, rw, rh) = (r["rx"].as_f64()?, r["ry"].as_f64()?, r["rw"].as_f64()?, r["rh"].as_f64()?);
-            (rw > 0.0 && rh > 0.0).then_some(Rect { x: ox + rx, y: oy + ry, w: rw, h: rh })
-        };
-        match at {
-            Pointer::Pixel(x, y) => {
-                let (cx, cy) = self.view(target)?.css(*x, *y);
-                Ok((cx, cy, None))
-            }
-            Pointer::Key(k) => {
-                if let Some((frame_id, inner)) = parse_frame_key(k) {
-                    let (cdp, parent_sid, _) = self.attach(target)?;
-                    self.scroll_subframe_into_view(&cdp, &parent_sid, frame_id);
-                    let r = self.eval_subframe(target, frame_id, &format!("__cua.point({})", js_str(inner)), false, T_CALL)?;
-                    if let Some(err) = r["err"].as_str() {
-                        return Err(err.to_string());
-                    }
-                    let (ox, oy, _, _) = self.subframe_box(&cdp, &parent_sid, frame_id).ok_or("iframe is not visible")?;
-                    return Ok((ox + r["x"].as_f64().unwrap_or(0.0), oy + r["y"].as_f64().unwrap_or(0.0), box_from(&r, ox, oy)));
-                }
-                let r = self.eval(target, &format!("__cua.point({})", js_str(k)), false, T_CALL)?;
-                if let Some(err) = r["err"].as_str() {
-                    if err == "covered" {
-                        let by = r["by"].as_str().map(key_ref).unwrap_or_else(|| r["byText"].as_str().unwrap_or("").to_string());
-                        return Err(format!("covered by {by}; close or act on that first"));
-                    }
-                    return Err(err.to_string());
-                }
-                Ok((r["x"].as_f64().unwrap_or(0.0), r["y"].as_f64().unwrap_or(0.0), box_from(&r, 0.0, 0.0)))
-            }
-        }
-    }
-
-    fn button_cdp(button: Button) -> (&'static str, i64) {
-        match button {
-            Button::Left => ("left", 1),
-            Button::Right => ("right", 2),
-            Button::Middle => ("middle", 4),
-            Button::Back => ("back", 8),
-            Button::Forward => ("forward", 16),
-        }
-    }
-
-    /// Move the pointer to `to`; on live user tabs or stealth mode, interpolate a short curved pointer path
-    /// from the last mouse position so hover/pointer-event listeners observe a continuous trajectory.
-    fn glide_mouse(&self, target: &str, to: (f64, f64), mods: Mods) -> Result<(), String> {
-        if !self.is_live() && !self.cfg.stealth {
-            return self.mouse(target, "mouseMoved", to, ("none", 0, 0), mods);
-        }
-        let ps = self.page_state(target)?;
-        let from = ps
-            .data
-            .lock()
-            .unwrap()
-            .last_mouse
-            .unwrap_or(((to.0 - 48.0).max(4.0), (to.1 - 32.0).max(4.0)));
-        let dx = to.0 - from.0;
-        let dy = to.1 - from.1;
-        let dist = dx.hypot(dy);
-        if dist >= 4.0 {
-            let steps = ((dist / 55.0).round() as usize).clamp(5, 9);
-            let bend = (dist * 0.08).clamp(4.0, 22.0);
-            let sign = if ((to.0 as i64) ^ (to.1 as i64)) & 1 == 0 { 1.0 } else { -1.0 };
-            let nx = -dy / dist;
-            let ny = dx / dist;
-            let cx = (from.0 + to.0) * 0.5 + nx * bend * sign;
-            let cy = (from.1 + to.1) * 0.5 + ny * bend * sign;
-            for i in 1..steps {
-                if ps.data.lock().unwrap().dialog.is_some() {
-                    return Ok(());
-                }
-                let u = i as f64 / steps as f64;
-                let t = 1.0 - (1.0 - u) * (1.0 - u);
-                let omt = 1.0 - t;
-                let ix = omt * omt * from.0 + 2.0 * omt * t * cx + t * t * to.0;
-                let iy = omt * omt * from.1 + 2.0 * omt * t * cy + t * t * to.1;
-                self.mouse(target, "mouseMoved", (ix, iy), ("none", 0, 0), mods)?;
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        }
-        self.mouse(target, "mouseMoved", to, ("none", 0, 0), mods)
-    }
-
-    fn click(&self, target: &str, at: &Pointer, button: Button, count: u8, mods: Mods) -> Result<(), String> {
-        let (x, y, rect) = self.css_point(target, at)?;
-        self.hud_at(target, x, y, true, "клик", rect);
-        let (b, bs) = Self::button_cdp(button);
-        self.glide_mouse(target, (x, y), mods)?;
-        let ps = self.page_state(target)?;
-        for c in 1..=count as i64 {
-            self.mouse(target, "mousePressed", (x, y), (b, bs, c), mods)?;
-            if (self.is_live() || self.cfg.stealth) && ps.data.lock().unwrap().dialog.is_none() {
-                let jitter = (std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.subsec_nanos() as u64)
-                    .unwrap_or(0))
-                    % 25;
-                std::thread::sleep(Duration::from_millis(38 + jitter));
-            }
-            self.mouse(target, "mouseReleased", (x, y), (b, 0, c), mods)?;
-            if ps.data.lock().unwrap().dialog.is_some() {
-                break;
-            }
-            if (self.is_live() || self.cfg.stealth) && c < count as i64 {
-                std::thread::sleep(Duration::from_millis(40));
-            }
-        }
-        Ok(())
-    }
-
-    fn drag(&self, target: &str, from: &Pointer, to: &Pointer, button: Button, mods: Mods, duration_ms: Option<u64>) -> Result<(), String> {
-        let (x1, y1, rect1) = self.css_point(target, from)?;
-        let (x2, y2, rect2) = self.css_point(target, to)?;
-        self.hud_at(target, x1, y1, true, "перетаскивание", rect1);
-        let (b, bs) = Self::button_cdp(button);
-        let ps = self.page_state(target)?;
-        self.mouse(target, "mouseMoved", (x1, y1), ("none", 0, 0), mods)?;
-        self.mouse(target, "mousePressed", (x1, y1), (b, bs, 1), mods)?;
-        let (steps, pause_ms) = match duration_ms {
-            Some(ms) => {
-                let s = (ms / 12).clamp(10, 120) as i32;
-                (s, (ms / s as u64).max(4))
-            }
-            None => (10, 6),
-        };
-        for i in 1..=steps {
-            if ps.data.lock().unwrap().dialog.is_some() {
-                return Ok(());
-            }
-            let t = i as f64 / steps as f64;
-            let ix = x1 + (x2 - x1) * t;
-            let iy = y1 + (y2 - y1) * t;
-            std::thread::sleep(Duration::from_millis(pause_ms));
-            self.mouse(target, "mouseMoved", (ix, iy), (b, bs, 0), mods)?;
-        }
-        self.hud_at(target, x2, y2, true, "перетаскивание", rect2);
-        self.mouse(target, "mouseReleased", (x2, y2), (b, 0, 1), mods)
-    }
-
-    fn mouse_down(&self, target: &str, at: &Pointer, button: Button, mods: Mods) -> Result<(), String> {
-        let (x, y, rect) = self.css_point(target, at)?;
-        self.hud_at(target, x, y, true, "удержание", rect);
-        let (b, bs) = Self::button_cdp(button);
-        let ps = self.page_state(target)?;
-        let held = {
-            let mut d = ps.data.lock().unwrap();
-            d.held_buttons |= bs;
-            d.held_buttons
-        };
-        self.mouse(target, "mouseMoved", (x, y), ("none", held & !bs, 0), mods)?;
-        self.mouse(target, "mousePressed", (x, y), (b, held, 1), mods)
-    }
-
-    fn mouse_up(&self, target: &str, at: &Pointer, button: Button, mods: Mods) -> Result<(), String> {
-        let (x, y, rect) = self.css_point(target, at)?;
-        self.hud_at(target, x, y, false, "отпускание", rect);
-        let (b, bs) = Self::button_cdp(button);
-        let ps = self.page_state(target)?;
-        let held = {
-            let mut d = ps.data.lock().unwrap();
-            d.held_buttons &= !bs;
-            d.held_buttons
-        };
-        self.mouse(target, "mouseMoved", (x, y), (b, held | bs, 0), mods)?;
-        self.mouse(target, "mouseReleased", (x, y), (b, held, 1), mods)
-    }
-
-    fn key(&self, target: &str, chord: &Chord) -> Result<(), String> {
-        let (cdp, sid, ps) = self.attach(target)?;
-        if ps.data.lock().unwrap().dialog.is_some() {
-            let accept = match chord.key.as_str() {
-                "Enter" => true,
-                "Escape" => false,
-                _ => return Err("a page dialog is open; press Enter or Escape, or click OK/Cancel".into()),
-            };
-            return self.close_dialog(target, accept);
-        }
-        let held_mods = ps.data.lock().unwrap().held_mods;
-        let mods = keys::modifiers(chord) | held_mods;
-        let def = keys::key_def(chord);
-        let mod_keys: [(bool, &str, &str, i32); 4] = [
-            (chord.mods.ctrl, "Control", "ControlLeft", 17),
-            (chord.mods.shift, "Shift", "ShiftLeft", 16),
-            (chord.mods.alt, "Alt", "AltLeft", 18),
-            (chord.mods.meta, "Meta", "MetaLeft", 91),
-        ];
-        let send = |p: Value| {
-            cdp.call_unless(Some(&sid), "Input.dispatchKeyEvent", p, T_CALL, || ps.data.lock().unwrap().dialog.is_some()).map(|_| ())
-        };
-        for (on, k, c, vk) in mod_keys {
-            if on {
-                send(json!({"type": "rawKeyDown", "modifiers": mods, "key": k, "code": c, "windowsVirtualKeyCode": vk, "location": 1}))?;
-            }
-        }
-        let mut down = json!({
-            "type": if def.text.is_some() { "keyDown" } else { "rawKeyDown" },
-            "modifiers": mods, "key": def.key, "code": def.code, "windowsVirtualKeyCode": def.vk,
-        });
-        if def.location == 3 {
-            down["isKeypad"] = Value::from(true);
-        } else if def.location != 0 {
-            down["location"] = Value::from(def.location);
-        }
-        if let Some(t) = &def.text {
-            down["text"] = Value::from(t.clone());
-            down["unmodifiedText"] = Value::from(t.clone());
-        }
-        send(down)?;
-        let mut up = json!({"type": "keyUp", "modifiers": mods, "key": def.key, "code": def.code, "windowsVirtualKeyCode": def.vk});
-        if def.location == 3 {
-            up["isKeypad"] = Value::from(true);
-        } else if def.location != 0 {
-            up["location"] = Value::from(def.location);
-        }
-        send(up)?;
-        for (on, k, c, vk) in mod_keys.iter().rev() {
-            if *on {
-                send(json!({"type": "keyUp", "modifiers": held_mods, "key": k, "code": c, "windowsVirtualKeyCode": vk, "location": 1}))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn key_down(&self, target: &str, chord: &Chord) -> Result<(), String> {
-        let (cdp, sid, ps) = self.attach(target)?;
-        let def = keys::key_def(chord);
-        let self_bit = keys::modifier_bit(&chord.key);
-        let mods = {
-            let mut d = ps.data.lock().unwrap();
-            d.held_mods |= keys::modifiers(chord) | self_bit;
-            d.held_mods
-        };
-        let send = |p: Value| {
-            cdp.call_unless(Some(&sid), "Input.dispatchKeyEvent", p, T_CALL, || ps.data.lock().unwrap().dialog.is_some()).map(|_| ())
-        };
-        let mod_keys: [(bool, &str, &str, i32); 4] = [
-            (chord.mods.ctrl, "Control", "ControlLeft", 17),
-            (chord.mods.shift, "Shift", "ShiftLeft", 16),
-            (chord.mods.alt, "Alt", "AltLeft", 18),
-            (chord.mods.meta, "Meta", "MetaLeft", 91),
-        ];
-        for (on, k, c, vk) in mod_keys {
-            if on {
-                send(json!({"type": "rawKeyDown", "modifiers": mods, "key": k, "code": c, "windowsVirtualKeyCode": vk, "location": 1}))?;
-            }
-        }
-        let mut down = json!({
-            "type": if def.text.is_some() { "keyDown" } else { "rawKeyDown" },
-            "modifiers": mods, "key": def.key, "code": def.code, "windowsVirtualKeyCode": def.vk,
-        });
-        if def.location == 3 {
-            down["isKeypad"] = Value::from(true);
-        } else if def.location != 0 {
-            down["location"] = Value::from(def.location);
-        }
-        if let Some(t) = &def.text {
-            down["text"] = Value::from(t.clone());
-            down["unmodifiedText"] = Value::from(t.clone());
-        }
-        send(down)
-    }
-
-    fn key_up(&self, target: &str, chord: &Chord) -> Result<(), String> {
-        let (cdp, sid, ps) = self.attach(target)?;
-        let def = keys::key_def(chord);
-        let self_bit = keys::modifier_bit(&chord.key);
-        let clear_mask = keys::modifiers(chord) | self_bit;
-        let mods = {
-            let mut d = ps.data.lock().unwrap();
-            d.held_mods &= !clear_mask;
-            d.held_mods
-        };
-        let send = |p: Value| {
-            cdp.call_unless(Some(&sid), "Input.dispatchKeyEvent", p, T_CALL, || ps.data.lock().unwrap().dialog.is_some()).map(|_| ())
-        };
-        let mut up = json!({"type": "keyUp", "modifiers": mods, "key": def.key, "code": def.code, "windowsVirtualKeyCode": def.vk});
-        if def.location == 3 {
-            up["isKeypad"] = Value::from(true);
-        } else if def.location != 0 {
-            up["location"] = Value::from(def.location);
-        }
-        send(up)?;
-        let mod_keys: [(bool, &str, &str, i32); 4] = [
-            (chord.mods.ctrl, "Control", "ControlLeft", 17),
-            (chord.mods.shift, "Shift", "ShiftLeft", 16),
-            (chord.mods.alt, "Alt", "AltLeft", 18),
-            (chord.mods.meta, "Meta", "MetaLeft", 91),
-        ];
-        for (on, k, c, vk) in mod_keys.iter().rev() {
-            if *on {
-                send(json!({"type": "keyUp", "modifiers": mods, "key": k, "code": c, "windowsVirtualKeyCode": vk, "location": 1}))?;
-            }
-        }
-        Ok(())
-    }
-
-    fn type_keystrokes(&self, cdp: &Cdp, sid: &str, text: &str) -> Result<(), String> {
-        for ch in text.chars() {
-            match ch {
-                '\n' => {
-                    cdp.call(Some(sid), "Input.dispatchKeyEvent", json!({"type": "keyDown", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13, "text": "\r", "unmodifiedText": "\r"}), T_CALL)?;
-                    cdp.call(Some(sid), "Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Enter", "code": "Enter", "windowsVirtualKeyCode": 13}), T_CALL)?;
-                }
-                '\r' => {}
-                '\t' => {
-                    cdp.call(Some(sid), "Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9}), T_CALL)?;
-                    cdp.call(Some(sid), "Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Tab", "code": "Tab", "windowsVirtualKeyCode": 9}), T_CALL)?;
-                }
-                _ => {
-                    let s = ch.to_string();
-                    if let Some((code, vk, shifted)) = keys::ascii_char_def(ch) {
-                        let mods = if shifted { 8 } else { 0 };
-                        cdp.call(
-                            Some(sid),
-                            "Input.dispatchKeyEvent",
-                            json!({"type": "keyDown", "modifiers": mods, "key": s, "code": code, "windowsVirtualKeyCode": vk, "text": s, "unmodifiedText": s}),
-                            T_CALL,
-                        )?;
-                        cdp.call(
-                            Some(sid),
-                            "Input.dispatchKeyEvent",
-                            json!({"type": "keyUp", "modifiers": mods, "key": s, "code": code, "windowsVirtualKeyCode": vk}),
-                            T_CALL,
-                        )?;
-                    } else {
-                        cdp.call(
-                            Some(sid),
-                            "Input.dispatchKeyEvent",
-                            json!({"type": "keyDown", "key": s, "text": s, "unmodifiedText": s}),
-                            T_CALL,
-                        )?;
-                        cdp.call(Some(sid), "Input.dispatchKeyEvent", json!({"type": "keyUp", "key": s}), T_CALL)?;
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn close_dialog(&self, target: &str, accept: bool) -> Result<(), String> {
-        let (cdp, sid, ps) = self.attach(target)?;
-        let prompt = ps.data.lock().unwrap().prompt_text.clone();
-        let mut p = json!({"accept": accept});
-        if let Some(t) = prompt {
-            p["promptText"] = Value::from(t);
-        }
-        cdp.call(Some(&sid), "Page.handleJavaScriptDialog", p, T_CALL)?;
-        ps.wait_until(Instant::now() + Duration::from_secs(2), |d| d.dialog.is_none());
-        Ok(())
-    }
-
-    fn navigate(&self, target: &str, url: &str) -> Result<(), String> {
-        let (cdp, sid, ps) = self.attach(target)?;
-        let (loads, dom_loads, prev_url) = {
-            let d = ps.data.lock().unwrap();
-            (d.loads, d.dom_loads, d.url.clone())
-        };
-        let cmd = url.trim().to_ascii_lowercase();
-        let wait_nav = |cdp_loads: u64, cdp_dom: u64, allow_spa: bool| {
-            ps.wait_until(Instant::now() + NAV_TIMEOUT, |d| {
-                d.loads > cdp_loads || d.dom_loads > cdp_dom || (allow_spa && d.url != prev_url) || d.closed
-            });
-            let need_load = {
-                let d = ps.data.lock().unwrap();
-                d.loads == cdp_loads && !d.closed
-            };
-            if need_load {
-                ps.wait_until(Instant::now() + Duration::from_millis(400), |d| d.loads > cdp_loads || d.closed);
-            }
-        };
-        if cmd == "reload" {
-            cdp.call(Some(&sid), "Page.reload", json!({}), NAV_TIMEOUT)?;
-            wait_nav(loads, dom_loads, false);
-            return Ok(());
-        }
-        if cmd == "back" || cmd == "forward" {
-            let h = cdp.call(Some(&sid), "Page.getNavigationHistory", json!({}), T_CALL)?;
-            let idx = h["currentIndex"].as_i64().ok_or("no navigation history")?;
-            let entries = h["entries"].as_array().ok_or("no navigation history entries")?;
-            let want = if cmd == "back" { idx - 1 } else { idx + 1 };
-            if want < 0 || (want as usize) >= entries.len() {
-                return Err(format!("no {cmd} history entry"));
-            }
-            let entry_id = entries[want as usize]["id"].as_i64().ok_or("bad history entry id")?;
-            cdp.call(Some(&sid), "Page.navigateToHistoryEntry", json!({"entryId": entry_id}), NAV_TIMEOUT)?;
-            wait_nav(loads, dom_loads, true);
-            return Ok(());
-        }
-        let r = cdp.call(Some(&sid), "Page.navigate", json!({"url": normalize_url(url)}), NAV_TIMEOUT)?;
-        if let Some(e) = r["errorText"].as_str().filter(|e| !e.is_empty()) {
-            return Err(format!("navigation failed: {e}"));
-        }
-        if r.get("loaderId").is_some() {
-            // Wake as soon as the DOM is parsed (`domContentEventFired`) or full load finishes,
-            // then give `loadEventFired` at most 400ms grace so slow third-party images/analytics
-            // never block navigation for 5-7s; `settle()` handles SPA hydration afterwards.
-            wait_nav(loads, dom_loads, false);
-        }
-        Ok(())
-    }
-
-    /// Discover closed Shadow DOM roots via CDP `DOM.getDocument(pierce: true)` once per page load
-    /// epoch and register them into `window.__cua` so `snap`/`text`/`point`/`click`/`type` pierce
-    /// closed shadow trees transparently without hurting incremental `observe` latency.
-    fn sync_closed_shadows(&self, target: &str, force: bool) {
-        let Ok((cdp, sid, ps)) = self.attach(target) else { return };
-        let epoch = {
-            let d = ps.data.lock().unwrap();
-            let ep = (d.loads, d.dom_loads, d.contexts_epoch);
-            if !force && d.shadow_synced == Some(ep) {
-                return;
-            }
-            ep
-        };
-        let Ok(ctx) = self.context(&cdp, &sid, &ps) else { return };
-        let Ok(doc) = cdp.call(Some(&sid), "DOM.getDocument", json!({"depth": -1, "pierce": true}), Duration::from_secs(2)) else {
-            return;
-        };
-        let mut closed_ids = Vec::new();
-        collect_closed_shadow_roots(&doc["root"], &mut closed_ids);
-        for bid in closed_ids {
-            if let Ok(resolved) = cdp.call(
-                Some(&sid),
-                "DOM.resolveNode",
-                json!({"backendNodeId": bid, "executionContextId": ctx}),
-                Duration::from_secs(1),
-            ) && let Some(oid) = resolved["object"]["objectId"].as_str()
-            {
-                let _ = cdp.call(
-                    Some(&sid),
-                    "Runtime.callFunctionOn",
-                    json!({
-                        "objectId": oid,
-                        "functionDeclaration": "function() { if (window.__cua) window.__cua.addShadowRoot(this); }",
-                        "returnByValue": true
-                    }),
-                    Duration::from_secs(1),
-                );
-                let _ = cdp.call(Some(&sid), "Runtime.releaseObject", json!({"objectId": oid}), Duration::from_secs(1));
-            }
-        }
-        ps.data.lock().unwrap().shadow_synced = Some(epoch);
-    }
-
-    fn dialog_snapshot(&self, ps: &PageState) -> Option<RawSnapshot> {
-        let d = ps.data.lock().unwrap();
-        let dlg = d.dialog.clone()?;
-        let mut els = vec![RawElement {
-            key: "__dlg_ok".into(),
-            role: Role::Button,
-            name: format!("OK ({}: {})", dlg.kind, dlg.message),
-            value: None,
-            flags: Flags::default(),
-            rect: Rect::default(),
-            locator: None,
-        }];
-        if dlg.kind != "alert" {
-            els.push(RawElement { key: "__dlg_cancel".into(), role: Role::Button, name: "Cancel".into(), value: None, flags: Flags::default(), rect: Rect::default(), locator: None });
-        }
-        if dlg.kind == "prompt" {
-            els.push(RawElement {
-                key: "__dlg_input".into(),
-                role: Role::Input,
-                name: "prompt".into(),
-                value: Some(d.prompt_text.clone().unwrap_or(dlg.default_prompt.clone())),
-                flags: Flags::default(),
-                rect: Rect::default(),
-                locator: None,
-            });
-        }
-        Some(RawSnapshot { title: d.title.clone(), location: d.url.clone(), elements: els, offscreen: 0, scale: 1.0 })
-    }
-
-    fn cond_js(&self, c: &DCond) -> String {
-        let v = match c {
-            DCond::Text(t) => json!({"k": "text", "v": t}),
-            DCond::NoText(t) => json!({"k": "notext", "v": t}),
-            DCond::Url(t) => json!({"k": "url", "v": t}),
-            DCond::Title(t) => json!({"k": "title", "v": t}),
-            DCond::Exists(k) => json!({"k": "exists", "key": k}),
-            DCond::Gone(k) => json!({"k": "gone", "key": k}),
-            DCond::Value(k, v) => json!({"k": "value", "key": k, "v": v}),
-            DCond::Changed(fp) => json!({"k": "changed", "v": fp.split('|').next().unwrap_or(fp.as_str())}),
-        };
-        v.to_string()
-    }
-
     fn page_state(&self, target: &str) -> Result<Arc<PageState>, String> {
         Ok(self.attach(target)?.2)
     }
@@ -1541,140 +820,6 @@ fn parse_frame_key(key: &str) -> Option<(&str, &str)> {
     key.strip_prefix("f:")?.split_once(':')
 }
 
-fn has_attr(node: &Value, name: &str) -> bool {
-    let Some(attrs) = node["attributes"].as_array() else { return false };
-    let mut i = 0;
-    while i + 1 < attrs.len() {
-        if attrs[i].as_str() == Some(name) {
-            return true;
-        }
-        i += 2;
-    }
-    false
-}
-
-/// Recursively collect `backendNodeId` of every closed ShadowRoot in a `DOM.getDocument(pierce: true)`
-/// tree, skipping cua-mcp's own `[data-cua-overlay]` closed shadow root.
-fn collect_closed_shadow_roots(node: &Value, out: &mut Vec<i64>) {
-    if has_attr(node, "data-cua-overlay") {
-        return;
-    }
-    if let Some(roots) = node["shadowRoots"].as_array() {
-        for sr in roots {
-            if sr["shadowRootType"].as_str() == Some("closed")
-                && let Some(bid) = sr["backendNodeId"].as_i64()
-            {
-                out.push(bid);
-            }
-            collect_closed_shadow_roots(sr, out);
-        }
-    }
-    if let Some(children) = node["children"].as_array() {
-        for ch in children {
-            collect_closed_shadow_roots(ch, out);
-        }
-    }
-    if let Some(doc) = node.get("contentDocument")
-        && doc.is_object()
-    {
-        collect_closed_shadow_roots(doc, out);
-    }
-}
-
-fn mime_for_path(path: &str) -> &'static str {
-    match Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(|s| s.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => "image/png",
-        Some("jpg" | "jpeg") => "image/jpeg",
-        Some("webp") => "image/webp",
-        Some("gif") => "image/gif",
-        Some("svg") => "image/svg+xml",
-        Some("bmp") => "image/bmp",
-        Some("ico") => "image/x-icon",
-        Some("pdf") => "application/pdf",
-        Some("txt" | "log") => "text/plain",
-        Some("md") => "text/markdown",
-        Some("json") => "application/json",
-        Some("csv") => "text/csv",
-        Some("html" | "htm") => "text/html",
-        Some("mp4") => "video/mp4",
-        Some("mp3") => "audio/mpeg",
-        Some("wav") => "audio/wav",
-        Some("zip") => "application/zip",
-        _ => "application/octet-stream",
-    }
-}
-
-/// Parse and strictly validate local file paths for `<input type="file">` upload:
-/// requires absolute, non-UNC, existing regular files outside cua-mcp's own data directory.
-pub(crate) fn parse_upload_paths(raw: &str) -> Result<Vec<String>, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("file upload needs at least one absolute local file path".into());
-    }
-    let single_is_valid_file = !trimmed.starts_with(r"\\")
-        && !trimmed.starts_with("//")
-        && Path::new(trimmed).is_absolute()
-        && std::fs::metadata(trimmed).is_ok_and(|m| m.is_file());
-    let candidates: Vec<&str> = if single_is_valid_file {
-        vec![trimmed]
-    } else if trimmed.contains('\n') {
-        trimmed.lines().map(str::trim).filter(|s| !s.is_empty()).collect()
-    } else if trimmed.contains(';') {
-        trimmed.split(';').map(str::trim).filter(|s| !s.is_empty()).collect()
-    } else {
-        vec![trimmed]
-    };
-    if candidates.is_empty() {
-        return Err("file upload needs at least one absolute local file path".into());
-    }
-    let data_root = std::fs::canonicalize(crate::config::data_dir_path()).ok();
-    let mut out = Vec::with_capacity(candidates.len());
-    for c in candidates {
-        if c.starts_with(r"\\") || c.starts_with("//") {
-            return Err(format!("UNC/network paths cannot be uploaded: {c}"));
-        }
-        let p = Path::new(c);
-        if !p.is_absolute() {
-            return Err(format!("upload path must be an absolute local file path: {c}"));
-        }
-        let meta = std::fs::metadata(p).map_err(|_| format!("upload file not found: {c}"))?;
-        if !meta.is_file() {
-            return Err(format!("upload path must be a regular file, not a directory: {c}"));
-        }
-        let abs = std::fs::canonicalize(p).map_err(|e| format!("upload file invalid ({c}): {e}"))?;
-        let s = abs.to_string_lossy();
-        if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\?\unc\") {
-            return Err(format!("UNC/network paths cannot be uploaded: {c}"));
-        }
-        if let Some(root) = &data_root
-            && abs.starts_with(root)
-        {
-            return Err("refused to upload a file inside cua-mcp's own data directory".into());
-        }
-        let lower = s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase();
-        const BLOCKED_SEGMENTS: &[&str] = &[
-            r"\.ssh\",
-            r"\.aws\",
-            r"\.gnupg\",
-            r"\.kube\",
-            r"\google\chrome\user data\",
-            r"\microsoft\edge\user data\",
-            r"\bravesoftware\brave-browser\user data\",
-        ];
-        if BLOCKED_SEGMENTS.iter().any(|seg| lower.contains(seg)) {
-            return Err(format!("refused to upload a file from a protected credential/browser-profile directory: {c}"));
-        }
-        // Strip Windows extended-length `\\?\` prefix so Chrome accepts the path cleanly.
-        out.push(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
-    }
-    Ok(out)
-}
-
 impl Drop for WebDriver {
     fn drop(&mut self) {
         self.reaper_stop.store(true, Ordering::Relaxed);
@@ -1701,28 +846,7 @@ impl Driver for WebDriver {
     }
 
     fn list(&self, filter: Option<&str>) -> Result<Vec<TargetInfo>, String> {
-        let cdp = self.cdp()?;
-        let r = cdp.call(None, "Target.getTargets", json!({}), T_CALL)?;
-        let keep = self.keepalive();
-        let hidden_mirrors: HashSet<String> = self.mirrors.lock().unwrap().clone();
-        let f = filter.map(str::to_lowercase);
-        Ok(r["targetInfos"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|t| t["type"] == "page")
-            .filter(|t| t["targetId"].as_str() != keep.as_deref())
-            .filter(|t| t["targetId"].as_str().is_none_or(|id| !hidden_mirrors.contains(id)))
-            .filter(|t| !t["url"].as_str().unwrap_or("").starts_with("devtools://"))
-            .map(|t| TargetInfo {
-                kind: self.kind(),
-                handle: t["targetId"].as_str().unwrap_or("").to_string(),
-                title: t["title"].as_str().unwrap_or("").to_string(),
-                app: t["url"].as_str().unwrap_or("").to_string(),
-            })
-            .filter(|t| f.as_ref().is_none_or(|f| t.title.to_lowercase().contains(f) || t.app.to_lowercase().contains(f)))
-            .collect())
+        WebDriver::list(self, filter)
     }
 
     fn open_url(&self, url: &str) -> Result<TargetInfo, String> {
@@ -1730,630 +854,47 @@ impl Driver for WebDriver {
     }
 
     fn open_url_in_group(&self, url: &str, group: Option<&str>) -> Result<TargetInfo, String> {
-        let cdp = self.cdp()?;
-        struct TargetGuard<'a> {
-            driver: &'a WebDriver,
-            cdp: &'a Cdp,
-            tid: Option<String>,
-        }
-        impl Drop for TargetGuard<'_> {
-            fn drop(&mut self) {
-                if let Some(tid) = self.tid.take() {
-                    self.driver.opened.lock().unwrap().remove(&tid);
-                    self.driver.sessions.lock().unwrap().remove(&tid);
-                    let _ = self.cdp.call(None, "Target.closeTarget", json!({"targetId": tid}), Duration::from_secs(2));
-                }
-            }
-        }
-        if self.is_live() {
-            // Open an inactive background tab inside the user's existing browser window (no new
-            // window, no focus steal). `Page.captureScreenshot` with `fromSurface: true` renders
-            // inactive tabs directly while the browser window is not minimized.
-            let mut params = json!({"url": "about:blank", "background": true});
-            if matches!(self.mode, WebMode::LiveBridge)
-                && let Some(g) = group
-            {
-                params["cuaGroup"] = Value::from(g);
-            }
-            let r = cdp.call(None, "Target.createTarget", params, T_CALL)?;
-            let tid = r["targetId"].as_str().ok_or("createTarget: no id")?.to_string();
-            let mut guard = TargetGuard { driver: self, cdp: &cdp, tid: Some(tid.clone()) };
-            self.opened.lock().unwrap().insert(tid.clone());
-            self.attach(&tid)?;
-            self.navigate(&tid, url)?;
-            let ps = self.page_state(&tid)?;
-            let d = ps.data.lock().unwrap();
-            let info = TargetInfo { kind: Kind::User, handle: tid, title: d.title.clone(), app: d.url.clone() };
-            guard.tid = None;
-            return Ok(info);
-        }
-        let mut p = json!({"url": "about:blank", "newWindow": true, "background": true});
-        if let Some((_, ChromeMode::Parked)) = self.chrome_pid() {
-            p["left"] = Value::from(crate::win::PARK_X);
-            p["top"] = Value::from(crate::win::PARK_Y);
-            p["width"] = Value::from(1280);
-            p["height"] = Value::from(900);
-        }
-        let r = cdp.call(None, "Target.createTarget", p, T_CALL)?;
-        let tid = r["targetId"].as_str().ok_or("createTarget: no id")?.to_string();
-        let mut guard = TargetGuard { driver: self, cdp: &cdp, tid: Some(tid.clone()) };
-        if let Some((pid, ChromeMode::Parked)) = self.chrome_pid() {
-            park_browser_windows(pid);
-        }
-        self.attach(&tid)?;
-        self.navigate(&tid, url)?;
-        let ps = self.page_state(&tid)?;
-        let d = ps.data.lock().unwrap();
-        let info = TargetInfo { kind: Kind::Tab, handle: tid, title: d.title.clone(), app: d.url.clone() };
-        guard.tid = None;
-        Ok(info)
+        WebDriver::open_url_in_group(self, url, group)
     }
 
     fn assign_tab_group(&self, handle: &str, group: &str, move_tab: bool) {
-        if !matches!(self.mode, WebMode::LiveBridge) {
-            return;
-        }
-        if let Ok(cdp) = self.cdp() {
-            let _ = cdp.send_pipelined(
-                None,
-                "Cua.setTabGroup",
-                json!({"targetId": handle, "group": group, "move": move_tab}),
-            );
-        }
+        WebDriver::assign_tab_group(self, handle, group, move_tab)
     }
 
     fn close(&self, handle: &str) -> Result<(), String> {
-        if self.is_live() && !self.opened.lock().unwrap().contains(handle) {
-            return Err("this is one of your own tabs; cua-mcp closes only the tabs it opened".into());
-        }
-        let cdp = self.cdp()?;
-        cdp.call(None, "Target.closeTarget", json!({"targetId": handle}), T_CALL)?;
-        self.sessions.lock().unwrap().remove(handle);
-        self.opened.lock().unwrap().remove(handle);
-        Ok(())
+        WebDriver::close(self, handle)
     }
 
     fn snapshot(&self, handle: &str, all: bool) -> Result<RawSnapshot, String> {
-        let ps = self.page_state(handle)?;
-        if let Some(s) = self.dialog_snapshot(&ps) {
-            return Ok(s);
-        }
-        self.sync_closed_shadows(handle, all);
-        let v = self.eval(handle, &format!("__cua.snap({all})"), false, T_CALL)?;
-        let view = View::from_page(&v);
-        let dpr = view.map_or(1.0, |w| w.dpr);
-        let mut elements = Vec::new();
-        for e in v["els"].as_array().cloned().unwrap_or_default() {
-            let a = e.as_array().cloned().unwrap_or_default();
-            if a.len() < 9 {
-                continue;
-            }
-            let num = |i: usize| a[i].as_f64().unwrap_or(0.0) * dpr;
-            elements.push(RawElement {
-                key: a[0].as_str().unwrap_or("").to_string(),
-                role: Role::from_code(a[1].as_str().unwrap_or("")),
-                name: a[2].as_str().unwrap_or("").to_string(),
-                value: a[3].as_str().map(str::to_string),
-                flags: Flags::from_names(a[4].as_array().map(|f| f.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default()),
-                rect: Rect { x: num(5), y: num(6), w: num(7), h: num(8) },
-                locator: None,
-            });
-        }
-        let title = v["t"].as_str().unwrap_or("").to_string();
-        let url = v["u"].as_str().unwrap_or("").to_string();
-        let mut offscreen = v["off"].as_u64().unwrap_or(0) as u32;
-        let (cdp, parent_sid, _) = self.attach(handle)?;
-        self.sync_inproc_subframes(&cdp, &parent_sid, &ps);
-        let mut subframe_ids: Vec<String> = {
-            let mut d = ps.data.lock().unwrap();
-            d.title = title.clone();
-            d.url = url.clone();
-            d.subframes.keys().cloned().collect()
-        };
-        subframe_ids.sort();
-        for frame_id in subframe_ids {
-            let Some((ox, oy, ow, oh)) = self.subframe_box(&cdp, &parent_sid, &frame_id) else { continue };
-            if ow <= 0.0 || oh <= 0.0 {
-                continue;
-            }
-            let Ok(sv) = self.eval_subframe(handle, &frame_id, &format!("__cua.snap({all})"), false, Duration::from_secs(3)) else {
-                continue;
-            };
-            offscreen += sv["off"].as_u64().unwrap_or(0) as u32;
-            for e in sv["els"].as_array().cloned().unwrap_or_default() {
-                let a = e.as_array().cloned().unwrap_or_default();
-                if a.len() < 9 {
-                    continue;
-                }
-                let inner_k = a[0].as_str().unwrap_or("");
-                if inner_k.is_empty() {
-                    continue;
-                }
-                let num = |i: usize| a[i].as_f64().unwrap_or(0.0);
-                let (ex, ey, ew, eh) = (num(5) + ox, num(6) + oy, num(7), num(8));
-                if !all
-                    && let Some(vw) = view
-                    && (ex + ew <= 0.0 || ey + eh <= 0.0 || ex >= vw.vw || ey >= vw.vh)
-                {
-                    offscreen += 1;
-                    continue;
-                }
-                elements.push(RawElement {
-                    key: format!("f:{frame_id}:{inner_k}"),
-                    role: Role::from_code(a[1].as_str().unwrap_or("")),
-                    name: a[2].as_str().unwrap_or("").to_string(),
-                    value: a[3].as_str().map(str::to_string),
-                    flags: Flags::from_names(a[4].as_array().map(|f| f.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default()),
-                    rect: Rect { x: ex * dpr, y: ey * dpr, w: ew * dpr, h: eh * dpr },
-                    locator: None,
-                });
-            }
-        }
-        Ok(RawSnapshot { title, location: url, elements, offscreen, scale: dpr })
+        WebDriver::snapshot(self, handle, all)
     }
 
     fn text(&self, handle: &str) -> Result<String, String> {
-        let mut out = self.eval(handle, "__cua.text()", false, T_CALL)?.as_str().unwrap_or("").to_string();
-        let subframe_ids: Vec<String> = self.page_state(handle).ok().map(|ps| ps.data.lock().unwrap().subframes.keys().cloned().collect()).unwrap_or_default();
-        for frame_id in subframe_ids {
-            if let Ok(v) = self.eval_subframe(handle, &frame_id, "__cua.text()", false, Duration::from_secs(2))
-                && let Some(t) = v.as_str().map(str::trim).filter(|t| !t.is_empty())
-            {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(t);
-            }
-        }
-        Ok(out)
+        WebDriver::text(self, handle)
     }
 
     fn perform(&self, handle: &str, action: &DAction) -> Result<(), String> {
-        let ps = self.page_state(handle)?;
-        let dialog_open = ps.data.lock().unwrap().dialog.is_some();
-        if dialog_open {
-            return match action {
-                DAction::Click { at: Pointer::Key(k), .. } if k == "__dlg_ok" => self.close_dialog(handle, true),
-                DAction::Click { at: Pointer::Key(k), .. } if k == "__dlg_cancel" => self.close_dialog(handle, false),
-                DAction::Type { into: Some(k), text, .. } if k == "__dlg_input" => {
-                    ps.data.lock().unwrap().prompt_text = Some(text.clone());
-                    Ok(())
-                }
-                DAction::Key { chord } => self.key(handle, chord),
-                _ => Err("a page dialog is open; click its OK or Cancel element first".into()),
-            };
-        }
-        match action {
-            DAction::Click { at, button, count, mods } => self.click(handle, at, *button, *count, *mods),
-            DAction::Hover { at } => {
-                let (x, y, rect) = self.css_point(handle, at)?;
-                self.hud_at(handle, x, y, false, "наведение", rect);
-                let held = ps.data.lock().unwrap().held_buttons;
-                let btn = if held & 1 != 0 {
-                    "left"
-                } else if held & 2 != 0 {
-                    "right"
-                } else if held & 4 != 0 {
-                    "middle"
-                } else if held & 8 != 0 {
-                    "back"
-                } else if held & 16 != 0 {
-                    "forward"
-                } else {
-                    "none"
-                };
-                self.mouse(handle, "mouseMoved", (x, y), (btn, held, 0), Mods::default())
-            }
-            DAction::Drag { from, to, button, mods, duration_ms } => self.drag(handle, from, to, *button, *mods, *duration_ms),
-            DAction::MouseDown { at, button, mods } => self.mouse_down(handle, at, *button, *mods),
-            DAction::MouseUp { at, button, mods } => self.mouse_up(handle, at, *button, *mods),
-            DAction::InjectFile { into, files, drop } => self.inject_files(handle, into.as_deref(), files, *drop),
-            DAction::Type { into, text, keystrokes } => {
-                let mut target_frame: Option<String> = None;
-                let mut inner_key: Option<String> = None;
-                if let Some(k) = into {
-                    self.hud_key(handle, k, false, "ввод");
-                    let (fid, ik) = match parse_frame_key(k) {
-                        Some((f, i)) => (Some(f.to_string()), i.to_string()),
-                        None => (None, k.clone()),
-                    };
-                    let eval_focus = |fid: Option<&str>, ik: &str| match fid {
-                        Some(f) => self.eval_subframe(handle, f, &format!("__cua.focus({}, true)", js_str(ik)), false, T_CALL),
-                        None => self.eval(handle, &format!("__cua.focus({}, true)", js_str(ik)), false, T_CALL),
-                    };
-                    let r = eval_focus(fid.as_deref(), &ik)?;
-                    match r.as_str() {
-                        Some("ok") => {}
-                        Some("select") => return self.perform(handle, &DAction::Select { key: k.clone(), option: text.clone() }),
-                        Some("file") => return self.set_files(handle, fid.as_deref(), &ik, text),
-                        _ => {
-                            // Not focusable through script: click it instead. Text never goes to
-                            // whatever else has the focus.
-                            self.click(handle, &Pointer::Key(k.clone()), Button::Left, 1, Mods::default())?;
-                            if ps.wait_until(Instant::now() + Duration::from_millis(150), |d| d.file_chooser.is_some()) {
-                                return Err("clicking this element opened an intercepted file chooser; send op=\"type\" without id/name with the absolute file path so upload confirmation can run".into());
-                            }
-                            let r = eval_focus(fid.as_deref(), &ik)?;
-                            if r.as_str() == Some("file") {
-                                return self.set_files(handle, fid.as_deref(), &ik, text);
-                            }
-                            if r.as_str() != Some("ok") {
-                                return Err(format!(
-                                    "this element does not take typed text ({}); nothing was typed. To type where a click puts the cursor, click it, then type without a name",
-                                    r.as_str().unwrap_or("?")
-                                ));
-                            }
-                        }
-                    }
-                    target_frame = fid;
-                    inner_key = Some(ik);
-                } else if ps.data.lock().unwrap().file_chooser.is_some() {
-                    return self.set_files_via_chooser(handle, text);
-                }
-                let (cdp, parent_sid, ps) = self.attach(handle)?;
-                let input_sid = match target_frame.as_deref() {
-                    Some(fid) => ps
-                        .data
-                        .lock()
-                        .unwrap()
-                        .subframes
-                        .get(fid)
-                        .map(|sf| sf.session_id.clone())
-                        .unwrap_or_else(|| parent_sid.clone()),
-                    None => parent_sid,
-                };
-                if text.is_empty() {
-                    cdp.call(Some(&input_sid), "Input.dispatchKeyEvent", json!({"type": "rawKeyDown", "key": "Delete", "code": "Delete", "windowsVirtualKeyCode": 46}), T_CALL)?;
-                    cdp.call(Some(&input_sid), "Input.dispatchKeyEvent", json!({"type": "keyUp", "key": "Delete", "code": "Delete", "windowsVirtualKeyCode": 46}), T_CALL)?;
-                } else if *keystrokes {
-                    self.type_keystrokes(&cdp, &input_sid, text)?;
-                } else {
-                    cdp.call(Some(&input_sid), "Input.insertText", json!({"text": text}), T_CALL)?;
-                }
-                if let Some(ik) = inner_key {
-                    let now = match target_frame.as_deref() {
-                        Some(fid) => self.eval_subframe(handle, fid, &format!("__cua.valueNow({})", js_str(&ik)), false, T_CALL)?,
-                        None => self.eval(handle, &format!("__cua.valueNow({})", js_str(&ik)), false, T_CALL)?,
-                    };
-                    if now.as_str() == Some("") && !text.is_empty() {
-                        let r = match target_frame.as_deref() {
-                            Some(fid) => self.eval_subframe(handle, fid, &format!("__cua.setValue({}, {})", js_str(&ik), js_str(text)), false, T_CALL)?,
-                            None => self.eval(handle, &format!("__cua.setValue({}, {})", js_str(&ik), js_str(text)), false, T_CALL)?,
-                        };
-                        if r.as_str() != Some("ok") {
-                            return Err(format!("the field did not take the text ({})", r.as_str().unwrap_or("?")));
-                        }
-                    }
-                }
-                Ok(())
-            }
-            DAction::Key { chord } => self.key(handle, chord),
-            DAction::KeyDown { chord } => self.key_down(handle, chord),
-            DAction::KeyUp { chord } => self.key_up(handle, chord),
-            DAction::ScrollTo { key } => {
-                let r = match parse_frame_key(key) {
-                    Some((fid, ik)) => {
-                        let (cdp, parent_sid, _) = self.attach(handle)?;
-                        self.scroll_subframe_into_view(&cdp, &parent_sid, fid);
-                        self.eval_subframe(handle, fid, &format!("__cua.point({})", js_str(ik)), false, T_CALL)?
-                    }
-                    None => self.eval(handle, &format!("__cua.point({})", js_str(key)), false, T_CALL)?,
-                };
-                self.hud_key(handle, key, false, "прокрутка");
-                match r["err"].as_str() {
-                    Some("covered") | None => Ok(()),
-                    Some(e) => Err(e.to_string()),
-                }
-            }
-            DAction::Wheel { at, dx, dy, mods } => {
-                let v = self.view(handle)?;
-                let (wx, wy) = match at {
-                    Some(p) => {
-                        let (x, y, _) = self.css_point(handle, p)?;
-                        (x, y)
-                    }
-                    None => (v.vw / 2.0, v.vh / 2.0),
-                };
-                let (cdx, cdy) = v.css(*dx, *dy);
-                self.hud_at(handle, wx, wy, false, "прокрутка", None);
-                let (cdp, sid, ps) = self.attach(handle)?;
-                let mask = keys::mod_mask(*mods) | ps.data.lock().unwrap().held_mods;
-                let mut p = json!({"type": "mouseWheel", "x": wx, "y": wy, "deltaX": cdx, "deltaY": cdy});
-                if mask != 0 {
-                    p["modifiers"] = Value::from(mask);
-                }
-                cdp.call(Some(&sid), "Input.dispatchMouseEvent", p, T_CALL)?;
-                Ok(())
-            }
-            DAction::Select { key, option } => {
-                self.hud_key(handle, key, false, "выбор");
-                let r = match parse_frame_key(key) {
-                    Some((fid, ik)) => self.eval_subframe(handle, fid, &format!("__cua.select({}, {})", js_str(ik), js_str(option)), false, T_CALL)?,
-                    None => self.eval(handle, &format!("__cua.select({}, {})", js_str(key), js_str(option)), false, T_CALL)?,
-                };
-                match r.as_str() {
-                    Some("ok") => Ok(()),
-                    Some("custom") => {
-                        self.click(handle, &Pointer::Key(key.clone()), Button::Left, 1, Mods::default())?;
-                        self.settle(handle, Duration::from_millis(800));
-                        let opt = match parse_frame_key(key) {
-                            Some((fid, _)) => self
-                                .eval_subframe(handle, fid, &format!("__cua.findOption({})", js_str(option)), false, T_CALL)?
-                                .as_str()
-                                .map(|ik| format!("f:{fid}:{ik}")),
-                            None => self.eval(handle, &format!("__cua.findOption({})", js_str(option)), false, T_CALL)?.as_str().map(str::to_string),
-                        };
-                        let k = opt.ok_or_else(|| format!("no visible option \"{option}\" after opening the list"))?;
-                        self.click(handle, &Pointer::Key(k), Button::Left, 1, Mods::default())
-                    }
-                    Some(other) => Err(other.to_string()),
-                    None => Err("select failed".into()),
-                }
-            }
-            DAction::Navigate { url } => self.navigate(handle, url),
-        }
+        WebDriver::perform(self, handle, action)
     }
 
     fn wait(&self, handle: &str, cond: &DCond, timeout: Duration) -> Result<bool, String> {
-        let ps = self.page_state(handle)?;
-        let deadline = Instant::now() + timeout;
-        if let DCond::Url(u) = cond
-            && ps.data.lock().unwrap().url.contains(u.as_str()) {
-                return Ok(true);
-            }
-        if let Some(d) = ps.data.lock().unwrap().dialog.clone() {
-            return Ok(match cond {
-                DCond::Text(t) => d.message.to_lowercase().contains(&t.to_lowercase()),
-                DCond::Changed(_) => true,
-                _ => false,
-            });
-        }
-        // Element conditions targeting a cross-origin OOPIF run directly inside that iframe.
-        let subframe_cond = match cond {
-            DCond::Exists(k) => parse_frame_key(k).map(|(f, i)| (f.to_string(), json!({"k": "exists", "key": i}).to_string())),
-            DCond::Gone(k) => parse_frame_key(k).map(|(f, i)| (f.to_string(), json!({"k": "gone", "key": i}).to_string())),
-            DCond::Value(k, v) => parse_frame_key(k).map(|(f, i)| (f.to_string(), json!({"k": "value", "key": i, "v": v}).to_string())),
-            _ => None,
-        };
-        if let Some((fid, sc)) = subframe_cond {
-            loop {
-                let left = deadline.saturating_duration_since(Instant::now());
-                let expr = if left.is_zero() { format!("__cua.check({sc})") } else { format!("__cua.wait({sc}, {})", left.as_millis()) };
-                match self.eval_subframe(handle, &fid, &expr, !left.is_zero(), left + Duration::from_secs(1)) {
-                    Ok(v) if v.as_bool() == Some(true) => return Ok(true),
-                    Ok(_) if Instant::now() >= deadline => return Ok(false),
-                    Ok(_) => {}
-                    Err(e) if matches!(cond, DCond::Gone(_)) && (e.contains("iframe is gone") || e.contains(cdp::TAB_CLOSED)) => {
-                        return Ok(true);
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-        let subframe_has_text = |want: &str| -> bool {
-            let ids: Vec<String> = ps.data.lock().unwrap().subframes.keys().cloned().collect();
-            ids.iter().any(|fid| {
-                self.eval_subframe(handle, fid, "__cua.text()", false, Duration::from_secs(1))
-                    .ok()
-                    .and_then(|v| v.as_str().map(|t| t.to_lowercase().contains(want)))
-                    .unwrap_or(false)
-            })
-        };
-        let c = self.cond_js(cond);
-        loop {
-            match cond {
-                DCond::Text(needle) if subframe_has_text(&needle.to_lowercase()) => return Ok(true),
-                DCond::Changed(fp) if self.fingerprint(handle).is_ok_and(|cur| cur != *fp) => return Ok(true),
-                _ => {}
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            let has_subframes = !ps.data.lock().unwrap().subframes.is_empty();
-            let slice = match cond {
-                // Always slice Text (a dynamically mounted OOPIF can appear mid-wait).
-                DCond::Text(_) => left.min(Duration::from_millis(250)),
-                DCond::Changed(fp) if has_subframes || fp.contains('|') => left.min(Duration::from_millis(250)),
-                DCond::NoText(_) if has_subframes => left.min(Duration::from_millis(250)),
-                _ => left,
-            };
-            let expr = if slice.is_zero() { format!("__cua.check({c})") } else { format!("__cua.wait({c}, {})", slice.as_millis()) };
-            match self.eval(handle, &expr, !slice.is_zero(), slice + Duration::from_secs(1)) {
-                Ok(v) => {
-                    if v.as_bool() == Some(true) {
-                        if let DCond::NoText(needle) = cond
-                            && subframe_has_text(&needle.to_lowercase())
-                        {
-                            if Instant::now() >= deadline {
-                                return Ok(false);
-                            }
-                            std::thread::sleep(Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())));
-                            continue;
-                        }
-                        return Ok(true);
-                    }
-                    if Instant::now() >= deadline {
-                        return Ok(match cond {
-                            DCond::Text(needle) => subframe_has_text(&needle.to_lowercase()),
-                            DCond::Changed(fp) => self.fingerprint(handle).is_ok_and(|cur| cur != *fp),
-                            _ => false,
-                        });
-                    }
-                }
-                Err(e) if e.contains("dialog") => return Ok(matches!(cond, DCond::Changed(_))),
-                Err(e) => return Err(e),
-            }
-        }
+        WebDriver::wait(self, handle, cond, timeout)
     }
 
     fn settle(&self, handle: &str, timeout: Duration) {
-        let Ok(ps) = self.page_state(handle) else { return };
-        let deadline = Instant::now() + timeout;
-        // A started navigation: wait for its load event.
-        ps.wait_until(deadline, |d| !d.loading || d.closed || d.dialog.is_some());
-        // XHR/fetch quiet: wait briefly for fresh API requests, but cap so persistent long-polls /
-        // streaming endpoints (e.g. Gmail channel/bind) never stall every click.
-        let xhr_deadline = deadline.min(Instant::now() + Duration::from_millis(450));
-        ps.wait_until(xhr_deadline, |d| {
-            d.closed || d.dialog.is_some() || d.inflight.values().all(|t| t.elapsed() > Duration::from_millis(1200))
-        });
-        // Poll DOM mutation fingerprint from Rust rather than JS setTimeout: Chrome throttles
-        // setTimeout in inactive background tabs to 1000 ms per tick.
-        let quiet = Duration::from_millis(110);
-        let mut last_fp = String::new();
-        let mut last_change = Instant::now();
-        loop {
-            if ps.data.lock().unwrap().closed || ps.data.lock().unwrap().dialog.is_some() {
-                return;
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return;
-            }
-            let left = deadline.saturating_duration_since(now).min(Duration::from_millis(500));
-            let state = self
-                .eval(handle, "document.readyState + '|' + __cua.fp()", false, left)
-                .ok()
-                .and_then(|v| v.as_str().map(str::to_string));
-            let Some(cur) = state else { return };
-            let loading = cur.starts_with("loading|");
-            if cur != last_fp {
-                last_fp = cur;
-                last_change = now;
-            } else if !loading && now.duration_since(last_change) >= quiet {
-                return;
-            }
-            let next = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(30));
-            if next.is_zero() {
-                return;
-            }
-            std::thread::sleep(next);
-        }
+        WebDriver::settle(self, handle, timeout)
     }
 
     fn fingerprint(&self, handle: &str) -> Result<String, String> {
-        let ps = self.page_state(handle)?;
-        if let Some(d) = ps.data.lock().unwrap().dialog.clone() {
-            return Ok(format!("dialog:{}", d.message));
-        }
-        let mut fp = self.eval(handle, "__cua.fp()", false, T_CALL)?.as_str().unwrap_or("").to_string();
-        let mut subframe_ids: Vec<String> = ps.data.lock().unwrap().subframes.keys().cloned().collect();
-        subframe_ids.sort();
-        for fid in subframe_ids {
-            if let Ok(v) = self.eval_subframe(handle, &fid, "__cua.fp()", false, Duration::from_secs(1))
-                && let Some(s) = v.as_str()
-            {
-                fp.push('|');
-                fp.push_str(s);
-            }
-        }
-        Ok(fp)
+        WebDriver::fingerprint(self, handle)
     }
 
     fn capture(&self, handle: &str) -> Result<Frame, String> {
-        let t0 = Instant::now();
-        let (cdp, sid, _) = self.attach(handle)?;
-        // On live user tabs, `captureBeyondViewport: true` clipped to `cssVisualViewport` uses
-        // Chromium's offscreen compositor path, capturing inactive tabs even in occluded or
-        // minimized windows without opening a second window or stealing focus.
-        let params = if self.is_live()
-            && let Ok(m) = cdp.call(Some(&sid), "Page.getLayoutMetrics", json!({}), Duration::from_secs(3))
-            && let Some(vp) = m.get("cssVisualViewport")
-            && let (Some(w), Some(h)) = (vp["clientWidth"].as_f64(), vp["clientHeight"].as_f64())
-            && w >= 1.0
-            && h >= 1.0
-        {
-            let x = vp["pageX"].as_f64().unwrap_or(0.0).max(0.0);
-            let y = vp["pageY"].as_f64().unwrap_or(0.0).max(0.0);
-            json!({
-                "format": "png",
-                "fromSurface": true,
-                "captureBeyondViewport": true,
-                "clip": {"x": x, "y": y, "width": w, "height": h, "scale": 1}
-            })
-        } else {
-            json!({"format": "png", "fromSurface": true, "captureBeyondViewport": false})
-        };
-        let timeout = if self.is_live() { Duration::from_secs(10) } else { Duration::from_secs(20) };
-        let r = cdp
-            .call(Some(&sid), "Page.captureScreenshot", params, timeout)
-            .map_err(|e| {
-                if self.is_live() && (e.contains("no answer in") || e.contains("timed out")) {
-                    format!("BACKGROUND_TAB: {e}")
-                } else {
-                    e
-                }
-            })?;
-        let b64 = r["data"].as_str().ok_or("no screenshot data")?;
-        let png = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
-        let frame = crate::vision::decode_png(&png)?;
-        let elapsed = t0.elapsed().as_millis();
-        if elapsed >= 300 {
-            crate::log!("web: capture {}x{} png={}KB in {}ms", frame.width, frame.height, png.len().div_ceil(1024), elapsed);
-        }
-        Ok(frame)
+        WebDriver::capture(self, handle)
     }
 
     fn capture_region(&self, handle: &str, region: crate::vision::Region) -> Result<(Frame, u32, u32), String> {
-        let t0 = Instant::now();
-        let (cdp, sid, _) = self.attach(handle)?;
-        let dpr = self.view(handle).ok().map_or(1.0, |v| v.dpr);
-        let (page_x, page_y, vw, vh) = cdp
-            .call(Some(&sid), "Page.getLayoutMetrics", json!({}), Duration::from_secs(3))
-            .ok()
-            .and_then(|m| {
-                let vp = m.get("cssVisualViewport")?;
-                let w = vp["clientWidth"].as_f64()?;
-                let h = vp["clientHeight"].as_f64()?;
-                (w >= 1.0 && h >= 1.0).then_some((
-                    vp["pageX"].as_f64().unwrap_or(0.0).max(0.0),
-                    vp["pageY"].as_f64().unwrap_or(0.0).max(0.0),
-                    w,
-                    h,
-                ))
-            })
-            .unwrap_or((0.0, 0.0, 0.0, 0.0));
-        let mut cx = (region.x as f64 / dpr).max(0.0);
-        let mut cy = (region.y as f64 / dpr).max(0.0);
-        let mut cw = (region.w as f64 / dpr).max(1.0);
-        let mut ch = (region.h as f64 / dpr).max(1.0);
-        if vw >= 1.0 && vh >= 1.0 {
-            if cx >= vw || cy >= vh {
-                return Ok((self.capture(handle)?, 0, 0));
-            }
-            cw = cw.min((vw - cx).max(1.0));
-            ch = ch.min((vh - cy).max(1.0));
-        }
-        cx = cx.floor();
-        cy = cy.floor();
-        let params = json!({
-            "format": "png",
-            "fromSurface": true,
-            "captureBeyondViewport": true,
-            "clip": {"x": page_x + cx, "y": page_y + cy, "width": cw.ceil(), "height": ch.ceil(), "scale": 1}
-        });
-        let timeout = if self.is_live() { Duration::from_secs(10) } else { Duration::from_secs(20) };
-        let r = cdp
-            .call(Some(&sid), "Page.captureScreenshot", params, timeout)
-            .map_err(|e| {
-                if self.is_live() && (e.contains("no answer in") || e.contains("timed out")) {
-                    format!("BACKGROUND_TAB: {e}")
-                } else {
-                    e
-                }
-            })?;
-        let b64 = r["data"].as_str().ok_or("no screenshot data")?;
-        let png = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
-        let frame = crate::vision::decode_png(&png)?;
-        let elapsed = t0.elapsed().as_millis();
-        if elapsed >= 300 {
-            crate::log!(
-                "web: capture_region {}x{} png={}KB in {}ms",
-                frame.width,
-                frame.height,
-                png.len().div_ceil(1024),
-                elapsed
-            );
-        }
-        Ok((frame, (cx * dpr).round() as u32, (cy * dpr).round() as u32))
+        WebDriver::capture_region(self, handle, region)
     }
 
     fn locator(&self, handle: &str, key: &str) -> Option<String> {
@@ -2388,18 +929,7 @@ impl Driver for WebDriver {
     }
 
     fn find(&self, handle: &str, locator: &str) -> Result<Option<String>, String> {
-        if let Some(k) = self.eval(handle, &format!("__cua.findLoc({})", js_str(locator)), false, T_CALL)?.as_str() {
-            return Ok(Some(k.to_string()));
-        }
-        let subframe_ids: Vec<String> = self.page_state(handle).ok().map(|ps| ps.data.lock().unwrap().subframes.keys().cloned().collect()).unwrap_or_default();
-        for fid in subframe_ids {
-            if let Ok(v) = self.eval_subframe(handle, &fid, &format!("__cua.findLoc({})", js_str(locator)), false, Duration::from_secs(2))
-                && let Some(k) = v.as_str()
-            {
-                return Ok(Some(format!("f:{fid}:{k}")));
-            }
-        }
-        Ok(None)
+        WebDriver::find(self, handle, locator)
     }
 
     fn net_list(&self, handle: &str, filter: Option<&str>) -> Result<String, String> {
@@ -2536,191 +1066,19 @@ impl Driver for WebDriver {
     }
 
     fn input_kind(&self, handle: &str, key: Option<&str>) -> crate::engine::InputKind {
-        use crate::engine::InputKind;
-        let classify = |expr: &str| {
-            format!(
-                "(() => {{ let e = {expr}; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; if (!e) return 'normal'; if (e.tagName === 'IFRAME') return 'iframe'; const t = (e.type || '').toLowerCase(); if (e.tagName === 'INPUT' && t === 'file') return 'file'; const ac = (e.getAttribute && e.getAttribute('autocomplete') || '').toLowerCase(); if ((e.tagName === 'INPUT' && t === 'password') || ac.includes('password')) return 'password'; return 'normal'; }})()"
-            )
-        };
-        let parse = |v: Result<Value, String>| match v.ok().and_then(|x| x.as_str().map(str::to_string)).as_deref() {
-            Some("file") => (InputKind::File, false),
-            Some("password") => (InputKind::Password, false),
-            Some("iframe") => (InputKind::Normal, true),
-            _ => (InputKind::Normal, false),
-        };
-        match key {
-            Some(k) => {
-                let res = match parse_frame_key(k) {
-                    Some((fid, ik)) => self.eval_subframe(handle, fid, &classify(&format!("__cua.el({})", js_str(ik))), false, Duration::from_secs(2)),
-                    None => self.eval(handle, &classify(&format!("__cua.el({})", js_str(k))), false, Duration::from_secs(2)),
-                };
-                parse(res).0
-            }
-            None => {
-                let (kind, is_iframe) = parse(self.eval(handle, &classify("document.activeElement"), false, Duration::from_secs(2)));
-                if kind != InputKind::Normal || !is_iframe {
-                    return kind;
-                }
-                let fids: Vec<String> = self
-                    .page_state(handle)
-                    .ok()
-                    .map(|ps| ps.data.lock().unwrap().subframes.keys().cloned().collect())
-                    .unwrap_or_default();
-                for fid in fids {
-                    let (sk, _) = parse(self.eval_subframe(handle, &fid, &classify("document.activeElement"), false, Duration::from_secs(1)));
-                    if sk != InputKind::Normal {
-                        return sk;
-                    }
-                }
-                InputKind::Normal
-            }
-        }
+        WebDriver::input_kind(self, handle, key)
     }
 
     fn is_captcha_target(&self, handle: &str, at: &Pointer) -> bool {
-        match at {
-            Pointer::Key(key) => {
-                if let Some((fid, _)) = parse_frame_key(key)
-                    && let Ok(ps) = self.page_state(handle)
-                    && let Some(sf) = ps.data.lock().unwrap().subframes.get(fid)
-                    && is_captcha_hint(&sf.url)
-                {
-                    return true;
-                }
-                let check = |ik: &str| {
-                    format!(
-                        "(() => {{ let e = __cua.el({}); let s = ''; for (let i = 0; i < 4 && e; i++, e = e.parentElement) {{ s += ' ' + (e.id||'') + ' ' + (typeof e.className === 'string' ? e.className : '') + ' ' + (e.getAttribute && (e.getAttribute('aria-label')||e.getAttribute('title')||e.getAttribute('name')||e.getAttribute('src')||'') || '') + ' ' + ((e.innerText||'').slice(0, 80)); }} return s; }})()",
-                        js_str(ik)
-                    )
-                };
-                let res = match parse_frame_key(key) {
-                    Some((fid, ik)) => self.eval_subframe(handle, fid, &check(ik), false, Duration::from_secs(2)),
-                    None => self.eval(handle, &check(key), false, Duration::from_secs(2)),
-                };
-                res.ok().and_then(|v| v.as_str().map(is_captcha_hint)).unwrap_or(false)
-            }
-            Pointer::Pixel(x, y) => {
-                let expr = format!(
-                    "(() => {{ const dpr = window.devicePixelRatio || 1; let e = document.elementFromPoint({x}/dpr, {y}/dpr); let s = ''; for (let i = 0; i < 4 && e; i++, e = e.parentElement) {{ s += ' ' + (e.id||'') + ' ' + (typeof e.className === 'string' ? e.className : '') + ' ' + (e.getAttribute && (e.getAttribute('aria-label')||e.getAttribute('title')||e.getAttribute('name')||e.getAttribute('src')||'') || '') + ' ' + ((e.innerText||'').slice(0, 80)); }} return s; }})()"
-                );
-                self.eval(handle, &expr, false, Duration::from_secs(2))
-                    .ok()
-                    .and_then(|v| v.as_str().map(is_captcha_hint))
-                    .unwrap_or(false)
-            }
-        }
+        WebDriver::is_captcha_target(self, handle, at)
     }
 
     fn settle_captcha(&self, handle: &str, timeout: Duration) {
-        let Ok((cdp, parent_sid, ps)) = self.attach(handle) else { return };
-        let start = Instant::now();
-        let deadline = start + timeout;
-        // Network round-trip to reCAPTCHA/hCaptcha verification servers typically takes 0.7-1.6s;
-        // wait up to `pending_grace` for either `checked` or a loaded tile grid before concluding idle.
-        let pending_grace = Duration::from_millis(2000).min(timeout);
-        let mut quiet_polls = 0u32;
-        while Instant::now() < deadline {
-            if ps.data.lock().unwrap().closed || ps.data.lock().unwrap().dialog.is_some() {
-                return;
-            }
-            self.sync_inproc_subframes(&cdp, &parent_sid, &ps);
-            let mut any_checked = false;
-            let mut any_loading = false;
-            let mut any_ready = false;
-            let mut inspect = |v: &Value| {
-                if v["checked"].as_bool() == Some(true) {
-                    any_checked = true;
-                }
-                if v["loading"].as_bool() == Some(true) {
-                    any_loading = true;
-                }
-                if v["ready"].as_bool() == Some(true) {
-                    any_ready = true;
-                }
-            };
-            if let Ok(v) = self.eval(handle, "__cua.captchaState()", false, Duration::from_millis(500)) {
-                inspect(&v);
-            }
-            let fids: Vec<String> = ps
-                .data
-                .lock()
-                .unwrap()
-                .subframes
-                .values()
-                .filter(|sf| is_captcha_hint(&sf.url))
-                .map(|sf| sf.target_id.clone())
-                .collect();
-            for fid in &fids {
-                if let Ok(v) = self.eval_subframe(handle, fid, "__cua.captchaState()", false, Duration::from_millis(500)) {
-                    inspect(&v);
-                }
-            }
-            if (any_checked || any_ready) && !any_loading {
-                crate::log!(
-                    "captcha settle {handle}: {}ms checked={any_checked} ready={any_ready} frames={}",
-                    start.elapsed().as_millis(),
-                    fids.len()
-                );
-                return;
-            }
-            if !any_loading && start.elapsed() >= pending_grace {
-                quiet_polls += 1;
-                if quiet_polls >= 2 {
-                    crate::log!(
-                        "captcha settle {handle}: {}ms quiet checked={any_checked} ready={any_ready} frames={}",
-                        start.elapsed().as_millis(),
-                        fids.len()
-                    );
-                    return;
-                }
-            } else {
-                quiet_polls = 0;
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                crate::log!(
-                    "captcha settle {handle}: {}ms timeout checked={any_checked} ready={any_ready} loading={any_loading} frames={}",
-                    start.elapsed().as_millis(),
-                    fids.len()
-                );
-                return;
-            }
-            std::thread::sleep(left.min(Duration::from_millis(80)));
-        }
+        WebDriver::settle_captcha(self, handle, timeout)
     }
 
     fn captcha_challenge_region(&self, handle: &str) -> Option<crate::vision::Region> {
-        let (cdp, parent_sid, ps) = self.attach(handle).ok()?;
-        self.sync_inproc_subframes(&cdp, &parent_sid, &ps);
-        let dpr = self.view(handle).ok().map_or(1.0, |v| v.dpr);
-        let candidates: Vec<(String, String)> = ps
-            .data
-            .lock()
-            .unwrap()
-            .subframes
-            .values()
-            .filter(|sf| is_captcha_hint(&sf.url))
-            .map(|sf| (sf.target_id.clone(), sf.url.to_ascii_lowercase()))
-            .collect();
-        let mut best: Option<(f64, crate::vision::Region)> = None;
-        for (fid, url) in candidates {
-            let Some((ox, oy, ow, oh)) = self.subframe_box(&cdp, &parent_sid, &fid) else { continue };
-            if ow < 180.0 || oh < 180.0 {
-                continue;
-            }
-            let is_challenge = url.contains("bframe") || url.contains("challenge") || oh >= 260.0;
-            let score = ow * oh + if is_challenge { 1e9 } else { 0.0 };
-            let reg = crate::vision::Region {
-                x: (ox * dpr).max(0.0).floor() as u32,
-                y: (oy * dpr).max(0.0).floor() as u32,
-                w: (ow * dpr).round().max(1.0) as u32,
-                h: (oh * dpr).round().max(1.0) as u32,
-            };
-            if best.is_none_or(|(bs, _)| score > bs) {
-                best = Some((score, reg));
-            }
-        }
-        best.map(|(_, r)| r)
+        WebDriver::captcha_challenge_region(self, handle)
     }
 
     fn shutdown(&self) {
@@ -2869,24 +1227,7 @@ impl Driver for WebDriver {
     }
 
     fn resize(&self, handle: &str, spec: &crate::engine::ResizeSpec) -> Result<(), String> {
-        let (cdp, sid, _) = self.attach(handle)?;
-        match spec {
-            crate::engine::ResizeSpec::Reset => {
-                cdp.call(Some(&sid), "Emulation.clearDeviceMetricsOverride", json!({}), T_CALL)?;
-                let _ = cdp.call(Some(&sid), "Emulation.setTouchEmulationEnabled", json!({"enabled": false}), T_CALL);
-                Ok(())
-            }
-            crate::engine::ResizeSpec::Size { width, height, dpr, mobile } => {
-                cdp.call(
-                    Some(&sid),
-                    "Emulation.setDeviceMetricsOverride",
-                    json!({"width": width, "height": height, "deviceScaleFactor": dpr, "mobile": mobile}),
-                    T_CALL,
-                )?;
-                let _ = cdp.call(Some(&sid), "Emulation.setTouchEmulationEnabled", json!({"enabled": mobile}), T_CALL);
-                Ok(())
-            }
-        }
+        WebDriver::resize(self, handle, spec)
     }
 
     fn downloads_list(&self) -> Result<String, String> {
@@ -3193,6 +1534,9 @@ impl Driver for UserBrowserDriver {
 
 #[cfg(test)]
 mod tests {
+    use super::captcha::is_captcha_hint;
+    use super::nav::{quiet_settled, validate_nav_url};
+    use super::observe::collect_closed_shadow_roots;
     use super::*;
 
     #[test]
@@ -3210,6 +1554,12 @@ mod tests {
         assert_eq!(normalize_url("example.com/x"), "https://example.com/x");
         assert_eq!(normalize_url("http://localhost:3000"), "http://localhost:3000");
         assert_eq!(normalize_url("about:blank"), "about:blank");
+        assert!(validate_nav_url("https://example.com").is_ok());
+        assert!(validate_nav_url("http://127.0.0.1:8080/test").is_ok());
+        assert!(validate_nav_url("about:blank").is_ok());
+        assert!(validate_nav_url("file:///C:/Users/me/.ssh/id_rsa").is_err());
+        assert!(validate_nav_url("javascript:alert(1)").is_err());
+        assert!(validate_nav_url("chrome://settings").is_err());
     }
 
     #[test]
@@ -3262,6 +1612,17 @@ mod tests {
         let mut found = Vec::new();
         collect_closed_shadow_roots(&doc, &mut found);
         assert_eq!(found, vec![101, 103]);
+    }
+
+    #[test]
+    fn an_awaited_quiet_wait_ends_the_settle_unless_the_page_could_not_run_it() {
+        assert!(quiet_settled(&Ok(Some(json!({"result": {"type": "object", "value": {"ms": 42, "changed": false}}})))));
+        assert!(quiet_settled(&Ok(None)), "a dialog opened or the tab closed: nothing more to wait for");
+        assert!(quiet_settled(&Err("Runtime.evaluate: no answer in 1500ms".into())), "the deadline passed");
+        let old_agent = json!({"exceptionDetails": {"exception": {"description": "TypeError: __cua.waitQuiet is not a function"}}});
+        assert!(!quiet_settled(&Ok(Some(old_agent))), "an older agent: poll instead");
+        assert!(!quiet_settled(&Err("Runtime.evaluate: Execution context was destroyed.".into())), "a navigation: poll instead");
+        assert!(!quiet_settled(&Err("Runtime.evaluate: Promise was collected".into())));
     }
 
     #[test]

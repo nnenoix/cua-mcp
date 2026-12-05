@@ -748,6 +748,9 @@ impl Driver for BridgeDriver {
                 let r = self.call_agent(handle, "select", json!([key, option]), T_CALL)?;
                 match r.as_str() {
                     Some("ok") => Ok(()),
+                    Some(p) if p.starts_with("pick:") => {
+                        self.perform(handle, &DAction::Click { at: Pointer::Key(p["pick:".len()..].to_string()), button: Button::Left, count: 1, mods: Mods::default() })
+                    }
                     Some("custom") => {
                         self.perform(handle, &DAction::Click { at: Pointer::Key(key.clone()), button: Button::Left, count: 1, mods: Mods::default() })?;
                         self.settle(handle, Duration::from_millis(800));

@@ -47,6 +47,22 @@ pub struct IsolatedPlan {
     pub dirs: Vec<PathBuf>,
     /// One-line explanation for `note:` when isolation redirected the app's profile.
     pub note: Option<String>,
+    /// `DevToolsActivePort` the app writes when it got `--remote-debugging-port=0` in our profile.
+    pub devtools_port_file: Option<PathBuf>,
+}
+
+impl IsolatedPlan {
+    /// The `note:` for the launched window: the isolation note, then the loopback CDP port the app opened.
+    pub fn launch_note(&self, cdp_port: Option<u16>) -> Option<String> {
+        let cdp = cdp_port.map(|p| format!("CDP on 127.0.0.1:{p}: target attach_cdp gives its pages as c* targets for in-renderer clicks"));
+        let notes: Vec<String> = self.note.iter().cloned().chain(cdp).collect();
+        (!notes.is_empty()).then(|| notes.join("; "))
+    }
+}
+
+/// Throwaway profiles of isolated launches; only apps whose profile lies here get automatic CDP.
+pub fn profiles_root(data_dir: &Path) -> PathBuf {
+    data_dir.join("iso-profiles")
 }
 
 pub fn is_chromium_app(exe_name: &str) -> bool {
@@ -54,9 +70,14 @@ pub fn is_chromium_app(exe_name: &str) -> bool {
     CHROMIUM_APPS.contains(&lower.as_str())
 }
 
+/// Chromium on Windows also takes `-` and `/` switch prefixes, so the bare names are matched.
 fn has_profile_flag(args: &str) -> bool {
     let lower = args.to_ascii_lowercase();
-    lower.contains("--user-data-dir") || lower.contains("-workdir")
+    lower.contains("user-data-dir") || lower.contains("-workdir")
+}
+
+fn has_debugging_flag(args: &str) -> bool {
+    args.to_ascii_lowercase().contains("remote-debugging-")
 }
 
 fn slug_of(exe_name: &str) -> String {
@@ -78,13 +99,14 @@ fn quote_path(p: &Path) -> String {
 pub fn plan(exe: &str, args: &str, another_instance_running: bool, data_dir: &Path) -> IsolatedPlan {
     let name = win::exe_name(exe);
     let lower = name.to_ascii_lowercase();
-    let root = data_dir.join("iso-profiles").join(slug_of(&name));
+    let root = profiles_root(data_dir).join(slug_of(&name));
     let chromium = is_chromium_app(&lower);
     let custom_profile = has_profile_flag(args);
 
     let mut out_args = args.to_string();
     let mut dirs = Vec::new();
     let mut browser_profile = None;
+    let mut devtools_port_file = None;
     let mut redirected = false;
 
     if chromium && !custom_profile {
@@ -93,6 +115,11 @@ pub fn plan(exe: &str, args: &str, another_instance_running: bool, data_dir: &Pa
         let mut extra = format!("--user-data-dir={}", quote_path(&user_data));
         if VSCODE_FAMILY.contains(&lower.as_str()) && !args.to_ascii_lowercase().contains("--new-window") {
             extra.push_str(" --new-window");
+        }
+        // Port 0: Chromium binds a free loopback port and writes it to DevToolsActivePort in this profile.
+        if !has_debugging_flag(args) {
+            extra.push_str(" --remote-debugging-port=0");
+            devtools_port_file = Some(user_data.join(crate::web::app_cdp::DEVTOOLS_ACTIVE_PORT));
         }
         // Prepend profile flags before caller args so a `--` positional separator never swallows them.
         out_args = if out_args.trim().is_empty() { extra } else { format!("{extra} {out_args}") };
@@ -139,7 +166,7 @@ pub fn plan(exe: &str, args: &str, another_instance_running: bool, data_dir: &Pa
         None
     };
 
-    IsolatedPlan { args: out_args, env, browser_profile, dirs, note }
+    IsolatedPlan { args: out_args, env, browser_profile, dirs, note, devtools_port_file }
 }
 
 /// True when any process with the same executable name is already running outside `own_pids` and
@@ -272,6 +299,46 @@ mod tests {
 
         let st = plan(r"C:\Steam\steam.exe", "", true, dir);
         assert!(st.note.as_deref().is_some_and(|n| n.contains("global single-instance lock")));
+    }
+
+    #[test]
+    fn chromium_app_in_our_profile_gets_loopback_cdp_on_a_random_port() {
+        let dir = Path::new(r"C:\data\cua");
+        let code = r"C:\Users\x\Code.exe";
+        let p = plan(code, "-- file.txt", false, dir);
+        let flag = p.args.find("--remote-debugging-port=0").unwrap_or_else(|| panic!("flag injected: {}", p.args));
+        assert!(flag < p.args.find("-- file.txt").unwrap(), "flags must precede `--`: {}", p.args);
+        assert_eq!(p.devtools_port_file, Some(dir.join(r"iso-profiles\code\user-data\DevToolsActivePort")));
+
+        for own in ["--remote-debugging-port=9333", "--remote-debugging-pipe"] {
+            let p = plan(code, own, false, dir);
+            assert!(p.args.contains("--user-data-dir="), "still isolated: {}", p.args);
+            assert!(!p.args.contains("--remote-debugging-port=0"), "the caller's debugging flag wins: {}", p.args);
+            assert_eq!(p.devtools_port_file, None);
+        }
+
+        for user_profile in [r"--user-data-dir=D:\my\prof", r"-user-data-dir=D:\my\prof", r"/user-data-dir=D:\my\prof"] {
+            let p = plan(code, user_profile, true, dir);
+            assert_eq!(p.args, user_profile, "the caller's own profile never gets a debugging port");
+            assert_eq!(p.devtools_port_file, None);
+        }
+
+        for not_chromium in [r"C:\Tools\Telegram.exe", r"C:\Tools\MyTool.exe"] {
+            let p = plan(not_chromium, "", true, dir);
+            assert!(!p.args.contains("remote-debugging"), "{}", p.args);
+            assert_eq!(p.devtools_port_file, None);
+        }
+    }
+
+    #[test]
+    fn launch_note_adds_the_cdp_port_to_the_isolation_note() {
+        let dir = Path::new(r"C:\data");
+        let code = r"C:\Users\x\Code.exe";
+        let note = plan(code, "", true, dir).launch_note(Some(51234)).expect("note");
+        assert!(note.contains("Code.exe") && note.contains("127.0.0.1:51234") && note.contains("attach_cdp"), "{note}");
+        let clean = plan(code, "", false, dir);
+        assert_eq!(clean.launch_note(None), None);
+        assert!(clean.launch_note(Some(51234)).is_some_and(|n| n.starts_with("CDP on 127.0.0.1:51234")));
     }
 
     #[test]

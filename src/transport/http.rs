@@ -154,9 +154,12 @@ impl From<std::io::Error> for Refusal {
 }
 
 fn read_request(r: &mut impl BufRead) -> Result<Option<Request>, Refusal> {
-    let mut line = String::new();
-    if r.read_line(&mut line)? == 0 {
+    let line = read_line_within(r, MAX_HEADERS)?;
+    if line.is_empty() {
         return Ok(None);
+    }
+    if !line.ends_with('\n') {
+        return Err(bad("request line too large or truncated"));
     }
     let mut parts = line.split_whitespace();
     let method = parts.next().ok_or_else(|| bad("bad request line"))?.to_string();
@@ -164,10 +167,13 @@ fn read_request(r: &mut impl BufRead) -> Result<Option<Request>, Refusal> {
     let mut headers = HashMap::new();
     let mut total = line.len();
     loop {
-        let mut h = String::new();
-        let n = r.read_line(&mut h)?;
-        total += n;
-        if n == 0 || total > MAX_HEADERS {
+        let left = MAX_HEADERS.saturating_sub(total);
+        if left == 0 {
+            return Err(bad("headers too large or truncated"));
+        }
+        let h = read_line_within(r, left)?;
+        total += h.len();
+        if !h.ends_with('\n') || total > MAX_HEADERS {
             return Err(bad("headers too large or truncated"));
         }
         let h = h.trim_end();
@@ -251,8 +257,10 @@ fn respond(w: &mut TcpStream, status: &str, ctype: &str, extra: &[(&str, String)
         head.push_str(&format!("{k}: {v}\r\n"));
     }
     head.push_str("\r\n");
-    w.write_all(head.as_bytes())?;
-    w.write_all(body)?;
+    let mut buf = Vec::with_capacity(head.len() + body.len());
+    buf.extend_from_slice(head.as_bytes());
+    buf.extend_from_slice(body);
+    w.write_all(&buf)?;
     w.flush()
 }
 
@@ -299,6 +307,7 @@ impl Server {
         let _conn = InFlight::enter(&self.active_conns);
         // `accept()` already incremented `active_conns` before spawning; compensate so net count is +1.
         self.active_conns.fetch_sub(1, Ordering::SeqCst);
+        let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(HEADER_READ_TIMEOUT));
         let Ok(mut w) = stream.try_clone() else { return };
         let mut r = BufReader::new(stream);
@@ -585,5 +594,13 @@ mod tests {
         assert!(!answers(&json!({"jsonrpc": "2.0", "id": 2, "result": {}}), &json!(1)), "another request's reply");
         assert!(!answers(&json!({"jsonrpc": "2.0", "id": "1", "result": {}}), &json!(1)), "the string \"1\" is not the number 1");
         assert!(!answers(&json!({"jsonrpc": "2.0", "id": 1, "method": "elicitation/create"}), &json!(1)), "a server request, not a reply");
+    }
+
+    #[test]
+    fn oversized_request_line_or_header_is_bounded_and_refused() {
+        let big_line = format!("GET /{} HTTP/1.1\r\n\r\n", "x".repeat(MAX_HEADERS + 64));
+        assert_eq!(status(big_line.as_bytes()), "400 Bad Request");
+        let big_hdr = format!("GET / HTTP/1.1\r\nX-Pad: {}\r\n\r\n", "y".repeat(MAX_HEADERS + 64));
+        assert_eq!(status(big_hdr.as_bytes()), "400 Bad Request");
     }
 }

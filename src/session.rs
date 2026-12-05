@@ -526,12 +526,33 @@ fn compact_steps_label(args: &Value) -> String {
     format!(" steps=[{}]", parts.join(","))
 }
 
-pub const INSTRUCTIONS: &str = "cua-mcp drives browser tabs and Windows apps in parallel without stealing the user's focus or mouse. \
-Routing: (1) Browser: use target user / open_url browser=user for inactive background tabs in the user's Chrome (live cookies, zero focus steal, stealth lazy Runtime.enable, auto-detaches chrome.debugger after idle) or open_url default for hidden parked agent Chrome; prefer net fetch with tab cookies over paginated UI; dynamic file choosers (including OOPIFs) are intercepted headlessly (send op=\"type\" without id/name + path, or use key=\"paste_file\"/\"drop_file\" on editors/dropzones — never open OS File Explorer). \
-(2) Local Electron/CEF apps exposing loopback CDP (Steam -cef-enable-debugging, VS Code, etc.): target attach_cdp -> c* targets with full CDP control. \
-(3) Desktop apps: target list + observe/act (UIA + synthetic local focus); target isolate (isolate: \"child\" or target_id promotion) for real SendInput, hotkeys (Ctrl+...), drag/hover, isolated clipboard, UWP, or OpenGL/DirectX; opt-in target vfocus / vfocus_detach only for already-running unprotected Session 1 windows whose state cannot be restarted (never games/Steam/anti-cheat). \
-(4) Auth & CAPTCHA policy: password entry is allowed on localhost, user-approved domains in config.json auth_allowlist (cua-mcp auth allow <domain>), or after MCP elicitation (per-site/session auth_grant_secs). On allowed sites use op=\"type\" with key=\"gen_password\" (generates & saves to %LOCALAPPDATA%\\cua-mcp\\passwords.json; optional text=login) and key=\"saved_password\" (fills saved password for the current host, e.g. Confirm password or repeat login). CAPTCHA interaction is granted per live session for its whole lifetime via one-time elicitation, `target action=\"allow_captcha\"` (call ONLY after explicit user approval in chat), or `cua-mcp captcha allow [session_id]` (revoked automatically when the session closes). Once allowed, clicking a CAPTCHA checkbox or Verify automatically waits for the result and attaches a tight Set-of-Mark crop with `[id]` stamped on every tile if an image grid opens (do not call `vision` or extra `observe` — batch all matching tile clicks + Verify in ONE `act` call). \
-Input & Speed: full 104+ keyboard (F1-F24, Numpad*, Media/Browser, L/R mods, key*N repeats, sequences like \"Ctrl+a Backspace\", key_down/key_up with auto-release, type key=\"keys\"/\"clear\"/\"Enter\") and 5-button mouse (triple-click, Back/Forward side buttons, targeted scroll at id/x,y with Ctrl zoom, smooth drag timeout_ms); batch 5-15 steps per act using name, expect (text:, url:, pixel_changed), op: \"read\" (text: label), navigate back/forward/reload, target resize, and net downloads; use vision (crop/ocr/boxes/detect YOLO) only for pixel/visual checks, and skill v2 (multi-target, {{var}}, if_text/optional) for repeated routes.";
+pub const INSTRUCTIONS: &str = "\
+cua-mcp drives browsers and Windows apps in the background without stealing focus or the user's mouse.
+
+Targets (pick the right prefix and respect its limits):
+- u* (user Chrome): target user / open_url browser=\"user\". Live cookies and tabs, stealth lazy Runtime, auto-detaches when idle. Mail/messages read-only without explicit user confirmation; never close user-owned tabs.
+- t* (agent Chrome): open_url (or urls[] up to 12). Clean hidden browser; close your own t* tabs when done.
+- c* (Electron/CEF CDP): target attach_cdp (auto-discovers Steam/VS Code and cua-launched Chromium/Electron apps). Full background in-renderer input without OS mouse.
+- w* (open desktop windows): target list. UIA clicks, typing, menus. CANNOT send modifier hotkeys (Ctrl+...), drag, or close user-owned windows. For hotkeys/drag on launched apps use isolate=\"child\"; on already-open non-game apps use opt-in vfocus + vfocus_detach.
+- s* (isolated apps): target isolate. desktop = hidden desktop (auto-isolates profiles + loopback CDP); child = isolated session with real SendInput, hotkeys, drag, clipboard, UWP, DX/GL.
+
+Workflow:
+- Do not call observe right after act: act already returns element deltas, new text, errors and downloads.
+- Batch 5-15 steps in one act. Use name across screen transitions (resolved at step time, waits up to 2s); use id only within the current rev.
+- Prefer net fetch over UI pagination, skill goto for learned screens, and vision only for canvas, pixel UI or visual checks.
+
+Recipes (act steps):
+- Click: {\"op\":\"click\",\"name\":\"Sign in\"}
+- Type + submit: {\"op\":\"type\",\"name\":\"Email\",\"text\":\"a@b.com\",\"key\":\"clear+Enter\"}
+- Select (dropdown or radio group): {\"op\":\"select\",\"name\":\"Delivery\",\"text\":\"Courier\"}
+- Navigate: {\"op\":\"navigate\",\"text\":\"https://example.com\"} (or back/forward/reload)
+- File upload (headless, no OS dialog): {\"op\":\"type\",\"text\":\"C:\\\\path\\\\file.pdf\"} (intercepted chooser) or key:\"paste_file\"/\"drop_file\"
+- Read + verify mid-batch: {\"op\":\"read\",\"text\":\"summary\",\"expect\":\"text:Done\"}
+
+Auth, CAPTCHA & recovery:
+- Passwords (key:\"gen_password\" / \"saved_password\") work on localhost, auth_allowlist, or via elicitation.
+- CAPTCHA requires allow_captcha strictly after explicit user approval in chat; clicking a CAPTCHA auto-attaches a Set-of-Mark crop.
+- Never repeat a failing step 3 times: if w* refuses a hotkey, switch to attach_cdp, isolate=\"child\", or vfocus; if act reports \"done; expect not met (not retried)\", the action already ran — do not re-click submit/pay.";
 
 #[cfg(test)]
 mod tests {

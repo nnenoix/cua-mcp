@@ -4,9 +4,11 @@ use std::sync::Mutex;
 
 use serde_json::json;
 
+use super::exec::batchable;
 use super::*;
 use crate::config::{Config, Isolate};
 use crate::model::{Flags, RawElement, Rect, Role};
+use crate::steps;
 
 #[derive(Clone)]
 struct FakeEl {
@@ -30,7 +32,7 @@ pub struct Fake {
     pub actions: Mutex<Vec<DAction>>,
     /// Re-render this element under a new key on the first action aimed at it (old, new).
     rekey: Mutex<Option<(&'static str, &'static str)>>,
-    /// Remove this element on the first action aimed at it.
+    /// Remove this element on the first action aimed at it (an item of an open menu closes the menu).
     vanish: Mutex<Option<&'static str>>,
     /// How long the app takes to settle after each action.
     settle_ms: Mutex<u64>,
@@ -42,6 +44,13 @@ pub struct Fake {
     note: Mutex<Option<String>>,
     /// An element the app renders only after this many more looks.
     late: Mutex<Option<(u32, FakeEl)>>,
+    /// Menu items that open a submenu, each with the item it shows `menu_looks` looks after a click.
+    submenus: Mutex<Vec<(&'static str, FakeEl)>>,
+    menu_looks: Mutex<u32>,
+    /// Keys whose click the user's click elsewhere follows at once, closing every open menu (one entry per click).
+    cancels: Mutex<Vec<&'static str>>,
+    /// Snapshots taken so far.
+    looks: Mutex<u32>,
     /// Locators the engine asked the driver to find (a full UI walk on a real desktop).
     pub finds: Mutex<Vec<String>>,
 }
@@ -76,12 +85,43 @@ impl Fake {
             forgotten: Mutex::new(Vec::new()),
             note: Mutex::new(None),
             late: Mutex::new(None),
+            submenus: Mutex::new(Vec::new()),
+            menu_looks: Mutex::new(0),
+            cancels: Mutex::new(Vec::new()),
+            looks: Mutex::new(0),
             finds: Mutex::new(Vec::new()),
         }
     }
 
     fn find(&self, key: &str) -> Option<FakeEl> {
         self.els.lock().unwrap().iter().find(|e| e.key == key).cloned()
+    }
+
+    /// A click on a menu item: one with a submenu shows it (or closes it when shown), any other
+    /// runs and closes the menu.
+    fn click_menu(&self, els: &mut Vec<FakeEl>, key: &str) {
+        let submenus = self.submenus.lock().unwrap();
+        let in_menu = |k: &str| submenus.iter().any(|(_, it)| it.key == k);
+        if let Some((_, item)) = submenus.iter().find(|(opener, _)| *opener == key) {
+            if els.iter().any(|e| e.key == item.key) {
+                let mut shut = vec![item.key];
+                while let Some((_, it)) = submenus.iter().find(|(opener, _)| shut.last() == Some(opener)) {
+                    shut.push(it.key);
+                }
+                els.retain(|e| !shut.contains(&e.key));
+            } else {
+                *self.late.lock().unwrap() = Some((*self.menu_looks.lock().unwrap(), item.clone()));
+            }
+        } else if let Some(name) = els.iter().find(|e| e.key == key && in_menu(key)).map(|e| e.name.clone()) {
+            els.retain(|e| !in_menu(e.key));
+            *self.title.lock().unwrap() = name;
+        }
+        let mut cancels = self.cancels.lock().unwrap();
+        if let Some(at) = cancels.iter().position(|c| *c == key) {
+            cancels.remove(at);
+            els.retain(|e| !in_menu(e.key));
+            *self.late.lock().unwrap() = None;
+        }
     }
 
     fn info(&self, handle: &str, app: &str) -> TargetInfo {
@@ -118,13 +158,21 @@ impl Driver for Fake {
         Ok(())
     }
     fn snapshot(&self, _h: &str, _all: bool) -> Result<RawSnapshot, String> {
-        let mut late = self.late.lock().unwrap();
-        match late.take() {
-            Some((0, el)) => self.els.lock().unwrap().push(el),
-            Some((n, el)) => *late = Some((n - 1, el)),
-            None => {}
-        }
-        let els = self.els.lock().unwrap();
+        *self.looks.lock().unwrap() += 1;
+        let shown = {
+            let mut late = self.late.lock().unwrap();
+            match late.take() {
+                Some((0, el)) => Some(el),
+                Some((n, el)) => {
+                    *late = Some((n - 1, el));
+                    None
+                }
+                None => None,
+            }
+        };
+        let mut els = self.els.lock().unwrap();
+        els.extend(shown);
+        let submenus = self.submenus.lock().unwrap();
         Ok(RawSnapshot {
             title: self.title.lock().unwrap().clone(),
             location: "fake.exe".into(),
@@ -136,7 +184,9 @@ impl Driver for Fake {
                     role: e.role,
                     name: e.name.clone(),
                     value: e.value.clone(),
-                    flags: if e.checked { Flags(Flags::CHECKED) } else { Flags::default() },
+                    flags: Flags(
+                        if e.checked { Flags::CHECKED } else { 0 } | if submenus.iter().any(|(opener, _)| *opener == e.key) { Flags::COLLAPSED } else { 0 },
+                    ),
                     rect: Rect { x: 10.0, y: 10.0 + 30.0 * i as f64, w: 100.0, h: 20.0 },
                     locator: Some(format!("aid={}", e.key)),
                 })
@@ -161,7 +211,10 @@ impl Driver for Fake {
         let mut vanish = self.vanish.lock().unwrap();
         if vanish.is_some() && target == *vanish {
             *vanish = None;
-            els.retain(|e| Some(e.key) != target);
+            let submenus = self.submenus.lock().unwrap();
+            let in_menu = |k: &str| submenus.iter().any(|(_, it)| it.key == k);
+            let closes_menu = target.is_some_and(in_menu);
+            els.retain(|e| Some(e.key) != target && !(closes_menu && in_menu(e.key)));
             return Err("element is gone".into());
         }
         let mut rekey = self.rekey.lock().unwrap();
@@ -189,6 +242,7 @@ impl Driver for Fake {
                     if !els.iter().any(|e| e.key == other) {
                         return Err("element is gone".into());
                     }
+                    self.click_menu(&mut els, other);
                 }
             },
             DAction::Type { into: Some(k), text, .. } => {
@@ -310,7 +364,7 @@ fn failed_expect_names_the_step_and_stops() {
         ]}))
         .unwrap();
     assert!(out.is_error);
-    assert!(out.first_text().starts_with("step 1/2 click failed: expect not met within 10ms"), "{}", out.first_text());
+    assert!(out.first_text().starts_with("step 1/2 click done; expect not met within 10ms (not retried)"), "{}", out.first_text());
     assert_eq!(fake.actions.lock().unwrap().len(), 1);
 }
 
@@ -978,6 +1032,84 @@ fn named_prefers_unique_semantic_control_over_generic_click_wrapper() {
     assert!(amb.is_error && amb.first_text().contains("matches 2 elements"), "{}", amb.first_text());
 }
 
+fn with_delivery_radios(post: &'static str, courier: &'static str) -> Arc<Fake> {
+    let f = Fake::new();
+    f.els.lock().unwrap().extend([
+        FakeEl { key: post, role: Role::Radio, name: "Post".into(), value: None, checked: true },
+        FakeEl { key: courier, role: Role::Radio, name: "Courier".into(), value: None, checked: false },
+    ]);
+    f
+}
+
+#[test]
+fn select_on_a_group_that_is_not_an_element_clicks_the_radio_named_like_the_option() {
+    let f = with_delivery_radios("post", "courier");
+    f.els.lock().unwrap().push(FakeEl { key: "city", role: Role::Combo, name: "City".into(), value: None, checked: false });
+    let (e, id) = engine_with(f.clone());
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "select", "name": "Delivery", "text": "Courier"}]})).unwrap();
+    assert!(!out.is_error, "{}", out.first_text());
+    assert!(out.first_text().contains("step 1: selected radio \"Courier\""), "{}", out.first_text());
+    assert!(matches!(f.actions.lock().unwrap().as_slice(), [DAction::Click { at: Pointer::Key(k), .. }] if k == "courier"), "{:?}", f.actions.lock().unwrap());
+    // A list that is on screen still gets the select itself.
+    let city = e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "select", "name": "City", "text": "Paris"}]})).unwrap();
+    assert!(!city.is_error, "{}", city.first_text());
+    assert!(matches!(f.actions.lock().unwrap().last(), Some(DAction::Select { key, option }) if key == "city" && option == "Paris"));
+}
+
+#[test]
+fn select_does_not_pick_between_options_with_the_same_label() {
+    let f = with_delivery_radios("c1", "c2");
+    f.els.lock().unwrap()[3].name = "Courier".into();
+    let (e, id) = engine_with(f.clone());
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "select", "name": "Delivery", "text": "Courier", "timeout_ms": 50}]})).unwrap();
+    assert!(out.is_error, "{}", out.first_text());
+    assert!(out.first_text().contains("no visible element named \"Delivery\"") && out.first_text().contains("matches 2 elements"), "{}", out.first_text());
+    assert!(f.actions.lock().unwrap().is_empty(), "nothing clicked: {:?}", f.actions.lock().unwrap());
+}
+
+#[test]
+fn select_waits_for_its_group_before_clicking_a_choice_named_like_the_option() {
+    let f = Fake::new();
+    f.els.lock().unwrap().push(FakeEl { key: "express-tab", role: Role::Tab, name: "Express".into(), value: None, checked: false });
+    *f.late.lock().unwrap() = Some((3, FakeEl { key: "ship", role: Role::Combo, name: "Shipping".into(), value: None, checked: false }));
+    let (e, id) = engine_with(f.clone());
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "select", "name": "Shipping", "text": "Express"}]})).unwrap();
+    assert!(!out.is_error, "{}", out.first_text());
+    assert!(
+        matches!(f.actions.lock().unwrap().as_slice(), [DAction::Select { key, option }] if key == "ship" && option == "Express"),
+        "the list that rendered late gets the select, the tab is left alone: {:?}",
+        f.actions.lock().unwrap()
+    );
+}
+
+#[test]
+fn select_does_not_take_a_short_option_for_part_of_a_longer_label() {
+    let f = Fake::new();
+    let (e, id) = engine_with(f.clone());
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "select", "name": "Size", "text": "M", "timeout_ms": 50}]})).unwrap();
+    assert!(out.is_error && out.first_text().contains("no visible element named \"Size\""), "{}", out.first_text());
+    assert!(f.actions.lock().unwrap().is_empty(), "\"Remember\" is not option \"M\": {:?}", f.actions.lock().unwrap());
+}
+
+#[test]
+fn select_leaves_a_checked_box_named_like_the_option_checked() {
+    let f = Fake::new();
+    f.els.lock().unwrap()[2].checked = true;
+    let (e, id) = engine_with(f.clone());
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "select", "name": "Options", "text": "Remember"}]})).unwrap();
+    assert!(!out.is_error, "{}", out.first_text());
+    assert!(out.first_text().contains("already checked"), "{}", out.first_text());
+    assert!(f.find("rem").is_some_and(|el| el.checked), "still checked");
+}
+
+#[test]
+fn a_name_miss_lists_the_closest_labels() {
+    let (e, id) = engine_with(Fake::new());
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "click", "name": "Nxet", "timeout_ms": 50}]})).unwrap();
+    assert!(out.is_error);
+    assert!(out.first_text().contains("no visible element named \"Nxet\" (closest: [1] btn \"Next\")"), "{}", out.first_text());
+}
+
 #[test]
 fn target_batch_open_url_with_read_and_batch_close_run_in_one_call() {
     struct BatchWeb {
@@ -1088,6 +1220,204 @@ fn auto_promotion_triggers_before_first_mutation_and_refuses_after_mutation() {
     let refused = e.call(&s, "act", &json!({"target_id": "s2", "steps": [{"op": "hover", "name": "Next"}]}));
     assert!(refused.is_error && refused.first_text().contains("needs the real pointer"), "{}", refused.first_text());
     assert_eq!(child.launched.lock().unwrap().len(), 1, "must not relaunch already-mutated target");
+}
+
+// ---------- agent batches on isolated targets ----------
+
+#[test]
+fn only_plain_steps_of_an_isolated_target_run_in_an_agent_batch() {
+    let iso = Kind::Session(Isolate::Child);
+    let plain = steps::parse_steps(&json!([
+        {"op":"click","id":1},
+        {"op":"dblclick","x":5,"y":6},
+        {"op":"hover","id":2},
+        {"op":"drag","id":1,"to_id":3},
+        {"op":"mouse_down","id":1},
+        {"op":"mouse_up","x":1,"y":2},
+        {"op":"type","id":2,"text":"a","key":"Enter"},
+        {"op":"type","text":"a","key":"keys"},
+        {"op":"key","key":"Tab Tab"},
+        {"op":"scroll","id":3},
+        {"op":"scroll","y":300},
+        {"op":"click","id":1,"timeout_ms":100}
+    ]))
+    .unwrap();
+    for s in &plain {
+        assert!(batchable(iso, s, false) && batchable(Kind::Session(Isolate::Desktop), s, false), "{s:?}");
+        assert!(!batchable(Kind::Window, s, false) && !batchable(Kind::Tab, s, false) && !batchable(Kind::User, s, false), "isolated targets only: {s:?}");
+        assert!(!batchable(iso, s, true), "a recording looks up locators step by step: {s:?}");
+    }
+    let gated = steps::parse_steps(&json!([
+        {"op":"click","id":1,"expect":"changed"},
+        {"op":"click","name":"Next"},
+        {"op":"drag","id":1,"to_name":"Bin"},
+        {"op":"type","id":2,"text":"a","key":"clear"},
+        {"op":"type","id":2,"text":"C:\\a.png","key":"paste_file"},
+        {"op":"type","id":2,"key":"gen_password"},
+        {"op":"key_down","key":"Shift"},
+        {"op":"key_up","key":"Shift"},
+        {"op":"select","id":4,"text":"Paris"},
+        {"op":"navigate","text":"https://example.com"},
+        {"op":"wait_for","text":"Done"},
+        {"op":"assert","expect":"text:Done"},
+        {"op":"read"},
+        {"op":"clipboard","text":"x","key":"paste"}
+    ]))
+    .unwrap();
+    for s in &gated {
+        assert!(!batchable(iso, s, false), "{s:?}");
+    }
+}
+
+/// A driver that shows how steps reach it, one by one or as an agent batch; its `fail_at`th
+/// action fails with the error given.
+struct Batches {
+    inner: Arc<Fake>,
+    calls: Mutex<Vec<String>>,
+    performs: Mutex<usize>,
+    fail_at: Option<(usize, &'static str)>,
+}
+
+impl Batches {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+}
+
+impl Driver for Batches {
+    fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.inner.list(f) }
+    fn launch(&self, app: &str, args: &str) -> Result<TargetInfo, String> { self.inner.launch(app, args) }
+    fn close(&self, h: &str) -> Result<(), String> { self.inner.close(h) }
+    fn snapshot(&self, h: &str, all: bool) -> Result<RawSnapshot, String> {
+        self.calls.lock().unwrap().push("snapshot".into());
+        self.inner.snapshot(h, all)
+    }
+    fn text(&self, h: &str) -> Result<String, String> { self.inner.text(h) }
+    fn perform(&self, h: &str, a: &DAction) -> Result<(), String> {
+        let n = {
+            let mut p = self.performs.lock().unwrap();
+            *p += 1;
+            *p
+        };
+        self.calls.lock().unwrap().push("perform".into());
+        if let Some((at, e)) = self.fail_at
+            && at == n
+        {
+            return Err(e.into());
+        }
+        self.inner.perform(h, a)
+    }
+    fn perform_batch(&self, h: &str, items: &[BatchItem], snapshot: bool) -> BatchDone {
+        self.calls.lock().unwrap().push(format!("batch of {} (look: {snapshot})", items.len()));
+        run_batch_items(items, snapshot, |a, s| self.perform_and_settle(h, a, s), || self.inner.snapshot(h, false).ok())
+    }
+    fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> { self.inner.wait(h, c, t) }
+    fn settle(&self, _: &str, t: Duration) {
+        self.calls.lock().unwrap().push(format!("settle {}", t.as_millis()));
+    }
+    fn fingerprint(&self, h: &str) -> Result<String, String> { self.inner.fingerprint(h) }
+    fn alive(&self, h: &str) -> bool { self.inner.alive(h) }
+}
+
+fn batches(inner: Arc<Fake>, fail_at: Option<(usize, &'static str)>) -> Arc<Batches> {
+    Arc::new(Batches { inner, calls: Mutex::new(Vec::new()), performs: Mutex::new(0), fail_at })
+}
+
+/// A target reached one way: its engine, session, target id and driver.
+type OnePath = (Arc<Engine>, Arc<Session>, String, Arc<Batches>);
+
+/// The same app as a window on the user's desktop (steps one by one) and as an isolated target
+/// (steps in agent batches), each looked at once.
+fn both_paths(fail_at: Option<(usize, &'static str)>) -> [OnePath; 2] {
+    let win = batches(Fake::new(), fail_at);
+    let e = Engine::with_foreground_blocker(Config::default(), Drivers { web: None, desktop: Some(win.clone()), isolate: None, user: None }, |_| None);
+    let id = e.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "Login".into(), app: "fake.exe".into() });
+    let s = Session::new(e.clone(), Arc::new(NoOut));
+    assert!(e.call(&s, "observe", &json!({"target_id": id})).first_text().starts_with("w1 rev 1 \"Login\""));
+    let iso = batches(Fake::isolated(Isolate::Desktop, "Login"), fail_at);
+    let agent = iso.clone();
+    let start: IsolateFactory = Box::new(move |_| Ok(agent.clone() as Arc<dyn Driver>));
+    let drivers = Drivers { web: None, desktop: None, isolate: Some(Isolation { start, child_enabled: || false }), user: None };
+    let ie = Engine::with_foreground_blocker(Config::default(), drivers, |_| None);
+    let is = Session::new(ie.clone(), Arc::new(NoOut));
+    let opened = target(&ie, &is, json!({"action": "isolate", "app": "fake.exe", "isolate": "desktop"}));
+    assert!(opened.starts_with("s1 rev 1 \"Login\""), "{opened}");
+    win.take();
+    iso.take();
+    [(e, s, id, win), (ie, is, "s1".into(), iso)]
+}
+
+fn act_on_both(fail_at: Option<(usize, &'static str)>, steps: Value) -> [(String, Vec<String>, Vec<DAction>); 2] {
+    both_paths(fail_at).map(|(e, s, id, d)| {
+        let out = e.call(&s, "act", &json!({"target_id": id, "rev": 1, "steps": steps.clone()}));
+        (out.first_text().replace(&format!("{id} rev"), "T rev"), d.take(), d.inner.actions.lock().unwrap().clone())
+    })
+}
+
+#[test]
+fn steps_batched_on_an_isolated_target_do_what_they_do_one_by_one() {
+    let steps = json!([{"op":"type","id":2,"text":"a@b.c"}, {"op":"click","id":3}, {"op":"hover","id":3}, {"op":"click","id":1}]);
+    let [(one_text, one_calls, one_actions), (batch_text, batch_calls, batch_actions)] = act_on_both(None, steps);
+    assert!(one_text.starts_with("done 4/4\nT rev 2 (since 1: +1 -1 ~2) title \"Welcome\""), "{one_text}");
+    assert_eq!(batch_text, one_text);
+    assert_eq!(batch_actions, one_actions);
+    let acts = ["perform", "settle 1500", "perform", "settle 1500", "perform", "perform", "settle 1500"];
+    assert_eq!(one_calls, [&["snapshot"], &acts[..], &["snapshot", "snapshot"]].concat(), "each step reaches the driver by itself, then two looks");
+    assert_eq!(
+        batch_calls,
+        [&["snapshot", "batch of 4 (look: true)"], &acts[..], &["snapshot"]].concat(),
+        "one batch with the same actions and settles; its look stands in for the first look after it"
+    );
+}
+
+#[test]
+fn a_batch_that_fails_midway_names_the_step_and_runs_none_after_it() {
+    let steps = json!([{"op":"type","id":2,"text":"a@b.c"}, {"op":"click","id":3}, {"op":"click","id":1}]);
+    let [(one_text, one_calls, one_actions), (batch_text, batch_calls, batch_actions)] = act_on_both(Some((2, "the app refused it")), steps);
+    assert!(one_text.starts_with("step 2/3 click failed: the app refused it\nT rev 2 (since 1: +0 -0 ~1)"), "{one_text}");
+    assert_eq!(batch_text, one_text);
+    assert_eq!(one_actions.len(), 1, "only the type reached the app: {one_actions:?}");
+    assert_eq!(batch_actions, one_actions);
+    assert_eq!(one_calls, ["snapshot", "perform", "settle 1500", "perform", "snapshot"]);
+    assert_eq!(batch_calls, ["snapshot", "batch of 3 (look: true)", "perform", "settle 1500", "perform", "snapshot"], "no third action");
+}
+
+#[test]
+fn an_element_gone_in_a_batch_is_looked_for_again_as_one_by_one() {
+    let steps = json!([{"op":"type","id":2,"text":"a@b.c"}, {"op":"click","id":3}, {"op":"click","id":1}]);
+    let paths = both_paths(None);
+    for (_, _, _, d) in &paths {
+        *d.inner.vanish.lock().unwrap() = Some("rem");
+    }
+    let [(one_text, one_actions), (batch_text, batch_actions)] = paths.map(|(e, s, id, d)| {
+        let out = e.call(&s, "act", &json!({"target_id": id, "rev": 1, "steps": steps.clone()}));
+        (out.first_text().replace(&format!("{id} rev"), "T rev"), d.inner.actions.lock().unwrap().clone())
+    });
+    assert!(one_text.starts_with("done 3/3"), "{one_text}");
+    assert_eq!(batch_text, one_text);
+    assert_eq!(batch_actions, one_actions, "the failed click, the click after a fresh look, then the last click");
+}
+
+#[test]
+fn a_hidden_desktop_batch_that_needs_real_input_promotes_the_target_as_one_by_one() {
+    let desk = batches(Fake::isolated(Isolate::Desktop, "Desk"), Some((1, "hover needs the real pointer; use target isolate (child session)")));
+    let child = Fake::isolated(Isolate::Child, "Child");
+    let (d, c) = (desk.clone(), child.clone());
+    let start: IsolateFactory = Box::new(move |mode| {
+        Ok(match mode {
+            Isolate::Desktop => d.clone() as Arc<dyn Driver>,
+            Isolate::Child => c.clone(),
+        })
+    });
+    let e = Engine::with_foreground_blocker(Config::default(), Drivers { web: None, desktop: None, isolate: Some(Isolation { start, child_enabled: || true }), user: None }, |_| None);
+    let s = Session::new(e.clone(), Arc::new(NoOut));
+    target(&e, &s, json!({"action": "launch", "app": "fx.exe"}));
+    desk.take();
+    let out = e.call(&s, "act", &json!({"target_id": "s1", "steps": [{"op": "hover", "id": 1}, {"op": "click", "id": 3}]}));
+    assert!(!out.is_error, "{}", out.first_text());
+    assert!(out.first_text().starts_with("done 2/2\nauto-promoted s1 to child session for real input\n"), "{}", out.first_text());
+    assert_eq!(desk.take(), ["snapshot", "batch of 2 (look: true)", "perform"], "the batch stopped at the hover");
+    assert!(matches!(child.actions.lock().unwrap().as_slice(), [DAction::Hover { .. }, DAction::Click { .. }]), "{:?}", child.actions.lock().unwrap());
 }
 
 #[test]
@@ -1874,4 +2204,308 @@ fn upload_grant_is_scoped_to_parent_dir_and_blocks_protected_dirs() {
     assert_eq!(out.count.load(Ordering::SeqCst), 2);
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn goto_forgets_a_learned_step_whose_element_is_gone() {
+    let fake = Fake::new();
+    let (e, id) = engine_with(fake.clone());
+    let learn = e.tool_act(1, &json!({"target_id": id, "steps": [{"op":"click","name":"Next"}]})).unwrap();
+    assert!(!learn.is_error, "{}", learn.first_text());
+    // Back on Login, where the button now reads "Continue".
+    *fake.title.lock().unwrap() = "Login".into();
+    fake.els.lock().unwrap().push(FakeEl { key: "cont", role: Role::Button, name: "Continue".into(), value: None, checked: false });
+
+    let out = e.goto_screen(1, None, &id, "Welcome").unwrap();
+    assert!(out.is_error, "{}", out.first_text());
+    assert!(out.first_text().contains("no visible element named \"Next\""), "{}", out.first_text());
+    assert!(out.first_text().contains("forgot the learned step click \"Next\""), "{}", out.first_text());
+    let err = e.goto_screen(1, None, &id, "Welcome").unwrap_err();
+    assert!(err.contains("no safe click path"), "{err}");
+}
+
+/// Shows how steps reach the driver: one combined call, or perform and settle apart; its frames
+/// never leave it (`capture` fails), only their hashes do.
+struct RoundTrips {
+    inner: Arc<Fake>,
+    calls: Mutex<Vec<String>>,
+    hash: Mutex<u64>,
+}
+
+impl RoundTrips {
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.calls.lock().unwrap())
+    }
+}
+
+impl Driver for RoundTrips {
+    fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.inner.list(f) }
+    fn close(&self, h: &str) -> Result<(), String> { self.inner.close(h) }
+    fn snapshot(&self, h: &str, all: bool) -> Result<RawSnapshot, String> { self.inner.snapshot(h, all) }
+    fn text(&self, h: &str) -> Result<String, String> { self.inner.text(h) }
+    fn perform(&self, h: &str, a: &DAction) -> Result<(), String> {
+        self.calls.lock().unwrap().push("perform".into());
+        self.inner.perform(h, a)
+    }
+    fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> { self.inner.wait(h, c, t) }
+    fn settle(&self, _: &str, t: Duration) {
+        self.calls.lock().unwrap().push(format!("settle {}", t.as_millis()));
+    }
+    fn perform_and_settle(&self, h: &str, a: &DAction, settle: Option<Duration>) -> Result<(), String> {
+        self.calls.lock().unwrap().push(format!("perform_settle {:?}", settle.map(|t| t.as_millis())));
+        self.inner.perform(h, a)
+    }
+    fn fingerprint(&self, h: &str) -> Result<String, String> { self.inner.fingerprint(h) }
+    fn capture(&self, _: &str) -> Result<Frame, String> {
+        Err("frames stay with the driver".into())
+    }
+    fn region_hash(&self, _: &str, _: Option<crate::vision::Region>) -> Result<u64, String> {
+        let mut v = self.hash.lock().unwrap();
+        *v += 1;
+        Ok(*v)
+    }
+}
+
+fn round_trips() -> (Arc<RoundTrips>, Arc<Engine>, String) {
+    round_trips_over(Fake::new())
+}
+
+fn round_trips_over(inner: Arc<Fake>) -> (Arc<RoundTrips>, Arc<Engine>, String) {
+    let drv = Arc::new(RoundTrips { inner, calls: Mutex::new(Vec::new()), hash: Mutex::new(0) });
+    let drivers = Drivers { web: None, desktop: Some(drv.clone()), isolate: None, user: None };
+    let e = Engine::with_foreground_blocker(Config::default(), drivers, |_| None);
+    let id = e.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "Login".into(), app: "fake.exe".into() });
+    (drv, e, id)
+}
+
+#[test]
+fn a_plain_step_performs_and_settles_in_one_driver_call() {
+    let (drv, e, id) = round_trips();
+    let act = |steps: Value| {
+        let out = e.tool_act(1, &json!({"target_id": id, "steps": steps})).unwrap();
+        assert!(!out.is_error, "{}", out.first_text());
+    };
+    act(json!([{"op":"click","id":3}]));
+    assert_eq!(drv.take(), ["perform_settle Some(1500)"]);
+    act(json!([{"op":"hover","id":3}, {"op":"click","id":3,"timeout_ms":100}]));
+    assert_eq!(drv.take(), ["perform_settle None", "perform_settle Some(100)"], "a hover before another step skips its settle");
+    act(json!([{"op":"click","id":3,"timeout_ms":60000}]));
+    assert_eq!(drv.take(), ["perform_settle Some(6000)"]);
+    act(json!([{"op":"click","id":3,"expect":"changed"}]));
+    assert_eq!(drv.take(), ["perform", "settle 1500"], "an expect waits instead of settling; the batch then settles once");
+    act(json!([{"op":"key","key":"Tab Tab"}]));
+    assert_eq!(drv.take(), ["perform", "perform", "settle 1500"], "a key sequence settles once after its last key");
+}
+
+#[test]
+fn pixel_waits_compare_hashes_without_frames() {
+    let (drv, e, id) = round_trips();
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op":"click","id":3,"expect":"pixel:0,0,4,4"}]})).unwrap();
+    assert!(!out.is_error, "{}", out.first_text());
+    assert_eq!(drv.take(), ["perform", "settle 1500"]);
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op":"wait_for","expect":"pixel_changed","timeout_ms":500}]})).unwrap();
+    assert!(!out.is_error, "{}", out.first_text());
+}
+
+// ---------- popup-menu chains on desktop targets ----------
+
+fn menu_el(key: &'static str, name: &str) -> FakeEl {
+    FakeEl { key, role: Role::Menu, name: name.into(), value: None, checked: false }
+}
+
+/// A window with the menu bar item File; a submenu shows its item `looks` looks after its click.
+fn with_menu(looks: u32, submenus: Vec<(&'static str, FakeEl)>) -> Arc<Fake> {
+    let f = Fake::new();
+    f.els.lock().unwrap().push(menu_el("file", "File"));
+    *f.submenus.lock().unwrap() = submenus;
+    *f.menu_looks.lock().unwrap() = looks;
+    f
+}
+
+/// File > Export > PNG.
+fn export_png(looks: u32) -> Arc<Fake> {
+    with_menu(looks, vec![("file", menu_el("export", "Export")), ("export", menu_el("png", "PNG"))])
+}
+
+/// Click File, then the named items of the menus it opens.
+fn through_file(items: Value) -> Value {
+    let mut steps = vec![json!({"op":"click","name":"File"})];
+    steps.extend(items.as_array().unwrap().iter().cloned());
+    Value::Array(steps)
+}
+
+/// The keys of the elements the app got clicks on, in order.
+fn clicked(f: &Fake) -> Vec<String> {
+    f.actions
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|a| match a {
+            DAction::Click { at: Pointer::Key(k), .. } => Some(k.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn menu_chains_run_from_an_opener_through_the_items_it_shows_by_name() {
+    let el = |id, role, name: &str, flags| model::Element { id, role, name: name.into(), value: None, flags: Flags(flags), rect: Rect::default(), locator: None };
+    let snap = model::Snapshot {
+        title: "App".into(),
+        location: "app.exe".into(),
+        elements: vec![
+            el(1, Role::Menu, "File", Flags::COLLAPSED),
+            el(2, Role::Button, "Save", 0),
+            el(3, Role::Button, "More", Flags::COLLAPSED),
+            el(4, Role::Item, "Row", 0),
+            el(5, Role::Menu, "Undo", 0),
+        ],
+        offscreen: 0,
+    };
+    let chains = |kind, steps: Value| -> Vec<(usize, usize)> {
+        super::menu_chain::menu_chains(kind, &steps::parse_steps(&steps).unwrap(), &snap).into_iter().map(|r| (r.start, r.end)).collect()
+    };
+    let (file, export, png) = (|| json!({"op":"click","id":1}), || json!({"op":"click","name":"Export"}), || json!({"op":"click","name":"PNG"}));
+    let win = Kind::Window;
+    assert_eq!(chains(win, json!([file(), export(), png()])), [(0, 3)], "a menu bar item, then the items of the menus it opens");
+    assert_eq!(chains(Kind::Session(Isolate::Child), json!([{"op":"click","name":"File"}, export(), png()])), [(0, 3)], "isolated targets too");
+    assert_eq!(chains(win, json!([{"op":"rclick","id":4}, {"op":"click","name":"Copy"}])), [(0, 2)], "a context menu");
+    assert_eq!(chains(win, json!([{"op":"click","id":3}, {"op":"click","name":"Rename"}])), [(0, 2)], "a drop-down button");
+    assert_eq!(chains(win, json!([file(), {"op":"click","name":"Undo"}, png()])), [(0, 2)], "an item that opens nothing ends the chain");
+    assert_eq!(chains(win, json!([file(), export(), {"op":"click","id":2}, {"op":"rclick","id":4}, {"op":"click","name":"Copy"}])), [(0, 2), (3, 5)]);
+    let none: Vec<(usize, usize)> = Vec::new();
+    assert_eq!(chains(win, json!([{"op":"click","id":2}, {"op":"click","name":"OK"}])), none, "a button that commits opens no menu");
+    assert_eq!(chains(win, json!([file(), {"op":"click","id":5}])), none, "an item by id is not looked for, so it waits for quiet");
+    assert_eq!(chains(win, json!([file(), {"op":"click","name":"Save"}])), none, "a name shown outside a menu");
+    assert_eq!(chains(win, json!([{"op":"dblclick","id":1}, export()])), none);
+    assert_eq!(chains(win, json!([file(), {"op":"type","name":"Export","text":"x"}])), none);
+    assert_eq!(chains(win, json!([file()])), none, "one click is no chain");
+    for web in [Kind::Tab, Kind::User, Kind::AppCdp] {
+        assert_eq!(chains(web, json!([file(), export(), png()])), none, "web targets keep their settles");
+    }
+}
+
+#[test]
+fn a_menu_chain_settles_only_after_its_last_click() {
+    let (drv, e, id) = round_trips_over(export_png(1));
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": through_file(json!([{"op":"click","name":"Export"}, {"op":"click","name":"PNG"}]))})).unwrap();
+    assert!(out.first_text().starts_with("done 3/3\n"), "{}", out.first_text());
+    assert_eq!(drv.take(), ["perform_settle None", "perform_settle None", "perform_settle Some(1500)"]);
+    assert_eq!(drv.inner.title.lock().unwrap().as_str(), "PNG");
+}
+
+#[test]
+fn a_menu_chain_looks_for_the_items_of_a_menu_it_just_opened_without_pausing() {
+    let (e, id) = engine_with(export_png(25));
+    let t = Instant::now();
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": through_file(json!([{"op":"click","name":"Export"}, {"op":"click","name":"PNG"}]))})).unwrap();
+    let took = t.elapsed();
+    assert!(out.first_text().starts_with("done 3/3\n"), "{}", out.first_text());
+    // Two submenus of 26 looks each, 25 ms apart, would take 1.3 s.
+    assert!(took < Duration::from_millis(400), "{took:?}");
+}
+
+#[test]
+fn a_menu_chain_looks_fast_only_at_the_start_of_an_items_wait() {
+    let fake = export_png(0);
+    let (e, id) = engine_with(fake.clone());
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": through_file(json!([{"op":"click","name":"Export"}, {"op":"click","name":"Never","timeout_ms":800}]))})).unwrap();
+    assert!(out.first_text().starts_with("step 3/3 click failed: no visible element named \"Never\""), "{}", out.first_text());
+    // 2 ms apart for the first 200 ms, then 25 ms: some 130 looks in 800 ms, not 400.
+    let looks = *fake.looks.lock().unwrap();
+    assert!(looks < 180, "{looks} looks");
+}
+
+#[test]
+fn a_menu_chain_whose_menu_closed_under_it_is_replayed_once_from_its_opener() {
+    let fake = export_png(2);
+    *fake.vanish.lock().unwrap() = Some("png");
+    let (e, id) = engine_with(fake.clone());
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": through_file(json!([{"op":"click","name":"Export"}, {"op":"click","name":"PNG","timeout_ms":100}]))})).unwrap();
+    assert!(!out.is_error, "{}", out.first_text());
+    assert!(out.first_text().starts_with("done 3/3\nmenu chain retried from step 1 (step 3's item was not there)\n"), "{}", out.first_text());
+    assert_eq!(clicked(&fake), ["file", "export", "png", "file", "export", "png"]);
+    assert_eq!(fake.title.lock().unwrap().as_str(), "PNG");
+}
+
+#[test]
+fn a_menu_chain_is_replayed_once_and_a_second_miss_is_reported() {
+    // The user's click closes the menus right after each click on Export, before PNG shows.
+    let fake = export_png(0);
+    *fake.cancels.lock().unwrap() = vec!["export", "export"];
+    let (e, id) = engine_with(fake.clone());
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": through_file(json!([{"op":"click","name":"Export"}, {"op":"click","name":"PNG","timeout_ms":50}]))})).unwrap();
+    assert!(out.is_error);
+    assert!(out.first_text().starts_with("step 3/3 click failed: no visible element named \"PNG\""), "{}", out.first_text());
+    assert!(out.first_text().contains("\nmenu chain retried from step 1 (step 3's item was not there)\n"), "{}", out.first_text());
+    assert_eq!(clicked(&fake), ["file", "export", "file", "export"]);
+}
+
+#[test]
+fn a_typo_in_an_open_menu_is_reported_at_once_for_its_own_step() {
+    let fake = export_png(0);
+    let (e, id) = engine_with(fake.clone());
+    let t = Instant::now();
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": through_file(json!([{"op":"click","name":"Export"}, {"op":"click","name":"Nope","timeout_ms":50}]))})).unwrap();
+    let took = t.elapsed();
+    assert!(out.first_text().starts_with("step 3/3 click failed: no visible element named \"Nope\""), "{}", out.first_text());
+    assert!(!out.first_text().contains("retried"), "{}", out.first_text());
+    assert_eq!(clicked(&fake), ["file", "export"]);
+    assert!(took < Duration::from_millis(1000), "{took:?}");
+}
+
+/// A window with the button Save (a split or a drop-down button) whose drop-down shows Export
+/// `looks` looks after a click, and Export's submenu PNG.
+fn with_save_button(looks: u32) -> Arc<Fake> {
+    let f = with_menu(looks, vec![("save", menu_el("export", "Export")), ("export", menu_el("png", "PNG"))]);
+    f.els.lock().unwrap().push(FakeEl { key: "save", role: Role::Button, name: "Save".into(), value: None, checked: false });
+    f
+}
+
+#[test]
+fn a_menu_chain_clicks_a_button_again_only_once_its_menu_showed() {
+    // A split button runs its own action instead of opening its drop-down, which never shows.
+    let fake = with_save_button(u32::MAX);
+    let (e, id) = engine_with(fake.clone());
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op":"click","name":"Save"}, {"op":"click","name":"Export","timeout_ms":50}]})).unwrap();
+    assert!(out.first_text().starts_with("step 2/2 click failed: no visible element named \"Export\""), "{}", out.first_text());
+    assert!(!out.first_text().contains("retried"), "{}", out.first_text());
+    assert_eq!(clicked(&fake), ["save"]);
+    // A drop-down button whose menu showed, then closed under the chain.
+    let fake = with_save_button(0);
+    *fake.vanish.lock().unwrap() = Some("png");
+    let (e, id) = engine_with(fake.clone());
+    let out = e
+        .tool_act(1, &json!({"target_id": id, "steps": [{"op":"click","name":"Save"}, {"op":"click","name":"Export"}, {"op":"click","name":"PNG","timeout_ms":100}]}))
+        .unwrap();
+    assert!(out.first_text().starts_with("done 3/3\nmenu chain retried from step 1 (step 3's item was not there)\n"), "{}", out.first_text());
+    assert_eq!(clicked(&fake), ["save", "export", "png", "save", "export", "png"]);
+}
+
+#[test]
+fn a_menu_chain_never_replays_a_click_that_committed() {
+    // File > Save runs Save, and the button expected after it never shows.
+    let (drv, e, id) = round_trips_over(with_menu(0, vec![("file", menu_el("save", "Save"))]));
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": through_file(json!([{"op":"click","name":"Save"}, {"op":"click","name":"Yes","timeout_ms":50}]))})).unwrap();
+    assert!(out.first_text().starts_with("step 3/3 click failed: no visible element named \"Yes\""), "{}", out.first_text());
+    assert!(!out.first_text().contains("retried"), "{}", out.first_text());
+    assert_eq!(clicked(&drv.inner), ["file", "save"]);
+    assert_eq!(drv.take(), ["perform_settle None", "perform_settle Some(1500)"], "the item that ran settles like any click");
+    // The last click ran, then its expect failed.
+    let fake = export_png(0);
+    let (e, id) = engine_with(fake.clone());
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": through_file(json!([{"op":"click","name":"Export"}, {"op":"click","name":"PNG","expect":"text:Nowhere","timeout_ms":10}]))})).unwrap();
+    assert!(out.first_text().starts_with("step 3/3 click done; expect not met within 10ms (not retried)\n"), "{}", out.first_text());
+    assert_eq!(clicked(&fake), ["file", "export", "png"]);
+}
+
+#[test]
+fn clicks_that_open_no_menu_settle_and_are_not_replayed() {
+    let (drv, e, id) = round_trips_over(Fake::new());
+    let out = e
+        .tool_act(1, &json!({"target_id": id, "steps": [{"op":"click","name":"Next"}, {"op":"click","name":"Done"}, {"op":"click","name":"Nope","timeout_ms":50}]}))
+        .unwrap();
+    assert!(out.first_text().starts_with("step 3/3 click failed: no visible element named \"Nope\""), "{}", out.first_text());
+    assert!(!out.first_text().contains("retried"), "{}", out.first_text());
+    assert_eq!(drv.take(), ["perform_settle Some(1500)", "perform_settle Some(1500)"]);
 }

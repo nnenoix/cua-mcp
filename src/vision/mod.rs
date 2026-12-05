@@ -143,28 +143,34 @@ pub fn run(id: &str, rev: u64, mode: &str, region: Option<Region>, frame: &Frame
             })
         }
         "detect" => {
-            let reply = detect::detect(frame, r, games)?;
+            let mut model_meta: Option<(f64, String)> = None;
+            let (found, cached) = CACHE.read_detect(id, frame, r, || {
+                let reply = detect::detect(frame, r, games)?;
+                model_meta = Some((reply.ms, reply.device));
+                Ok(reply.found)
+            })?;
+            let timing = match model_meta {
+                Some((ms, dev)) => format!("{} ms, model {:.0} ms on the {}", started.elapsed().as_millis(), ms, dev.to_uppercase()),
+                None => took(started.elapsed(), cached),
+            };
             let mut out = format!(
-                "{id} rev {rev} detect in {},{} {}x{} of {}x{} ({} found, {} ms, model {:.0} ms on the {}). Each: id center_x,center_y w x h score class\n",
+                "{id} rev {rev} detect in {},{} {}x{} of {}x{} ({} found, {timing}). Each: id center_x,center_y w x h score class\n",
                 r.x,
                 r.y,
                 r.w,
                 r.h,
                 frame.width,
                 frame.height,
-                reply.found.len(),
-                started.elapsed().as_millis(),
-                reply.ms,
-                reply.device.to_uppercase()
+                found.len(),
             );
-            for (i, d) in reply.found.iter().enumerate() {
+            for (i, d) in found.iter().enumerate() {
                 let cls = match &d.label {
                     Some(l) if !l.is_empty() => l.clone(),
                     _ => format!("class {}", d.class_id),
                 };
                 let _ = writeln!(out, "d{} {:.0},{:.0} {:.0}x{:.0} {:.2} {cls}", i + 1, d.x + d.w / 2.0, d.y + d.h / 2.0, d.w, d.h, d.score);
             }
-            if reply.found.is_empty() {
+            if found.is_empty() {
                 out.push_str("(nothing found; try boxes, ocr or crop)\n");
             }
             Ok(ToolOutput::text(out))
@@ -220,6 +226,7 @@ fn describe(found: &Found, id: &str, rev: u64, r: Region, frame: &Frame, took: &
             }
             out
         }
+        Found::Detections(_) => String::new(),
     }
 }
 
@@ -252,12 +259,17 @@ pub fn region_hash(frame: &Frame, region: Option<Region>) -> u64 {
         if start >= end {
             continue;
         }
-        for chunk in frame.bgra[start..end].chunks(8) {
-            let mut word = 0u64;
-            for (i, &b) in chunk.iter().enumerate() {
-                word |= (b as u64) << (i * 8);
-            }
+        let mut chunks = frame.bgra[start..end].chunks_exact(8);
+        for chunk in &mut chunks {
+            let word = u64::from_le_bytes(chunk.try_into().unwrap());
             h ^= word;
+            h = h.wrapping_mul(0x100_0000_01b3);
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            h ^= u64::from_le_bytes(tail);
             h = h.wrapping_mul(0x100_0000_01b3);
         }
     }

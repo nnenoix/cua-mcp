@@ -166,6 +166,30 @@ pub fn preprocess_letterbox(f: &Frame, r: Region, w: u32, h: u32, mean: [f32; 3]
     (out, Letterbox { scale, pad_x: pad_x as f32, pad_y: pad_y as f32 })
 }
 
+/// YOLO-style models take input sides in multiples of this.
+const STRIDE: u32 = 32;
+
+/// The letterbox canvas for an `rw`x`rh` region on a model that takes any input height and width:
+/// the region's shape at its own size or smaller (never blown up), inside `max_w`x`max_h`, each
+/// side rounded up to a multiple of `stride` and kept between one stride and the limit's last one.
+pub fn rect_letterbox_dims(rw: u32, rh: u32, max_w: u32, max_h: u32, stride: u32) -> (u32, u32) {
+    let stride = stride.max(1);
+    let (rw, rh) = (rw.max(1), rh.max(1));
+    let scale = (f64::from(max_w) / f64::from(rw)).min(f64::from(max_h) / f64::from(rh)).min(1.0);
+    let side = |len: u32, max: u32| {
+        let fitted = (f64::from(len) * scale).round() as u32;
+        let top = (max / stride * stride).max(stride);
+        fitted.div_ceil(stride).saturating_mul(stride).clamp(stride, top)
+    };
+    (side(rw, max_w), side(rh, max_h))
+}
+
+/// The input width and height to feed for an `fw`x`fh` frame: a canvas shaped like the frame when
+/// the model letterboxes and leaves height and width open, else the fixed `size` ([w, h]).
+pub fn model_input(fw: u32, fh: u32, size: [u32; 2], dynamic_hw: bool, letterbox: bool) -> (u32, u32) {
+    if dynamic_hw && letterbox { rect_letterbox_dims(fw, fh, size[0], size[1], STRIDE) } else { (size[0], size[1]) }
+}
+
 /// Boxes this much alike are one element found twice.
 const SAME_BOX_IOU: f32 = 0.7;
 const YOLO_NMS_IOU: f32 = 0.45;
@@ -239,6 +263,11 @@ pub fn decode(logits: &[f32], boxes: &[f32], r: Region, spec: &Spec) -> Vec<Dete
 
 /// Decode a single-tensor YOLO output (`[1, 4+C, N]` channel-first or `[1, N, 4+C]` anchor-first)
 /// into frame pixels of region `r` with NMS.
+/// Anchor count of a YOLOv8/11 head (strides 8, 16 and 32) on a `w`x`h` canvas.
+fn yolo_anchors(w: u32, h: u32) -> usize {
+    [8u32, 16, 32].iter().map(|s| (w.div_ceil(*s) * h.div_ceil(*s)) as usize).sum()
+}
+
 pub fn decode_yolo(
     data: &[f32],
     dims: &[i64],
@@ -257,7 +286,17 @@ pub fn decode_yolo(
     }
     // YOLO11/v8 standard export is [1, 4+C, N] where d1 << d2 (e.g. [1, 5, 33600] or [1, 84, 8400]).
     // When only one dimension is >= 5 (e.g. tiny synthetic [1, 5, 3]), that dimension is channels.
-    let channel_first = if d1 >= 5 && d2 >= 5 { d1 < d2 } else { d1 >= 5 };
+    // A small rectangular canvas can have fewer anchors than channels: its anchor count settles it.
+    let anchors = yolo_anchors(in_w, in_h);
+    let channel_first = if d2 == anchors {
+        true
+    } else if d1 == anchors {
+        false
+    } else if d1 >= 5 && d2 >= 5 {
+        d1 < d2
+    } else {
+        d1 >= 5
+    };
     let (ch, n) = if channel_first { (d1, d2) } else { (d2, d1) };
     if ch < 5 || data.len() < ch * n {
         return Vec::new();
@@ -465,7 +504,10 @@ struct Helper {
 impl Helper {
     fn stop(mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        // Runs under HELPER, which every detect call needs: never wait on a process a GPU driver call holds.
+        if !super::capture::reaped_within(&mut self.child, Duration::from_secs(1)) {
+            crate::log!("detect helper pid {} still runs 1 s after its kill; left behind", self.child.id());
+        }
     }
 
     fn usable(&mut self, device: Device) -> bool {
@@ -621,7 +663,7 @@ mod winml {
 
     use std::path::Path;
 
-    use super::{Detection, Device, Region, Spec, decode, decode_yolo, pick_outputs, preprocess, preprocess_letterbox};
+    use super::{Detection, Device, Region, Spec, decode, decode_yolo, model_input, pick_outputs, preprocess, preprocess_letterbox};
     use crate::engine::Frame;
 
     /// Sets the CPU threads of a session (windows.ai.machinelearning.native.h).
@@ -642,8 +684,10 @@ mod winml {
         session: LearningModelSession,
         input: HSTRING,
         half: bool,
+        /// The input size: fixed, or the most a model open in height and width is fed.
         width: u32,
         height: u32,
+        dynamic_hw: bool,
         head: Head,
         spec: Spec,
         gpu: bool,
@@ -680,6 +724,7 @@ mod winml {
             let (input, dims, half) = input.ok_or("the model has no image input")?;
             let side = |i: usize, fallback: u32| dims.get(i).copied().filter(|v| *v > 0).map_or(fallback, |v| v as u32);
             let (height, width) = (side(2, spec.size[1]), side(3, spec.size[0]));
+            let dynamic_hw = dims.len() == 4 && dims[2] <= 0 && dims[3] <= 0;
             let outs = model.OutputFeatures().map_err(|e| e.to_string())?;
             let mut outputs = Vec::new();
             for i in 0..outs.Size().map_err(|e| e.to_string())? {
@@ -717,7 +762,7 @@ mod winml {
                 },
                 Device::Cpu => (on(LearningModelDeviceKind::Cpu).map_err(|e| e.to_string())?, false),
             };
-            Ok(Net { session, input: HSTRING::from(input.as_str()), half, width, height, head, spec, gpu })
+            Ok(Net { session, input: HSTRING::from(input.as_str()), half, width, height, dynamic_hw, head, spec, gpu })
         }
 
         pub fn device(&self) -> &'static str {
@@ -726,26 +771,28 @@ mod winml {
 
         pub fn detect(&self, f: &Frame) -> Result<Vec<Detection>, String> {
             let all = Region { x: 0, y: 0, w: f.width, h: f.height };
+            let (w, h) = model_input(f.width, f.height, [self.width, self.height], self.dynamic_hw, self.spec.letterbox);
             let (data, lb) = if self.spec.letterbox {
-                let (d, l) = preprocess_letterbox(f, all, self.width, self.height, self.spec.mean, self.spec.std);
+                let (d, l) = preprocess_letterbox(f, all, w, h, self.spec.mean, self.spec.std);
                 (d, Some(l))
             } else {
-                (preprocess(f, all, self.width, self.height, self.spec.mean, self.spec.std), None)
+                (preprocess(f, all, w, h, self.spec.mean, self.spec.std), None)
             };
+            let shape = [1, 3, i64::from(h), i64::from(w)];
             match &self.head {
                 Head::Detr { logits, boxes } => {
-                    let (l, b) = self.run_detr(&data, logits, boxes).map_err(|e| format!("the detector failed: {e}"))?;
+                    let (l, b) = self.run_detr(&data, shape, logits, boxes).map_err(|e| format!("the detector failed: {e}"))?;
                     Ok(decode(&l, &b, all, &self.spec))
                 }
                 Head::Yolo { output } => {
-                    let (vals, dims) = self.run_yolo(&data, output).map_err(|e| format!("the detector failed: {e}"))?;
-                    Ok(decode_yolo(&vals, &dims, all, self.width, self.height, lb, &self.spec))
+                    // The output's anchors follow the input size; its shape comes back with it.
+                    let (vals, dims) = self.run_yolo(&data, shape, output).map_err(|e| format!("the detector failed: {e}"))?;
+                    Ok(decode_yolo(&vals, &dims, all, w, h, lb, &self.spec))
                 }
             }
         }
 
-        fn eval_result(&self, data: &[f32]) -> windows::core::Result<windows::AI::MachineLearning::LearningModelEvaluationResult> {
-            let shape = [1i64, 3, i64::from(self.height), i64::from(self.width)];
+        fn eval_result(&self, data: &[f32], shape: [i64; 4]) -> windows::core::Result<windows::AI::MachineLearning::LearningModelEvaluationResult> {
             let tensor: IInspectable = if self.half {
                 TensorFloat16Bit::CreateFromShapeArrayAndDataArray(&shape, data)?.cast()?
             } else {
@@ -778,13 +825,13 @@ mod winml {
             Ok((buf, dims))
         }
 
-        fn run_detr(&self, data: &[f32], logits: &HSTRING, boxes: &HSTRING) -> windows::core::Result<(Vec<f32>, Vec<f32>)> {
-            let res = self.eval_result(data)?;
+        fn run_detr(&self, data: &[f32], shape: [i64; 4], logits: &HSTRING, boxes: &HSTRING) -> windows::core::Result<(Vec<f32>, Vec<f32>)> {
+            let res = self.eval_result(data, shape)?;
             Ok((Self::read_tensor(&res, logits)?.0, Self::read_tensor(&res, boxes)?.0))
         }
 
-        fn run_yolo(&self, data: &[f32], output: &HSTRING) -> windows::core::Result<(Vec<f32>, Vec<i64>)> {
-            let res = self.eval_result(data)?;
+        fn run_yolo(&self, data: &[f32], shape: [i64; 4], output: &HSTRING) -> windows::core::Result<(Vec<f32>, Vec<i64>)> {
+            let res = self.eval_result(data, shape)?;
             Self::read_tensor(&res, output)
         }
     }
@@ -997,5 +1044,75 @@ mod tests {
         assert_eq!(got[0].label.as_deref(), Some("icon"));
         assert!((got[0].x - 80.0).abs() < 1.0 && (got[0].y - 40.0).abs() < 1.0, "{:?}", got[0]);
         assert!((got[0].w - 40.0).abs() < 1.0 && (got[0].h - 20.0).abs() < 1.0, "{:?}", got[0]);
+    }
+
+    #[test]
+    fn a_rectangular_canvas_keeps_the_aspect_on_the_stride_and_never_upscales() {
+        assert_eq!(rect_letterbox_dims(1920, 1080, 1280, 1280, 32), (1280, 736));
+        assert_eq!(rect_letterbox_dims(1080, 1920, 1280, 1280, 32), (736, 1280));
+        assert_eq!(rect_letterbox_dims(2560, 1440, 1280, 1280, 32), (1280, 736));
+        assert_eq!(rect_letterbox_dims(400, 300, 1280, 1280, 32), (416, 320), "a small region is not blown up");
+        assert_eq!(rect_letterbox_dims(640, 480, 1280, 1280, 32), (640, 480), "exact multiples stay");
+        assert_eq!(rect_letterbox_dims(1280, 1280, 1280, 1280, 32), (1280, 1280));
+        assert_eq!(rect_letterbox_dims(10_000, 10, 1280, 1280, 32), (1280, 32), "a thin strip");
+        assert_eq!(rect_letterbox_dims(10, 10_000, 1280, 1280, 32), (32, 1280));
+        assert_eq!(rect_letterbox_dims(1, 1, 1280, 1280, 32), (32, 32));
+        assert_eq!(rect_letterbox_dims(0, 0, 1280, 1280, 32), (32, 32), "an empty region");
+        assert_eq!(rect_letterbox_dims(1920, 1080, 1000, 1000, 32), (992, 576), "a limit off the stride: the stride below it");
+        assert_eq!(rect_letterbox_dims(100, 100, 20, 20, 32), (32, 32), "never under one stride");
+        assert_eq!(rect_letterbox_dims(1920, 1080, 1280, 1280, 0), (1280, 720), "no stride");
+    }
+
+    #[test]
+    fn only_a_letterboxed_model_open_in_height_and_width_gets_a_canvas_shaped_like_the_frame() {
+        assert_eq!(model_input(1920, 1080, [1280, 1280], true, true), (1280, 736));
+        assert_eq!(model_input(1920, 1080, [1280, 1280], false, true), (1280, 1280), "a fixed input is fed as it is");
+        assert_eq!(model_input(1920, 1080, [1280, 1280], true, false), (1280, 1280), "stretched, not letterboxed");
+        assert_eq!(model_input(400, 300, [640, 480], true, true), (416, 320));
+    }
+
+    #[test]
+    fn a_rectangular_letterbox_maps_yolo_boxes_back_to_the_frame() {
+        let f = frame(960, 540, |_, _| [10, 20, 30, 255]);
+        let r = Region { x: 0, y: 0, w: 960, h: 540 };
+        let (tw, th) = rect_letterbox_dims(960, 540, 640, 640, 32);
+        assert_eq!((tw, th), (640, 384));
+        let (buf, lb) = preprocess_letterbox(&f, r, tw, th, [0.0; 3], [1.0; 3]);
+        assert_eq!(buf.len(), 3 * 640 * 384);
+        // Two thirds of the frame fill 640x360; 12 gray rows above and below.
+        assert!((lb.scale - 2.0 / 3.0).abs() < 1e-5 && lb.pad_x == 0.0 && lb.pad_y == 12.0, "{lb:?}");
+        let (gray, red) = (114.0 / 255.0, 30.0 / 255.0);
+        for (row, want) in [(11, gray), (12, red), (371, red), (372, gray)] {
+            assert!((buf[row * 640] - want).abs() < 1e-6, "row {row}: {}", buf[row * 640]);
+        }
+        // Channel-first [1, 5, 2]: one box in input pixels, one normalized to the canvas.
+        let data = [
+            320.0, 0.25, // cx
+            192.0, 0.5, // cy
+            64.0, 0.1, // w
+            32.0, 32.0 / 384.0, // h
+            0.9, 0.8, // score
+        ];
+        let spec = Spec { score: "prob".into(), threshold: 0.3, ..Spec::default() };
+        let got = decode_yolo(&data, &[1, 5, 2], r, tw, th, Some(lb), &spec);
+        assert_eq!(got.len(), 2, "{got:?}");
+        let at = |d: &Detection| [d.x, d.y, d.w, d.h].map(|v| v.round());
+        assert_eq!(at(&got[0]), [432.0, 246.0, 96.0, 48.0], "{:?}", got[0]);
+        assert_eq!(at(&got[1]), [192.0, 246.0, 96.0, 48.0], "{:?}", got[1]);
+    }
+
+    #[test]
+    fn a_small_canvas_with_fewer_anchors_than_channels_still_reads_channel_first() {
+        // 80 classes on a 32x32 canvas: strides 8/16/32 give 16 + 4 + 1 = 21 anchors, fewer than 84 channels.
+        let (ch, n) = (84usize, 21usize);
+        let mut data = vec![0.0f32; ch * n];
+        for (c, v) in [(0, 16.0), (1, 16.0), (2, 8.0), (3, 8.0), (4 + 5, 0.9)] {
+            data[c * n] = v;
+        }
+        let r = Region { x: 0, y: 0, w: 32, h: 32 };
+        let spec = Spec { score: "prob".into(), threshold: 0.3, ..Spec::default() };
+        let got = decode_yolo(&data, &[1, ch as i64, n as i64], r, 32, 32, None, &spec);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!([got[0].x, got[0].y, got[0].w, got[0].h].map(|v| v.round()), [12.0, 12.0, 8.0, 8.0], "{:?}", got[0]);
     }
 }

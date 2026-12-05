@@ -471,6 +471,14 @@ impl Step {
         }
     }
 
+    /// The option label a `select` step picks, if it is one.
+    pub fn select_option(&self) -> Option<&str> {
+        match &self.action {
+            Action::Select { option, .. } => Some(option),
+            _ => None,
+        }
+    }
+
     /// The same step with its primary name reference replaced by a resolved id.
     pub fn with_id(&self, id: u32) -> Step {
         let mut s = self.clone();
@@ -796,7 +804,11 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
             at: elem(v)?.ok_or("select needs id or name")?,
             option: need_text("option label")?,
         },
-        Op::Navigate => Action::Navigate { url: need_text("url, back, forward or reload")? },
+        Op::Navigate => Action::Navigate {
+            url: text
+                .or_else(|| get_str(v, "url"))
+                .ok_or_else(|| "navigate needs text (url, back, forward or reload)".to_string())?,
+        },
         Op::WaitFor => {
             let cond = if let Some(e) = &expect {
                 e.clone()
@@ -1031,6 +1043,15 @@ mod tests {
         );
         let sel = parse_step(&json!({"op":"select","name":"City","text":"Paris"})).unwrap();
         assert_eq!(sel.name_ref(), Some("City"));
+    }
+
+    #[test]
+    fn navigate_accepts_text_or_url_alias() {
+        let a = parse_step(&json!({"op":"navigate","text":"https://example.com"})).unwrap();
+        let b = parse_step(&json!({"op":"navigate","url":"https://example.com"})).unwrap();
+        assert_eq!(a.action, Action::Navigate { url: "https://example.com".into() });
+        assert_eq!(b.action, a.action);
+        assert!(parse_step(&json!({"op":"navigate"})).is_err());
     }
 
     #[test]

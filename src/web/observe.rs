@@ -1,0 +1,366 @@
+//! Reading a page: element snapshots with iframes and closed shadow roots, text, fingerprints, screenshots.
+
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+
+use super::cdp::PageState;
+use super::{T_CALL, View, WebDriver, js_str};
+use crate::engine::Frame;
+use crate::model::{Flags, RawElement, RawSnapshot, Rect, Role};
+
+impl WebDriver {
+    /// Discover closed Shadow DOM roots via CDP `DOM.getDocument(pierce: true)` once per page load
+    /// epoch and register them into `window.__cua` so `snap`/`text`/`point`/`click`/`type` pierce
+    /// closed shadow trees transparently without hurting incremental `observe` latency.
+    fn sync_closed_shadows(&self, target: &str, force: bool) {
+        let Ok((cdp, sid, ps)) = self.attach(target) else { return };
+        let epoch = {
+            let d = ps.data.lock().unwrap();
+            let ep = (d.loads, d.dom_loads, d.contexts_epoch);
+            if !force && d.shadow_synced == Some(ep) {
+                return;
+            }
+            ep
+        };
+        let Ok(ctx) = self.context(&cdp, &sid, &ps) else { return };
+        // On only for this walk: with the whole tree sent, Chrome would stream every DOM mutation to us.
+        let _ = cdp.send_pipelined(Some(&sid), "DOM.enable", json!({}));
+        let doc = cdp.call(Some(&sid), "DOM.getDocument", json!({"depth": -1, "pierce": true}), Duration::from_secs(2));
+        let _ = cdp.send_pipelined(Some(&sid), "DOM.disable", json!({}));
+        let Ok(doc) = doc else {
+            return;
+        };
+        let mut closed_ids = Vec::new();
+        collect_closed_shadow_roots(&doc["root"], &mut closed_ids);
+        for bid in closed_ids {
+            if let Ok(resolved) = cdp.call(
+                Some(&sid),
+                "DOM.resolveNode",
+                json!({"backendNodeId": bid, "executionContextId": ctx}),
+                Duration::from_secs(1),
+            ) && let Some(oid) = resolved["object"]["objectId"].as_str()
+            {
+                let _ = cdp.call(
+                    Some(&sid),
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": oid,
+                        "functionDeclaration": "function() { if (window.__cua) window.__cua.addShadowRoot(this); }",
+                        "returnByValue": true
+                    }),
+                    Duration::from_secs(1),
+                );
+                let _ = cdp.call(Some(&sid), "Runtime.releaseObject", json!({"objectId": oid}), Duration::from_secs(1));
+            }
+        }
+        ps.data.lock().unwrap().shadow_synced = Some(epoch);
+    }
+
+    fn dialog_snapshot(&self, ps: &PageState) -> Option<RawSnapshot> {
+        let d = ps.data.lock().unwrap();
+        let dlg = d.dialog.clone()?;
+        let mut els = vec![RawElement {
+            key: "__dlg_ok".into(),
+            role: Role::Button,
+            name: format!("OK ({}: {})", dlg.kind, dlg.message),
+            value: None,
+            flags: Flags::default(),
+            rect: Rect::default(),
+            locator: None,
+        }];
+        if dlg.kind != "alert" {
+            els.push(RawElement { key: "__dlg_cancel".into(), role: Role::Button, name: "Cancel".into(), value: None, flags: Flags::default(), rect: Rect::default(), locator: None });
+        }
+        if dlg.kind == "prompt" {
+            els.push(RawElement {
+                key: "__dlg_input".into(),
+                role: Role::Input,
+                name: "prompt".into(),
+                value: Some(d.prompt_text.clone().unwrap_or(dlg.default_prompt.clone())),
+                flags: Flags::default(),
+                rect: Rect::default(),
+                locator: None,
+            });
+        }
+        Some(RawSnapshot { title: d.title.clone(), location: d.url.clone(), elements: els, offscreen: 0, scale: 1.0 })
+    }
+
+    pub(super) fn snapshot(&self, handle: &str, all: bool) -> Result<RawSnapshot, String> {
+        let ps = self.page_state(handle)?;
+        if let Some(s) = self.dialog_snapshot(&ps) {
+            return Ok(s);
+        }
+        self.sync_closed_shadows(handle, all);
+        let v = self.eval(handle, &format!("__cua.snap({all})"), false, T_CALL)?;
+        let view = View::from_page(&v);
+        let dpr = view.map_or(1.0, |w| w.dpr);
+        let mut elements = Vec::new();
+        for e in v["els"].as_array().cloned().unwrap_or_default() {
+            let a = e.as_array().cloned().unwrap_or_default();
+            if a.len() < 9 {
+                continue;
+            }
+            let num = |i: usize| a[i].as_f64().unwrap_or(0.0) * dpr;
+            elements.push(RawElement {
+                key: a[0].as_str().unwrap_or("").to_string(),
+                role: Role::from_code(a[1].as_str().unwrap_or("")),
+                name: a[2].as_str().unwrap_or("").to_string(),
+                value: a[3].as_str().map(str::to_string),
+                flags: Flags::from_names(a[4].as_array().map(|f| f.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default()),
+                rect: Rect { x: num(5), y: num(6), w: num(7), h: num(8) },
+                locator: None,
+            });
+        }
+        let title = v["t"].as_str().unwrap_or("").to_string();
+        let url = v["u"].as_str().unwrap_or("").to_string();
+        let mut offscreen = v["off"].as_u64().unwrap_or(0) as u32;
+        let (cdp, parent_sid, _) = self.attach(handle)?;
+        self.sync_inproc_subframes(&cdp, &parent_sid, &ps);
+        let mut subframe_ids: Vec<String> = {
+            let mut d = ps.data.lock().unwrap();
+            d.title = title.clone();
+            d.url = url.clone();
+            d.subframes.keys().cloned().collect()
+        };
+        subframe_ids.sort();
+        for frame_id in subframe_ids {
+            let Some((ox, oy, ow, oh)) = self.subframe_box(&cdp, &parent_sid, &frame_id) else { continue };
+            if ow <= 0.0 || oh <= 0.0 {
+                continue;
+            }
+            let Ok(sv) = self.eval_subframe(handle, &frame_id, &format!("__cua.snap({all})"), false, Duration::from_secs(3)) else {
+                continue;
+            };
+            offscreen += sv["off"].as_u64().unwrap_or(0) as u32;
+            for e in sv["els"].as_array().cloned().unwrap_or_default() {
+                let a = e.as_array().cloned().unwrap_or_default();
+                if a.len() < 9 {
+                    continue;
+                }
+                let inner_k = a[0].as_str().unwrap_or("");
+                if inner_k.is_empty() {
+                    continue;
+                }
+                let num = |i: usize| a[i].as_f64().unwrap_or(0.0);
+                let (ex, ey, ew, eh) = (num(5) + ox, num(6) + oy, num(7), num(8));
+                if !all
+                    && let Some(vw) = view
+                    && (ex + ew <= 0.0 || ey + eh <= 0.0 || ex >= vw.vw || ey >= vw.vh)
+                {
+                    offscreen += 1;
+                    continue;
+                }
+                elements.push(RawElement {
+                    key: format!("f:{frame_id}:{inner_k}"),
+                    role: Role::from_code(a[1].as_str().unwrap_or("")),
+                    name: a[2].as_str().unwrap_or("").to_string(),
+                    value: a[3].as_str().map(str::to_string),
+                    flags: Flags::from_names(a[4].as_array().map(|f| f.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default()),
+                    rect: Rect { x: ex * dpr, y: ey * dpr, w: ew * dpr, h: eh * dpr },
+                    locator: None,
+                });
+            }
+        }
+        Ok(RawSnapshot { title, location: url, elements, offscreen, scale: dpr })
+    }
+
+    pub(super) fn text(&self, handle: &str) -> Result<String, String> {
+        let mut out = self.eval(handle, "__cua.text()", false, T_CALL)?.as_str().unwrap_or("").to_string();
+        let subframe_ids: Vec<String> = self.page_state(handle).ok().map(|ps| ps.data.lock().unwrap().subframes.keys().cloned().collect()).unwrap_or_default();
+        for frame_id in subframe_ids {
+            if let Ok(v) = self.eval_subframe(handle, &frame_id, "__cua.text()", false, Duration::from_secs(2))
+                && let Some(t) = v.as_str().map(str::trim).filter(|t| !t.is_empty())
+            {
+                if !out.is_empty() {
+                    out.push('\n');
+                }
+                out.push_str(t);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(super) fn fingerprint(&self, handle: &str) -> Result<String, String> {
+        let ps = self.page_state(handle)?;
+        if let Some(d) = ps.data.lock().unwrap().dialog.clone() {
+            return Ok(format!("dialog:{}", d.message));
+        }
+        let mut fp = self.eval(handle, "__cua.fp()", false, T_CALL)?.as_str().unwrap_or("").to_string();
+        let mut subframe_ids: Vec<String> = ps.data.lock().unwrap().subframes.keys().cloned().collect();
+        subframe_ids.sort();
+        for fid in subframe_ids {
+            if let Ok(v) = self.eval_subframe(handle, &fid, "__cua.fp()", false, Duration::from_secs(1))
+                && let Some(s) = v.as_str()
+            {
+                fp.push('|');
+                fp.push_str(s);
+            }
+        }
+        Ok(fp)
+    }
+
+    pub(super) fn capture(&self, handle: &str) -> Result<Frame, String> {
+        let t0 = Instant::now();
+        let (cdp, sid, _) = self.attach(handle)?;
+        // On live user tabs, `captureBeyondViewport: true` clipped to `cssVisualViewport` uses
+        // Chromium's offscreen compositor path, capturing inactive tabs even in occluded or
+        // minimized windows without opening a second window or stealing focus.
+        let params = if self.is_live()
+            && let Ok(m) = cdp.call(Some(&sid), "Page.getLayoutMetrics", json!({}), Duration::from_secs(3))
+            && let Some(vp) = m.get("cssVisualViewport")
+            && let (Some(w), Some(h)) = (vp["clientWidth"].as_f64(), vp["clientHeight"].as_f64())
+            && w >= 1.0
+            && h >= 1.0
+        {
+            let x = vp["pageX"].as_f64().unwrap_or(0.0).max(0.0);
+            let y = vp["pageY"].as_f64().unwrap_or(0.0).max(0.0);
+            json!({
+                "format": "png",
+                "fromSurface": true,
+                "captureBeyondViewport": true,
+                "clip": {"x": x, "y": y, "width": w, "height": h, "scale": 1}
+            })
+        } else {
+            json!({"format": "png", "fromSurface": true, "captureBeyondViewport": false})
+        };
+        let timeout = if self.is_live() { Duration::from_secs(10) } else { Duration::from_secs(20) };
+        let r = cdp
+            .call(Some(&sid), "Page.captureScreenshot", params, timeout)
+            .map_err(|e| {
+                if self.is_live() && (e.contains("no answer in") || e.contains("timed out")) {
+                    format!("BACKGROUND_TAB: {e}")
+                } else {
+                    e
+                }
+            })?;
+        let b64 = r["data"].as_str().ok_or("no screenshot data")?;
+        let png = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
+        let frame = crate::vision::decode_png(&png)?;
+        let elapsed = t0.elapsed().as_millis();
+        if elapsed >= 300 {
+            crate::log!("web: capture {}x{} png={}KB in {}ms", frame.width, frame.height, png.len().div_ceil(1024), elapsed);
+        }
+        Ok(frame)
+    }
+
+    pub(super) fn capture_region(&self, handle: &str, region: crate::vision::Region) -> Result<(Frame, u32, u32), String> {
+        let t0 = Instant::now();
+        let (cdp, sid, _) = self.attach(handle)?;
+        let dpr = self.view(handle).ok().map_or(1.0, |v| v.dpr);
+        let (page_x, page_y, vw, vh) = cdp
+            .call(Some(&sid), "Page.getLayoutMetrics", json!({}), Duration::from_secs(3))
+            .ok()
+            .and_then(|m| {
+                let vp = m.get("cssVisualViewport")?;
+                let w = vp["clientWidth"].as_f64()?;
+                let h = vp["clientHeight"].as_f64()?;
+                (w >= 1.0 && h >= 1.0).then_some((
+                    vp["pageX"].as_f64().unwrap_or(0.0).max(0.0),
+                    vp["pageY"].as_f64().unwrap_or(0.0).max(0.0),
+                    w,
+                    h,
+                ))
+            })
+            .unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let mut cx = (region.x as f64 / dpr).max(0.0);
+        let mut cy = (region.y as f64 / dpr).max(0.0);
+        let mut cw = (region.w as f64 / dpr).max(1.0);
+        let mut ch = (region.h as f64 / dpr).max(1.0);
+        if vw >= 1.0 && vh >= 1.0 {
+            if cx >= vw || cy >= vh {
+                return Ok((self.capture(handle)?, 0, 0));
+            }
+            cw = cw.min((vw - cx).max(1.0));
+            ch = ch.min((vh - cy).max(1.0));
+        }
+        cx = cx.floor();
+        cy = cy.floor();
+        let params = json!({
+            "format": "png",
+            "fromSurface": true,
+            "captureBeyondViewport": true,
+            "clip": {"x": page_x + cx, "y": page_y + cy, "width": cw.ceil(), "height": ch.ceil(), "scale": 1}
+        });
+        let timeout = if self.is_live() { Duration::from_secs(10) } else { Duration::from_secs(20) };
+        let r = cdp
+            .call(Some(&sid), "Page.captureScreenshot", params, timeout)
+            .map_err(|e| {
+                if self.is_live() && (e.contains("no answer in") || e.contains("timed out")) {
+                    format!("BACKGROUND_TAB: {e}")
+                } else {
+                    e
+                }
+            })?;
+        let b64 = r["data"].as_str().ok_or("no screenshot data")?;
+        let png = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
+        let frame = crate::vision::decode_png(&png)?;
+        let elapsed = t0.elapsed().as_millis();
+        if elapsed >= 300 {
+            crate::log!(
+                "web: capture_region {}x{} png={}KB in {}ms",
+                frame.width,
+                frame.height,
+                png.len().div_ceil(1024),
+                elapsed
+            );
+        }
+        Ok((frame, (cx * dpr).round() as u32, (cy * dpr).round() as u32))
+    }
+
+    pub(super) fn find(&self, handle: &str, locator: &str) -> Result<Option<String>, String> {
+        if let Some(k) = self.eval(handle, &format!("__cua.findLoc({})", js_str(locator)), false, T_CALL)?.as_str() {
+            return Ok(Some(k.to_string()));
+        }
+        let subframe_ids: Vec<String> = self.page_state(handle).ok().map(|ps| ps.data.lock().unwrap().subframes.keys().cloned().collect()).unwrap_or_default();
+        for fid in subframe_ids {
+            if let Ok(v) = self.eval_subframe(handle, &fid, &format!("__cua.findLoc({})", js_str(locator)), false, Duration::from_secs(2))
+                && let Some(k) = v.as_str()
+            {
+                return Ok(Some(format!("f:{fid}:{k}")));
+            }
+        }
+        Ok(None)
+    }
+}
+
+fn has_attr(node: &Value, name: &str) -> bool {
+    let Some(attrs) = node["attributes"].as_array() else { return false };
+    let mut i = 0;
+    while i + 1 < attrs.len() {
+        if attrs[i].as_str() == Some(name) {
+            return true;
+        }
+        i += 2;
+    }
+    false
+}
+
+/// Recursively collect `backendNodeId` of every closed ShadowRoot in a `DOM.getDocument(pierce: true)`
+/// tree, skipping cua-mcp's own `[data-cua-overlay]` closed shadow root.
+pub(super) fn collect_closed_shadow_roots(node: &Value, out: &mut Vec<i64>) {
+    if has_attr(node, "data-cua-overlay") {
+        return;
+    }
+    if let Some(roots) = node["shadowRoots"].as_array() {
+        for sr in roots {
+            if sr["shadowRootType"].as_str() == Some("closed")
+                && let Some(bid) = sr["backendNodeId"].as_i64()
+            {
+                out.push(bid);
+            }
+            collect_closed_shadow_roots(sr, out);
+        }
+    }
+    if let Some(children) = node["children"].as_array() {
+        for ch in children {
+            collect_closed_shadow_roots(ch, out);
+        }
+    }
+    if let Some(doc) = node.get("contentDocument")
+        && doc.is_object()
+    {
+        collect_closed_shadow_roots(doc, out);
+    }
+}

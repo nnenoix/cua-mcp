@@ -588,7 +588,10 @@ pub fn run(args: Vec<String>) -> i32 {
             }
             0
         }
-        Some("wgc-capture") => wgc_capture(args.get(1).map(String::as_str).unwrap_or("")),
+        Some("wgc-capture") => match args.get(1).map(String::as_str) {
+            Some("--serve") => crate::vision::capture::wgc_serve(),
+            hwnd => wgc_capture(hwnd.unwrap_or("")),
+        },
         Some("onnx-detect") => crate::vision::detect::serve(&args[1..]),
         Some("doctor") => run_doctor(&inst),
         Some("logs") => show_logs(&args[1..]),

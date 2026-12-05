@@ -1,9 +1,11 @@
 //! UI change tracking: out-of-context WinEvents per watched process bump a generation counter for
 //! the top-level window they come from. UIA providers raise these too (UIA-to-MSAA bridge), so a
-//! cached snapshot stays valid until the generation moves.
+//! cached snapshot stays valid until the generation moves. Which child windows raised them is kept
+//! too, so a look can read only those again.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WAIT_OBJECT_0, WPARAM};
@@ -14,7 +16,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_END, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_END, EVENT_OBJECT_HIDE,
+    EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_PARENTCHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_SHOW, EVENT_OBJECT_UNCLOAKED, EVENT_SYSTEM_FOREGROUND,
     GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, IsIconic,
     IsWindow, IsWindowVisible, KillTimer, MSG, OBJID_CARET, OBJID_CURSOR, OBJID_WINDOW, PostThreadMessageW, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
@@ -33,6 +36,8 @@ struct Changes {
     acted: HashMap<isize, Instant>,
     /// Threads in `wait_change`: the window each waits on and the event that wakes it.
     waiting: Vec<(isize, isize)>,
+    /// What changed per top-level window since its last look (`take_dirty`).
+    dirty: HashMap<isize, DirtyWindow>,
 }
 
 impl Changes {
@@ -45,6 +50,96 @@ impl Changes {
             }
         }
     }
+
+    /// Our own action on a top-level window: what it changed is unknown, so the next look is whole.
+    fn acted_on(&mut self, key: isize) {
+        self.dirty.insert(key, DirtyWindow::unknown());
+        self.bump(key);
+    }
+
+    /// A UI event from `hwnd`, a window under the top-level window `root` (or `root` itself).
+    fn event(&mut self, root: isize, hwnd: isize, event: u32) {
+        self.last.insert(root, Instant::now());
+        self.dirty.entry(root).or_insert_with(DirtyWindow::unknown).note(root, hwnd, event);
+        self.bump(root);
+    }
+
+    /// What changed in `root` since the last call for it; from then on its events are followed.
+    fn take_dirty(&mut self, root: isize) -> Dirty {
+        match self.dirty.insert(root, DirtyWindow::default()) {
+            None => Dirty::Full,
+            Some(d) => d.into(),
+        }
+    }
+}
+
+/// What changed in a top-level window since its last look.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Dirty {
+    /// No UI event came.
+    Clean,
+    /// Only these child windows raised events (sorted).
+    Partial(Vec<HWND>),
+    /// The window itself or its structure changed, too many children did, or it was not followed.
+    Full,
+}
+
+/// Distinct dirty children a window may have before it is read whole again.
+const MAX_DIRTY_CHILDREN: usize = 8;
+
+/// Events of one top-level window since its last look.
+#[derive(Default, Debug)]
+struct DirtyWindow {
+    full: bool,
+    children: HashSet<isize>,
+}
+
+impl DirtyWindow {
+    /// Events that came before the window was followed: what they changed is unknown.
+    fn unknown() -> DirtyWindow {
+        DirtyWindow { full: true, children: HashSet::new() }
+    }
+
+    fn note(&mut self, root: isize, hwnd: isize, event: u32) {
+        if self.full || (!structural(event) && self.children.contains(&hwnd)) {
+            return;
+        }
+        if hwnd == root || structural(event) || self.children.len() >= MAX_DIRTY_CHILDREN {
+            self.full = true;
+            self.children.clear();
+        } else {
+            self.children.insert(hwnd);
+        }
+    }
+}
+
+impl From<DirtyWindow> for Dirty {
+    fn from(d: DirtyWindow) -> Dirty {
+        if d.full {
+            return Dirty::Full;
+        }
+        if d.children.is_empty() {
+            return Dirty::Clean;
+        }
+        let mut v: Vec<isize> = d.children.into_iter().collect();
+        v.sort_unstable();
+        Dirty::Partial(v.into_iter().map(|h| HWND(h as *mut core::ffi::c_void)).collect())
+    }
+}
+
+/// Events that add, remove, show, hide or move objects in the tree: the window's structure changed.
+fn structural(event: u32) -> bool {
+    [
+        EVENT_OBJECT_CREATE,
+        EVENT_OBJECT_DESTROY,
+        EVENT_OBJECT_SHOW,
+        EVENT_OBJECT_HIDE,
+        EVENT_OBJECT_REORDER,
+        EVENT_OBJECT_PARENTCHANGE,
+        EVENT_OBJECT_CLOAKED,
+        EVENT_OBJECT_UNCLOAKED,
+    ]
+    .contains(&event)
 }
 
 /// A thread's way to sleep until a change wakes it or a time passes: an event and a
@@ -101,6 +196,10 @@ struct Tracker {
     /// Processes whose hook is installed (events from then on are seen).
     hooked: Mutex<HashSet<u32>>,
     changes: Mutex<Changes>,
+    /// Last flush request the hook thread got to, and how waiters hear of it.
+    flushed: Mutex<u64>,
+    caught_up: Condvar,
+    flush_seq: AtomicU64,
 }
 
 static TRACKER: OnceLock<Tracker> = OnceLock::new();
@@ -108,6 +207,7 @@ static TRACKER: OnceLock<Tracker> = OnceLock::new();
 const WM_WATCH: u32 = WM_APP + 7;
 const WM_SWEEP: u32 = WM_APP + 8;
 const WM_GUARD: u32 = WM_APP + 9;
+const WM_FLUSH: u32 = WM_APP + 10;
 
 /// A just-launched process: its windows are held off the screen and kept from the foreground.
 struct Guard {
@@ -304,22 +404,34 @@ fn sweep_now(hooks: &mut HashMap<u32, Hook>) {
     c.gens.retain(|k, _| window(k));
     c.last.retain(|k, _| window(k));
     c.acted.retain(|k, _| window(k));
+    c.dirty.retain(|k, _| window(k));
 }
 
-unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, id_object: i32, _: i32, _: u32, _: u32) {
+unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, id_object: i32, _: i32, _: u32, _: u32) {
     if hwnd.is_invalid() || id_object == OBJID_CURSOR.0 || id_object == OBJID_CARET.0 {
         return;
     }
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-    let key = if root.is_invalid() { hwnd.0 as isize } else { root.0 as isize };
-    if (_event == EVENT_OBJECT_SHOW || _event == EVENT_OBJECT_LOCATIONCHANGE) && id_object == OBJID_WINDOW.0 && root == hwnd {
+    if (event == EVENT_OBJECT_SHOW || event == EVENT_OBJECT_LOCATIONCHANGE) && id_object == OBJID_WINDOW.0 && root == hwnd {
         hold_off_screen(hwnd);
     }
+    record(event, hwnd, root);
+}
+
+/// Count an event against its top-level window. Whatever object of `hwnd` it names (the window,
+/// its client area, an item), that object lies in `hwnd`'s own tree, so `hwnd` is what changed.
+fn record(event: u32, hwnd: HWND, root: HWND) {
+    let key = if root.is_invalid() { hwnd.0 as isize } else { root.0 as isize };
     if let Some(t) = TRACKER.get() {
-        let mut c = t.changes.lock().unwrap();
-        c.last.insert(key, Instant::now());
-        c.bump(key);
+        t.changes.lock().unwrap().event(key, hwnd.0 as isize, event);
     }
+}
+
+/// A UI event as the hook reports it (events of this process never reach the hook).
+#[cfg(test)]
+pub(crate) fn note_event(event: u32, hwnd: HWND) {
+    tracker();
+    record(event, hwnd, unsafe { GetAncestor(hwnd, GA_ROOT) });
 }
 
 fn tracker() -> &'static Tracker {
@@ -361,6 +473,15 @@ fn tracker() -> &'static Tracker {
                         }
                         continue;
                     }
+                    if msg.message == WM_FLUSH {
+                        // Out-of-context events queued before this message were handled before it.
+                        if let Some(t) = TRACKER.get() {
+                            let mut f = t.flushed.lock().unwrap();
+                            *f = (*f).max(msg.wParam.0 as u64);
+                            t.caught_up.notify_all();
+                        }
+                        continue;
+                    }
                     let thread_timer = msg.message == WM_TIMER && msg.hwnd.is_invalid();
                     if msg.message == WM_GUARD || (thread_timer && guard_timer != 0 && msg.wParam.0 == guard_timer) {
                         follow_guards(&mut foreground, &mut guard_timer);
@@ -385,8 +506,37 @@ fn tracker() -> &'static Tracker {
             watched: Mutex::new(HashSet::new()),
             hooked: Mutex::new(HashSet::new()),
             changes: Mutex::new(Changes::default()),
+            flushed: Mutex::new(0),
+            caught_up: Condvar::new(),
+            flush_seq: AtomicU64::new(0),
         }
     })
+}
+
+/// Wait until the hook thread has handled the events already queued to it, at most `timeout`;
+/// false if it did not get there in time.
+pub fn flush(timeout: Duration) -> bool {
+    let t = tracker();
+    let n = t.flush_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    if unsafe { PostThreadMessageW(t.thread, WM_FLUSH, WPARAM(n as usize), LPARAM(0)) }.is_err() {
+        return false;
+    }
+    let deadline = Instant::now() + timeout;
+    let mut f = t.flushed.lock().unwrap();
+    while *f < n {
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        f = t.caught_up.wait_timeout(f, deadline - now).unwrap().0;
+    }
+    true
+}
+
+/// What changed in a top-level window since the last call for it (Full the first time); the
+/// generation moves with every event counted here.
+pub fn take_dirty(root: HWND) -> Dirty {
+    tracker().changes.lock().unwrap().take_dirty(root.0 as isize)
 }
 
 /// Start tracking changes in a process (idempotent).
@@ -441,7 +591,7 @@ pub fn acted_at(h: HWND) -> Option<Instant> {
 
 /// Mark a window changed (after our own actions).
 pub fn bump(h: HWND) {
-    tracker().changes.lock().unwrap().bump(h.0 as isize);
+    tracker().changes.lock().unwrap().acted_on(h.0 as isize);
 }
 
 /// Wait until the change generation of `h` moves past `seen`, at most `timeout`; the generation
@@ -563,6 +713,122 @@ mod wait_tests {
         let took = t.elapsed();
         bumper.join().unwrap();
         assert!(took >= Duration::from_millis(60), "{took:?}");
+    }
+}
+
+#[cfg(test)]
+mod dirty_tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EVENT_OBJECT_DESTROY, EVENT_OBJECT_HIDE, EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_REORDER, EVENT_OBJECT_STATECHANGE,
+    };
+
+    const ROOT: isize = 0x100;
+
+    fn h(v: isize) -> HWND {
+        HWND(v as *mut core::ffi::c_void)
+    }
+
+    /// Changes of a window that was looked at once (its tracking starts then).
+    fn looked_at() -> Changes {
+        let mut c = Changes::default();
+        assert_eq!(c.take_dirty(ROOT), Dirty::Full, "never looked at: read whole");
+        c
+    }
+
+    #[test]
+    fn a_window_that_was_never_looked_at_is_read_whole_and_then_clean() {
+        let mut c = looked_at();
+        assert_eq!(c.take_dirty(ROOT), Dirty::Clean, "nothing happened since the look");
+    }
+
+    #[test]
+    fn events_before_the_first_look_make_it_whole() {
+        let mut c = Changes::default();
+        c.event(ROOT, 0x201, EVENT_OBJECT_NAMECHANGE);
+        assert_eq!(c.take_dirty(ROOT), Dirty::Full, "what happened before tracking started is unknown");
+        assert_eq!(c.take_dirty(ROOT), Dirty::Clean);
+    }
+
+    #[test]
+    fn child_events_are_partial_and_taking_them_resets() {
+        let mut c = looked_at();
+        let g = c.gens.get(&ROOT).copied().unwrap_or(0);
+        c.event(ROOT, 0x202, EVENT_OBJECT_NAMECHANGE);
+        c.event(ROOT, 0x201, EVENT_OBJECT_STATECHANGE);
+        c.event(ROOT, 0x202, EVENT_OBJECT_NAMECHANGE);
+        assert_eq!(c.gens.get(&ROOT).copied(), Some(g + 3), "every event still moves the generation");
+        assert!(c.last.contains_key(&ROOT));
+        assert_eq!(c.take_dirty(ROOT), Dirty::Partial(vec![h(0x201), h(0x202)]));
+        assert_eq!(c.take_dirty(ROOT), Dirty::Clean, "taken once");
+    }
+
+    #[test]
+    fn our_own_action_makes_the_next_look_whole() {
+        let mut c = looked_at();
+        let g = c.gens.get(&ROOT).copied().unwrap_or(0);
+        c.event(ROOT, 0x201, EVENT_OBJECT_NAMECHANGE);
+        c.acted_on(ROOT);
+        assert_eq!(c.gens.get(&ROOT).copied(), Some(g + 2));
+        assert_eq!(c.take_dirty(ROOT), Dirty::Full, "an action may change what raises no event");
+        assert_eq!(c.take_dirty(ROOT), Dirty::Clean);
+    }
+
+    #[test]
+    fn structural_events_make_it_whole() {
+        for event in [EVENT_OBJECT_CREATE, EVENT_OBJECT_DESTROY, EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE, EVENT_OBJECT_REORDER] {
+            let mut c = looked_at();
+            c.event(ROOT, 0x201, EVENT_OBJECT_NAMECHANGE);
+            c.event(ROOT, 0x202, event);
+            c.event(ROOT, 0x203, EVENT_OBJECT_NAMECHANGE);
+            assert_eq!(c.take_dirty(ROOT), Dirty::Full, "event {event:#x}");
+            assert_eq!(c.take_dirty(ROOT), Dirty::Clean);
+            c.event(ROOT, 0x201, EVENT_OBJECT_NAMECHANGE);
+            c.event(ROOT, 0x201, event);
+            assert_eq!(c.take_dirty(ROOT), Dirty::Full, "event {event:#x} of a child that was already dirty");
+        }
+    }
+
+    #[test]
+    fn an_event_of_the_window_itself_makes_it_whole() {
+        let mut c = looked_at();
+        c.event(ROOT, ROOT, EVENT_OBJECT_NAMECHANGE);
+        assert_eq!(c.take_dirty(ROOT), Dirty::Full);
+    }
+
+    #[test]
+    fn eight_dirty_children_are_partial_and_a_ninth_makes_it_whole() {
+        let mut c = looked_at();
+        for i in 0..8 {
+            c.event(ROOT, 0x300 + i, EVENT_OBJECT_NAMECHANGE);
+        }
+        c.event(ROOT, 0x300, EVENT_OBJECT_NAMECHANGE);
+        match c.take_dirty(ROOT) {
+            Dirty::Partial(list) => assert_eq!(list.len(), 8, "another event of a dirty child adds nothing"),
+            other => panic!("{other:?}"),
+        }
+        for i in 0..9 {
+            c.event(ROOT, 0x300 + i, EVENT_OBJECT_NAMECHANGE);
+        }
+        assert_eq!(c.take_dirty(ROOT), Dirty::Full);
+    }
+
+    #[test]
+    fn windows_are_tracked_apart() {
+        let other = 0x900;
+        let mut c = looked_at();
+        assert_eq!(c.take_dirty(other), Dirty::Full);
+        c.event(other, other, EVENT_OBJECT_NAMECHANGE);
+        c.event(ROOT, 0x201, EVENT_OBJECT_NAMECHANGE);
+        assert_eq!(c.take_dirty(ROOT), Dirty::Partial(vec![h(0x201)]));
+        assert_eq!(c.take_dirty(other), Dirty::Full);
+    }
+
+    #[test]
+    fn a_flush_returns_once_the_hook_thread_has_caught_up() {
+        let t = Instant::now();
+        assert!(flush(Duration::from_secs(2)), "the hook thread answers");
+        assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
     }
 }
 

@@ -2,7 +2,8 @@
 //! lives on a hidden desktop of the user's session (no sign-in; input as window messages), another
 //! in the child session (real keyboard and mouse); a master holds a link to each at once.
 //! It runs a desktop driver and serves it to the master over `\\.\pipe\<instance>-agent`, one
-//! JSON request or reply per line. On the master side `AgentDriver` forwards every Driver call.
+//! JSON request or reply per line (a frame's pixels follow their reply line raw). On the master
+//! side `AgentDriver` forwards every Driver call.
 //!
 //! Admission: the pipe accepts only this same executable, and the master admits an agent only from
 //! the current child session, from its own hidden desktop, or (for tests with CUA_AGENT_TEST, in
@@ -28,6 +29,14 @@ use crate::transport::pipe::{self, Pipe};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
 const AGENT_START_TIMEOUT: Duration = Duration::from_secs(90);
+const AGENT_DISCONNECTED: &str = "the session agent disconnected";
+const NO_ANSWER: &str = "the session agent did not answer";
+const UNKNOWN_METHOD: &str = "unknown agent method";
+/// The most raw bytes one reply may announce: an 8K by 8K frame.
+const MAX_BIN: u64 = 8192 * 8192 * 4;
+
+/// A reply off the pipe: its value and the raw bytes after its line (`bin`; empty for most methods).
+type Reply = Result<(Value, Vec<u8>), String>;
 
 // ---------------- master side ----------------
 
@@ -35,7 +44,7 @@ const AGENT_START_TIMEOUT: Duration = Duration::from_secs(90);
 pub struct Link {
     pipe: Arc<Pipe>,
     write: Mutex<()>,
-    pending: Mutex<HashMap<u64, Sender<Result<Value, String>>>>,
+    pending: Mutex<HashMap<u64, Sender<Reply>>>,
     next: AtomicU64,
     alive: AtomicBool,
     /// The isolation it serves; the child session's agent has real input.
@@ -72,6 +81,11 @@ impl Link {
     }
 
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        self.call_bytes(method, params, timeout).map(|(v, _)| v)
+    }
+
+    /// `call` that also returns the raw bytes the reply carried after its line.
+    fn call_bytes(&self, method: &str, params: Value, timeout: Duration) -> Reply {
         if !self.alive() {
             return Err("the session agent is gone".into());
         }
@@ -92,7 +106,7 @@ impl Link {
             Ok(r) => r,
             Err(_) => {
                 self.pending.lock().unwrap().remove(&id);
-                Err(format!("the session agent did not answer {method} in {} s", timeout.as_secs()))
+                Err(format!("{NO_ANSWER} {method} in {} s", timeout.as_secs()))
             }
         }
     }
@@ -106,11 +120,13 @@ impl Link {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {}
             }
-            let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+            let Ok(mut v) = serde_json::from_str::<Value>(&line) else { continue };
+            // The bytes a reply announces are read even when no one waits for it, to stay in step.
+            let Ok(bin) = read_bin(&mut r, v["bin"].as_u64().unwrap_or(0)) else { break };
             let Some(id) = v["id"].as_u64() else { continue };
             let res = match v.get("err").and_then(Value::as_str) {
                 Some(e) => Err(e.to_string()),
-                None => Ok(v.get("ok").cloned().unwrap_or(Value::Null)),
+                None => Ok((v.get_mut("ok").map(Value::take).unwrap_or(Value::Null), bin)),
             };
             if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
                 let _ = tx.send(res);
@@ -118,10 +134,20 @@ impl Link {
         }
         self.alive.store(false, Ordering::SeqCst);
         for (_, tx) in self.pending.lock().unwrap().drain() {
-            let _ = tx.send(Err("the session agent disconnected".into()));
+            let _ = tx.send(Err(AGENT_DISCONNECTED.into()));
         }
         crate::log!("agent pid {} (session {}) disconnected", self.pid, self.session);
     }
+}
+
+/// The `n` raw bytes that follow a reply line.
+fn read_bin(r: &mut impl std::io::Read, n: u64) -> std::io::Result<Vec<u8>> {
+    if n > MAX_BIN {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("a reply of {n} raw bytes")));
+    }
+    let mut bin = vec![0u8; n as usize];
+    r.read_exact(&mut bin)?;
+    Ok(bin)
 }
 
 struct Slots {
@@ -373,6 +399,103 @@ fn apps_die_with_agent(mode: Isolate) -> bool {
     mode == Isolate::Desktop && std::env::var_os("CUA_AGENT_TEST").is_none()
 }
 
+/// An agent of an older build (a child-session agent outlives a master restart) lacks newer methods.
+fn unknown_method(err: &str, method: &str) -> bool {
+    err == format!("{UNKNOWN_METHOD} '{method}'")
+}
+
+/// The request went out and no answer came: the agent may have acted on it.
+fn unanswered(err: &str) -> bool {
+    err == AGENT_DISCONNECTED || err.starts_with(NO_ANSWER)
+}
+
+/// The agent hashes its own frame; only the hash crosses the pipe, as a decimal string (a JSON
+/// number may pass through an f64 and lose bits).
+fn region_hash_call(link: &Link, handle: &str, region: Option<crate::vision::Region>) -> Result<u64, String> {
+    match link.call("region_hash", json!({"h": handle, "region": region.map(|r| [r.x, r.y, r.w, r.h])}), CALL_TIMEOUT) {
+        Ok(v) => v.as_str().and_then(|s| s.parse().ok()).ok_or_else(|| format!("session agent reply to region_hash: {v}")),
+        Err(e) if unknown_method(&e, "region_hash") => Ok(crate::vision::region_hash(&capture_call(link, handle)?, region)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Perform and settle in one round trip; the agent's settle time counts as the app's here.
+fn perform_settle_call(link: &Link, handle: &str, action: &DAction, settle: Option<Duration>) -> Result<(), String> {
+    let ms = settle.map(|t| t.as_millis() as u64);
+    match link.call("perform_settle", json!({"h": handle, "action": action, "ms": ms}), CALL_TIMEOUT + settle.unwrap_or_default()) {
+        Ok(v) => {
+            crate::engine::count_app_wait(Duration::from_micros(v["waited_us"].as_u64().unwrap_or(0)));
+            Ok(())
+        }
+        Err(e) if unknown_method(&e, "perform_settle") => {
+            perform_call(link, handle, action)?;
+            if let Some(t) = settle {
+                let t0 = Instant::now();
+                settle_call(link, handle, t);
+                crate::engine::count_app_wait(t0.elapsed());
+            }
+            Ok(())
+        }
+        Err(e) if unanswered(&e) => Err(format!("{e}; the action may have run")),
+        Err(e) => Err(e),
+    }
+}
+
+/// A batch of actions with their settles in one round trip; an older agent gets one call per
+/// action. The agent's settle time counts as the app's here.
+fn run_batch_call(link: &Link, handle: &str, items: &[crate::engine::BatchItem], snapshot: bool) -> crate::engine::BatchDone {
+    let settles: Duration = items.iter().filter_map(|i| i.settle_ms).map(Duration::from_millis).sum();
+    let failed = |e: String| crate::engine::BatchDone { failed: Some(e), ..crate::engine::BatchDone::default() };
+    match link.call("run_batch", json!({"h": handle, "steps": items, "snap": snapshot}), CALL_TIMEOUT + settles) {
+        Ok(v) => {
+            crate::engine::count_app_wait(Duration::from_micros(v["waited_us"].as_u64().unwrap_or(0)));
+            serde_json::from_value(v).unwrap_or_else(|e| failed(format!("session agent reply to run_batch: {e}; the actions may have run")))
+        }
+        Err(e) if unknown_method(&e, "run_batch") => crate::engine::run_batch_items(
+            items,
+            snapshot,
+            |a, s| perform_settle_call(link, handle, a, s),
+            || link.call("snapshot", json!({"h": handle, "all": false}), CALL_TIMEOUT).ok().and_then(|v| serde_json::from_value(v).ok()),
+        ),
+        Err(e) if unanswered(&e) => failed(format!("{e}; the actions may have run")),
+        Err(e) => failed(e),
+    }
+}
+
+fn perform_call(link: &Link, handle: &str, action: &DAction) -> Result<(), String> {
+    link.call("perform", json!({"h": handle, "action": action}), CALL_TIMEOUT).map(|_| ())
+}
+
+/// A settle that fails is as good as one that timed out.
+fn settle_call(link: &Link, handle: &str, timeout: Duration) {
+    let _ = link.call("settle", json!({"h": handle, "ms": timeout.as_millis() as u64}), timeout + Duration::from_secs(30));
+}
+
+/// The frame's BGRA pixels come raw after the reply line; an older agent sends them as PNG.
+fn capture_call(link: &Link, handle: &str) -> Result<Frame, String> {
+    match link.call_bytes("capture_raw", json!({"h": handle}), CALL_TIMEOUT) {
+        Ok((v, bgra)) => raw_frame(&v, bgra),
+        Err(e) if unknown_method(&e, "capture_raw") => png_capture_call(link, handle),
+        Err(e) => Err(e),
+    }
+}
+
+/// A `capture_raw` reply as a frame: rows of `w` pixels, 4 bytes each, no padding.
+fn raw_frame(v: &Value, bgra: Vec<u8>) -> Result<Frame, String> {
+    let side = |k: &str| v[k].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("session agent reply to capture_raw: {v}"));
+    let (width, height) = (side("w")?, side("h")?);
+    if bgra.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+        return Err(format!("session agent sent {} bytes for a {width}x{height} frame", bgra.len()));
+    }
+    Ok(Frame { width, height, bgra })
+}
+
+fn png_capture_call(link: &Link, handle: &str) -> Result<Frame, String> {
+    let v = link.call("capture", json!({"h": handle}), CALL_TIMEOUT)?;
+    let png = base64::engine::general_purpose::STANDARD.decode(v["png"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
+    crate::vision::decode_png(&png)
+}
+
 /// Forwards every call to the session agent; reconnects it when it is gone.
 pub struct AgentDriver {
     inst: Instance,
@@ -442,7 +565,20 @@ impl Driver for AgentDriver {
     }
 
     fn perform(&self, handle: &str, action: &DAction) -> Result<(), String> {
-        self.call::<Value>("perform", json!({"h": handle, "action": action})).map(|_| ())
+        let link = ensure_agent(&self.inst, self.mode)?;
+        perform_call(&link, handle, action)
+    }
+
+    fn perform_and_settle(&self, handle: &str, action: &DAction, settle: Option<Duration>) -> Result<(), String> {
+        let link = ensure_agent(&self.inst, self.mode)?;
+        perform_settle_call(&link, handle, action, settle)
+    }
+
+    fn perform_batch(&self, handle: &str, items: &[crate::engine::BatchItem], snapshot: bool) -> crate::engine::BatchDone {
+        match ensure_agent(&self.inst, self.mode) {
+            Ok(link) => run_batch_call(&link, handle, items, snapshot),
+            Err(e) => crate::engine::BatchDone { failed: Some(e), ..crate::engine::BatchDone::default() },
+        }
     }
 
     fn wait(&self, handle: &str, cond: &DCond, timeout: Duration) -> Result<bool, String> {
@@ -450,7 +586,9 @@ impl Driver for AgentDriver {
     }
 
     fn settle(&self, handle: &str, timeout: Duration) {
-        let _ = self.call_for::<Value>("settle", json!({"h": handle, "ms": timeout.as_millis() as u64}), timeout + Duration::from_secs(30));
+        if let Ok(link) = ensure_agent(&self.inst, self.mode) {
+            settle_call(&link, handle, timeout);
+        }
     }
 
     fn fingerprint(&self, handle: &str) -> Result<String, String> {
@@ -462,9 +600,13 @@ impl Driver for AgentDriver {
     }
 
     fn capture(&self, handle: &str) -> Result<Frame, String> {
-        let v: Value = self.call("capture", json!({"h": handle}))?;
-        let png = base64::engine::general_purpose::STANDARD.decode(v["png"].as_str().unwrap_or("")).map_err(|e| e.to_string())?;
-        crate::vision::decode_png(&png)
+        let link = ensure_agent(&self.inst, self.mode)?;
+        capture_call(&link, handle)
+    }
+
+    fn region_hash(&self, handle: &str, region: Option<crate::vision::Region>) -> Result<u64, String> {
+        let link = ensure_agent(&self.inst, self.mode)?;
+        region_hash_call(&link, handle, region)
     }
 
     fn locator(&self, handle: &str, key: &str) -> Option<String> {
@@ -625,15 +767,9 @@ fn serve(p: Pipe, session: u32) -> Served {
         // Control calls answer at once, even while every slot runs a driver call.
         let control = matches!(req["m"].as_str(), Some("ping" | "logoff" | "alive"));
         let call = move || {
-            let id = req["id"].clone();
-            let m = req["m"].as_str().unwrap_or("");
-            let reply = match handle(&d, m, &req["p"]) {
-                Ok(v) => json!({"id": id, "ok": v}),
-                Err(e) => json!({"id": id, "err": e}),
-            };
-            let line = format!("{reply}\n");
+            let bytes = answer(&*d, &req, |m, p| handle(&d, m, p));
             let _g = w.lock().unwrap();
-            let _ = out.write_all(line.as_bytes());
+            let _ = out.write_all(&bytes);
         };
         if control {
             call();
@@ -649,45 +785,47 @@ fn arg<T: DeserializeOwned>(p: &Value, k: &str) -> Result<T, String> {
     serde_json::from_value(p[k].clone()).map_err(|e| format!("bad {k}: {e}"))
 }
 
+fn target_handle(p: &Value) -> Result<&str, String> {
+    p["h"].as_str().ok_or_else(|| "no target handle".to_string())
+}
+
+/// One reply line on the agent's pipe.
+fn reply_line(id: Value, res: Result<Value, String>) -> String {
+    let reply = match res {
+        Ok(v) => json!({"id": id, "ok": v}),
+        Err(e) => json!({"id": id, "err": e}),
+    };
+    format!("{reply}\n")
+}
+
+/// The bytes that answer one request: a reply line, and after a `capture_raw` reply the frame's
+/// BGRA pixels raw (`bin` of them); every other method goes to `dispatch`.
+fn answer(d: &dyn Driver, req: &Value, dispatch: impl FnOnce(&str, &Value) -> Result<Value, String>) -> Vec<u8> {
+    let (id, m, p) = (req["id"].clone(), req["m"].as_str().unwrap_or(""), &req["p"]);
+    if m != "capture_raw" {
+        return reply_line(id, dispatch(m, p)).into_bytes();
+    }
+    match target_handle(p).and_then(|h| d.capture(h)) {
+        Ok(f) => {
+            let mut out = format!("{}\n", json!({"id": id, "ok": {"w": f.width, "h": f.height}, "bin": f.bgra.len()})).into_bytes();
+            out.extend_from_slice(&f.bgra);
+            out
+        }
+        Err(e) => reply_line(id, Err(e)).into_bytes(),
+    }
+}
+
+/// The agent's own calls; the rest are calls on its desktop driver.
 fn handle(d: &crate::desktop::DesktopDriver, m: &str, p: &Value) -> Result<Value, String> {
-    let h = || p["h"].as_str().ok_or_else(|| "no target handle".to_string());
-    let ms = |k: &str| Duration::from_millis(p[k].as_u64().unwrap_or(10_000));
-    let val = |v: Result<Value, serde_json::Error>| v.map_err(|e| e.to_string());
     match m {
         "ping" => Ok(json!("pong")),
-        "alive" => Ok(json!(d.alive(h()?))),
-        "list" => val(serde_json::to_value(d.list(p["filter"].as_str())?)),
-        "launch" => val(serde_json::to_value(d.launch(p["app"].as_str().unwrap_or(""), p["args"].as_str().unwrap_or(""))?)),
         "close" => {
+            let h = target_handle(p)?;
             if p["ours"].as_bool() == Some(true) {
-                d.adopt(h()?);
+                d.adopt(h);
             }
-            d.close(h()?).map(|_| Value::Null)
+            d.close(h).map(|_| Value::Null)
         }
-        "snapshot" => val(serde_json::to_value(d.snapshot(h()?, p["all"].as_bool().unwrap_or(false))?)),
-        "text" => Ok(json!(d.text(h()?)?)),
-        "perform" => d.perform(h()?, &arg::<DAction>(p, "action")?).map(|_| Value::Null),
-        "wait" => Ok(json!(d.wait(h()?, &arg::<DCond>(p, "cond")?, ms("ms"))?)),
-        "settle" => {
-            d.settle(h()?, ms("ms"));
-            Ok(Value::Null)
-        }
-        "fingerprint" => Ok(json!(d.fingerprint(h()?)?)),
-        "capture" => {
-            let f = d.capture(h()?)?;
-            let png = crate::vision::encode_png(&f)?;
-            Ok(json!({"w": f.width, "h": f.height, "png": base64::engine::general_purpose::STANDARD.encode(png)}))
-        }
-        "locator" => Ok(json!(d.locator(h()?, p["key"].as_str().unwrap_or("")))),
-        "find" => Ok(json!(d.find(h()?, p["locator"].as_str().unwrap_or(""))?)),
-        "take_note" => Ok(json!(d.take_note(h()?))),
-        "forget" => {
-            d.forget(h()?);
-            Ok(Value::Null)
-        }
-        "clipboard_get" => Ok(json!(d.clipboard_get()?)),
-        "clipboard_set" => d.clipboard_set(p["text"].as_str().unwrap_or("")).map(|_| Value::Null),
-        "resize" => d.resize(h()?, &arg::<crate::engine::ResizeSpec>(p, "spec")?).map(|_| Value::Null),
         "logoff" => {
             crate::log!("agent: logging the child session off");
             std::thread::spawn(|| {
@@ -701,7 +839,61 @@ fn handle(d: &crate::desktop::DesktopDriver, m: &str, p: &Value) -> Result<Value
             });
             Ok(Value::Null)
         }
-        other => Err(format!("unknown agent method '{other}'")),
+        _ => handle_driver(d, m, p),
+    }
+}
+
+/// A Driver call off the wire: decode its arguments, run it, encode its result.
+fn handle_driver(d: &dyn Driver, m: &str, p: &Value) -> Result<Value, String> {
+    let h = || target_handle(p);
+    let ms = |k: &str| Duration::from_millis(p[k].as_u64().unwrap_or(10_000));
+    let val = |v: Result<Value, serde_json::Error>| v.map_err(|e| e.to_string());
+    match m {
+        "alive" => Ok(json!(d.alive(h()?))),
+        "list" => val(serde_json::to_value(d.list(p["filter"].as_str())?)),
+        "launch" => val(serde_json::to_value(d.launch(p["app"].as_str().unwrap_or(""), p["args"].as_str().unwrap_or(""))?)),
+        "snapshot" => val(serde_json::to_value(d.snapshot(h()?, p["all"].as_bool().unwrap_or(false))?)),
+        "text" => Ok(json!(d.text(h()?)?)),
+        "perform" => d.perform(h()?, &arg::<DAction>(p, "action")?).map(|_| Value::Null),
+        "wait" => Ok(json!(d.wait(h()?, &arg::<DCond>(p, "cond")?, ms("ms"))?)),
+        "perform_settle" => {
+            let settle = p["ms"].as_u64().map(Duration::from_millis);
+            let waited = crate::engine::app_waited();
+            d.perform_and_settle(h()?, &arg::<DAction>(p, "action")?, settle)?;
+            Ok(json!({"waited_us": crate::engine::app_waited().saturating_sub(waited).as_micros() as u64}))
+        }
+        "run_batch" => {
+            let waited = crate::engine::app_waited();
+            let out = d.perform_batch(h()?, &arg::<Vec<crate::engine::BatchItem>>(p, "steps")?, p["snap"].as_bool().unwrap_or(false));
+            let mut v = serde_json::to_value(out).map_err(|e| e.to_string())?;
+            v["waited_us"] = json!(crate::engine::app_waited().saturating_sub(waited).as_micros() as u64);
+            Ok(v)
+        }
+        "settle" => {
+            d.settle(h()?, ms("ms"));
+            Ok(Value::Null)
+        }
+        "fingerprint" => Ok(json!(d.fingerprint(h()?)?)),
+        "capture" => {
+            let f = d.capture(h()?)?;
+            let png = crate::vision::encode_png(&f)?;
+            Ok(json!({"w": f.width, "h": f.height, "png": base64::engine::general_purpose::STANDARD.encode(png)}))
+        }
+        "region_hash" => {
+            let region = arg::<Option<[u32; 4]>>(p, "region")?.map(|[x, y, w, h]| crate::vision::Region { x, y, w, h });
+            Ok(json!(d.region_hash(h()?, region)?.to_string()))
+        }
+        "locator" => Ok(json!(d.locator(h()?, p["key"].as_str().unwrap_or("")))),
+        "find" => Ok(json!(d.find(h()?, p["locator"].as_str().unwrap_or(""))?)),
+        "take_note" => Ok(json!(d.take_note(h()?))),
+        "forget" => {
+            d.forget(h()?);
+            Ok(Value::Null)
+        }
+        "clipboard_get" => Ok(json!(d.clipboard_get()?)),
+        "clipboard_set" => d.clipboard_set(p["text"].as_str().unwrap_or("")).map(|_| Value::Null),
+        "resize" => d.resize(h()?, &arg::<crate::engine::ResizeSpec>(p, "spec")?).map(|_| Value::Null),
+        other => Err(format!("{UNKNOWN_METHOD} '{other}'")),
     }
 }
 
@@ -833,6 +1025,299 @@ mod tests {
         if let Some(child) = crate::child::session_id() {
             assert_eq!(admission(&inst, child, "Default"), Some(Isolate::Child));
         }
+    }
+
+    /// A window whose frame and actions an agent serves; it logs what it was asked to do.
+    struct Painted {
+        frame: Frame,
+        log: Mutex<Vec<String>>,
+    }
+
+    impl Driver for Painted {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> {
+            Ok(Vec::new())
+        }
+        fn close(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn snapshot(&self, _: &str, _: bool) -> Result<RawSnapshot, String> {
+            Ok(RawSnapshot::default())
+        }
+        fn text(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn perform(&self, h: &str, a: &DAction) -> Result<(), String> {
+            self.log.lock().unwrap().push(format!("perform {h}"));
+            match a {
+                DAction::Click { .. } => Err("element is gone".into()),
+                _ => Ok(()),
+            }
+        }
+        fn wait(&self, _: &str, _: &DCond, _: Duration) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn settle(&self, h: &str, t: Duration) {
+            std::thread::sleep(Duration::from_millis(30));
+            self.log.lock().unwrap().push(format!("settle {h} {}", t.as_millis()));
+        }
+        fn fingerprint(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn capture(&self, _: &str) -> Result<Frame, String> {
+            Ok(self.frame.clone())
+        }
+    }
+
+    /// A master's link to an agent serving `d` at the other end of a pipe of its own.
+    fn wired(d: Arc<Painted>) -> Arc<Link> {
+        wired_with(d, handle_driver)
+    }
+
+    /// An agent of an older build: it knows neither `region_hash` nor `perform_settle`.
+    fn older_agent(d: &dyn Driver, m: &str, p: &Value) -> Result<Value, String> {
+        match m {
+            "region_hash" | "perform_settle" => Err(format!("unknown agent method '{m}'")),
+            _ => handle_driver(d, m, p),
+        }
+    }
+
+    /// What a test agent returns to hang up instead of answering.
+    const HANG_UP: &str = "\0hang up";
+
+    /// An agent that dies while it settles: the action has run, the reply never comes.
+    fn dying_agent(d: &dyn Driver, m: &str, p: &Value) -> Result<Value, String> {
+        if m == "perform_settle" {
+            d.perform(target_handle(p)?, &arg::<DAction>(p, "action")?)?;
+            return Err(HANG_UP.into());
+        }
+        handle_driver(d, m, p)
+    }
+
+    fn wired_with(d: Arc<Painted>, serve: fn(&dyn Driver, &str, &Value) -> Result<Value, String>) -> Arc<Link> {
+        wire(d, move |d, req| {
+            let mut hang_up = false;
+            let out = answer(d, req, |m, p| {
+                let res = serve(d, m, p);
+                hang_up = res.as_ref().err().is_some_and(|e| e == HANG_UP);
+                res
+            });
+            (!hang_up).then_some(out)
+        })
+    }
+
+    /// An agent of an older build: JSON lines only, no `capture_raw`, `region_hash` or `perform_settle`.
+    fn wired_old(d: Arc<Painted>) -> Arc<Link> {
+        wire(d, |d, req| {
+            let m = req["m"].as_str().unwrap_or("");
+            let res = if m == "capture_raw" { Err(format!("unknown agent method '{m}'")) } else { older_agent(d, m, &req["p"]) };
+            Some(reply_line(req["id"].clone(), res).into_bytes())
+        })
+    }
+
+    /// A link to a test agent that answers each request with the bytes `agent` returns; None hangs up.
+    fn wire(d: Arc<Painted>, agent: impl Fn(&dyn Driver, &Value) -> Option<Vec<u8>> + Send + 'static) -> Arc<Link> {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let name = format!(r"\\.\pipe\cua-wire-test-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst));
+        let server = Pipe::server(&name, &UserOnly::new().unwrap(), false).unwrap();
+        let client = Pipe::connect(&name, Duration::from_secs(5)).unwrap();
+        server.accept().unwrap();
+        let link = Arc::new(Link::new(Arc::new(server), Isolate::Desktop, 0, 0));
+        let reader = link.clone();
+        std::thread::spawn(move || reader.read_replies());
+        std::thread::spawn(move || {
+            let mut r = BufReader::new(&client);
+            let mut line = String::new();
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                let req: Value = serde_json::from_str(&line).unwrap();
+                let Some(out) = agent(d.as_ref(), &req) else {
+                    client.close_now();
+                    break;
+                };
+                if client.write_all(&out).is_err() {
+                    break;
+                }
+                line.clear();
+            }
+        });
+        link
+    }
+
+    /// A 7x3 frame (odd width, unequal sides) whose bytes hold newlines and braces.
+    fn odd_frame() -> Frame {
+        Frame { width: 7, height: 3, bgra: (0..7 * 3 * 4u32).map(|i| [b'\n', b'}', (i * 13 % 251) as u8][i as usize % 3]).collect() }
+    }
+
+    fn painted(frame: Frame) -> Arc<Painted> {
+        Arc::new(Painted { frame, log: Mutex::new(Vec::new()) })
+    }
+
+    #[test]
+    fn a_frame_crosses_the_pipe_raw_and_whole() {
+        let frame = odd_frame();
+        let link = wired(painted(frame.clone()));
+        let (v, bgra) = link.call_bytes("capture_raw", json!({"h": "w1"}), CALL_TIMEOUT).unwrap();
+        assert_eq!((v, bgra.len()), (json!({"w": 7, "h": 3}), 7 * 3 * 4), "the pixels follow the reply line raw: no PNG, no base64");
+        assert_eq!(capture_call(&link, "w1"), Ok(frame.clone()));
+        let wait = link.call("wait", json!({"h": "w1", "cond": DCond::Text("x".into()), "ms": 10}), CALL_TIMEOUT);
+        assert_eq!(wait, Ok(json!(true)), "the reply after the pixels is read whole");
+        assert_eq!(capture_call(&link, "w1"), Ok(frame));
+        link.pipe.close_now();
+    }
+
+    #[test]
+    fn an_older_agent_still_sends_its_frame_as_png() {
+        let frame = odd_frame();
+        let link = wired_old(painted(frame.clone()));
+        assert_eq!(capture_call(&link, "w1"), Ok(frame.clone()));
+        assert_eq!(region_hash_call(&link, "w1", None), Ok(crate::vision::region_hash(&frame, None)));
+        link.pipe.close_now();
+    }
+
+    #[test]
+    fn raw_pixels_that_do_not_fill_the_frame_are_refused_and_the_link_reads_on() {
+        let link = wire(painted(odd_frame()), |d, req| match req["m"].as_str() {
+            Some("capture_raw") => {
+                let mut out = format!("{}\n", json!({"id": req["id"], "ok": {"w": 7, "h": 3}, "bin": 4})).into_bytes();
+                out.extend_from_slice(b"\n\n}}");
+                Some(out)
+            }
+            _ => Some(answer(d, req, |m, p| handle_driver(d, m, p))),
+        });
+        let err = capture_call(&link, "w1").unwrap_err();
+        assert!(err.contains("7x3") && err.contains("4 bytes"), "{err}");
+        assert_eq!(link.call("ping_driver_list", Value::Null, CALL_TIMEOUT), Err("unknown agent method 'ping_driver_list'".into()));
+        link.pipe.close_now();
+    }
+
+    #[test]
+    fn a_frame_hash_and_a_settled_action_cross_the_pipe_in_one_call_each() {
+        let frame = Frame { width: 8, height: 8, bgra: (0..8 * 8 * 4).map(|i| (i * 7 % 251) as u8).collect() };
+        let painted = Arc::new(Painted { frame: frame.clone(), log: Mutex::new(Vec::new()) });
+        let link = wired(painted.clone());
+        let region = crate::vision::Region { x: 2, y: 1, w: 4, h: 5 };
+
+        let whole = region_hash_call(&link, "w1", None).unwrap();
+        assert_eq!(whole, crate::vision::region_hash(&frame, None));
+        assert!(whole > 1 << 53, "a hash past f64's exact range: {whole}");
+        assert_eq!(region_hash_call(&link, "w1", Some(region)).unwrap(), crate::vision::region_hash(&frame, Some(region)));
+
+        let tab = DAction::Key { chord: Chord::parse("Tab").unwrap() };
+        let waited = crate::engine::app_waited();
+        perform_settle_call(&link, "w1", &tab, Some(Duration::from_millis(250))).unwrap();
+        assert!(crate::engine::app_waited() - waited >= Duration::from_millis(30), "the agent's settle counts as the app's time");
+        perform_settle_call(&link, "w1", &tab, None).unwrap();
+        let click = DAction::Click { at: crate::engine::Pointer::Pixel(1.0, 1.0), button: Button::Left, count: 1, mods: crate::steps::Mods::default() };
+        assert_eq!(perform_settle_call(&link, "w1", &click, Some(Duration::from_millis(250))), Err("element is gone".into()));
+        assert_eq!(*painted.log.lock().unwrap(), ["perform w1", "settle w1 250", "perform w1", "perform w1"], "no settle without one or after a failure");
+        link.pipe.close_now();
+    }
+
+    #[test]
+    fn an_older_agent_still_hashes_frames_and_settles_actions() {
+        let frame = Frame { width: 8, height: 8, bgra: (0..8 * 8 * 4).map(|i| (i * 5 % 251) as u8).collect() };
+        let painted = Arc::new(Painted { frame: frame.clone(), log: Mutex::new(Vec::new()) });
+        let link = wired_with(painted.clone(), older_agent);
+        let region = crate::vision::Region { x: 1, y: 2, w: 3, h: 4 };
+        assert_eq!(region_hash_call(&link, "w1", Some(region)), Ok(crate::vision::region_hash(&frame, Some(region))));
+        let tab = DAction::Key { chord: Chord::parse("Tab").unwrap() };
+        let waited = crate::engine::app_waited();
+        assert_eq!(perform_settle_call(&link, "w1", &tab, Some(Duration::from_millis(250))), Ok(()));
+        assert!(crate::engine::app_waited() - waited >= Duration::from_millis(30), "the settle counts as the app's time");
+        assert_eq!(*painted.log.lock().unwrap(), ["perform w1", "settle w1 250"]);
+        link.pipe.close_now();
+    }
+
+    #[test]
+    fn an_agent_lost_after_the_request_says_the_action_may_have_run() {
+        let painted = Arc::new(Painted { frame: Frame { width: 1, height: 1, bgra: vec![0; 4] }, log: Mutex::new(Vec::new()) });
+        let link = wired_with(painted.clone(), dying_agent);
+        let tab = DAction::Key { chord: Chord::parse("Tab").unwrap() };
+        let err = perform_settle_call(&link, "w1", &tab, Some(Duration::from_millis(250))).unwrap_err();
+        assert!(err.contains("may have run"), "{err}");
+        assert_eq!(*painted.log.lock().unwrap(), ["perform w1"]);
+    }
+
+    fn batch(painted: &Painted) -> (Vec<crate::engine::BatchItem>, &Mutex<Vec<String>>) {
+        let tab = DAction::Key { chord: Chord::parse("Tab").unwrap() };
+        let click = DAction::Click { at: crate::engine::Pointer::Pixel(1.0, 1.0), button: Button::Left, count: 1, mods: crate::steps::Mods::default() };
+        let item = |action: &DAction, settle_ms| crate::engine::BatchItem { action: action.clone(), settle_ms };
+        (vec![item(&tab, None), item(&tab, Some(250)), item(&click, Some(250)), item(&tab, None)], &painted.log)
+    }
+
+    fn blank_painted() -> Arc<Painted> {
+        Arc::new(Painted { frame: Frame { width: 1, height: 1, bgra: vec![0; 4] }, log: Mutex::new(Vec::new()) })
+    }
+
+    /// What a batch that fails at its third action (the click) reports.
+    fn stopped_at_the_click() -> crate::engine::BatchDone {
+        crate::engine::BatchDone {
+            done: 2,
+            failed: Some("element is gone".into()),
+            note: Some("action 3 of 4 failed; 1 later did not run".into()),
+            snapshot: Some(RawSnapshot::default()),
+        }
+    }
+
+    #[test]
+    fn a_batch_of_actions_and_settles_crosses_the_pipe_in_one_call() {
+        let painted = blank_painted();
+        let link = wired(painted.clone());
+        let (items, log) = batch(&painted);
+        let waited = crate::engine::app_waited();
+        assert_eq!(run_batch_call(&link, "w1", &items, true), stopped_at_the_click());
+        assert_eq!(link.next.load(Ordering::SeqCst), 2, "one request");
+        assert!(crate::engine::app_waited() - waited >= Duration::from_millis(30), "the agent's settles count as the app's time");
+        assert_eq!(*log.lock().unwrap(), ["perform w1", "perform w1", "settle w1 250", "perform w1"], "nothing after the failed click");
+        link.pipe.close_now();
+    }
+
+    /// An agent from before batches.
+    fn pre_batch_agent(d: &dyn Driver, m: &str, p: &Value) -> Result<Value, String> {
+        match m {
+            "run_batch" => Err(format!("unknown agent method '{m}'")),
+            _ => handle_driver(d, m, p),
+        }
+    }
+
+    #[test]
+    fn an_agent_from_before_batches_runs_one_call_per_action_to_the_same_end() {
+        let painted = blank_painted();
+        let link = wired_with(painted.clone(), pre_batch_agent);
+        let (items, log) = batch(&painted);
+        assert_eq!(run_batch_call(&link, "w1", &items, true), stopped_at_the_click());
+        assert_eq!(*log.lock().unwrap(), ["perform w1", "perform w1", "settle w1 250", "perform w1"]);
+        link.pipe.close_now();
+    }
+
+    /// An agent that dies in a batch: its first action has run, the reply never comes.
+    fn dying_batch_agent(d: &dyn Driver, m: &str, p: &Value) -> Result<Value, String> {
+        if m == "run_batch" {
+            let items = arg::<Vec<crate::engine::BatchItem>>(p, "steps")?;
+            d.perform(target_handle(p)?, &items[0].action)?;
+            return Err(HANG_UP.into());
+        }
+        handle_driver(d, m, p)
+    }
+
+    #[test]
+    fn an_agent_lost_in_a_batch_says_its_actions_may_have_run() {
+        let painted = blank_painted();
+        let link = wired_with(painted.clone(), dying_batch_agent);
+        let (items, log) = batch(&painted);
+        let out = run_batch_call(&link, "w1", &items, false);
+        assert_eq!(out.done, 0, "{out:?}");
+        assert!(out.failed.as_deref().is_some_and(|e| e.contains("may have run")), "{out:?}");
+        assert_eq!(*log.lock().unwrap(), ["perform w1"]);
+    }
+
+    #[test]
+    fn a_condition_wait_crosses_the_pipe() {
+        let painted = Arc::new(Painted { frame: Frame { width: 1, height: 1, bgra: vec![0; 4] }, log: Mutex::new(Vec::new()) });
+        let link = wired(painted);
+        let cond = DCond::Text("ready".into());
+        let v = link.call("wait", json!({"h": "w1", "cond": cond, "ms": 100}), CALL_TIMEOUT);
+        assert_eq!(v, Ok(json!(true)));
+        link.pipe.close_now();
     }
 
     #[test]

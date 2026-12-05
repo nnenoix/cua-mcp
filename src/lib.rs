@@ -6,6 +6,7 @@ pub mod client;
 pub mod config;
 pub mod desktop;
 pub mod engine;
+pub mod graph;
 pub mod hud;
 pub mod log;
 pub mod logon_tasks;

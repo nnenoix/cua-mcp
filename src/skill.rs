@@ -389,27 +389,44 @@ fn expect_to_skill(e: &Expect, locate: &dyn Fn(u32) -> Option<String>) -> (Strin
     }
 }
 
-/// Replace literal values with `{{name}}` placeholders.
+/// Replace literal values with `{{name}}` placeholders in value fields (never key chords or expect prefixes).
 fn parametrize(steps: &mut [SkillStep], params: &HashMap<String, String>) -> Vec<String> {
     let mut used = Vec::new();
     let mut pairs: Vec<(&String, &String)> = params.iter().filter(|(_, v)| !v.is_empty()).collect();
     pairs.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
-    for s in steps.iter_mut() {
-        for field in [&mut s.text, &mut s.key, &mut s.expect] {
-            if let Some(t) = field.as_mut() {
-                for (name, value) in &pairs {
-                    if t.contains(value.as_str()) {
-                        *t = t.replace(value.as_str(), &format!("{{{{{name}}}}}"));
-                        if !used.contains(*name) {
-                            used.push((*name).clone());
-                        }
-                    }
+    let replace_in = |s: &mut String, used: &mut Vec<String>| {
+        for (name, value) in &pairs {
+            if s.contains(value.as_str()) {
+                *s = s.replace(value.as_str(), &format!("{{{{{name}}}}}"));
+                if !used.contains(*name) {
+                    used.push((*name).clone());
                 }
             }
+        }
+    };
+    for s in steps.iter_mut() {
+        if let Some(t) = s.text.as_mut() {
+            replace_in(t, &mut used);
+        }
+        if let Some(ex) = s.expect.as_mut()
+            && let Some((prefix, val)) = split_expect_value(ex)
+        {
+            let mut v = val.to_string();
+            replace_in(&mut v, &mut used);
+            *ex = format!("{prefix}{v}");
         }
     }
     used.sort();
     used
+}
+
+fn split_expect_value(ex: &str) -> Option<(&str, &str)> {
+    for prefix in ["text:", "notext:", "url:", "title:", "value:@="] {
+        if let Some(rest) = ex.strip_prefix(prefix) {
+            return Some((prefix, rest));
+        }
+    }
+    None
 }
 
 fn substitute(t: &str, params: &HashMap<String, String>) -> Result<String, String> {
@@ -608,6 +625,10 @@ pub fn tool(engine: &Engine, session: u64, elicit: Option<&crate::session::Sessi
             Ok(ToolOutput::text(format!("deleted skill {name}")))
         }
         "run" => run(engine, session, elicit, name, args),
+        "goto" => {
+            let target = args.get("target_id").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("goto needs target_id")?;
+            engine.goto_screen(session, elicit, target, name)
+        }
         other => Err(format!("unknown skill action '{other}'")),
     }
 }
@@ -840,5 +861,20 @@ mod tests {
         assert_eq!(skills.names(), vec!["login".to_string()]);
         assert!(skills.save(&SkillFile { name: "../evil".into(), ..f.clone() }).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn parametrize_leaves_key_chords_and_expect_prefixes_intact() {
+        let mut steps = vec![
+            SkillStep { op: "key".into(), key: Some("Ctrl+a Backspace".into()), ..Default::default() },
+            SkillStep { op: "type".into(), text: Some("a".into()), expect: Some("text:a".into()), ..Default::default() },
+        ];
+        let mut params = HashMap::new();
+        params.insert("letter".into(), "a".into());
+        let used = parametrize(&mut steps, &params);
+        assert_eq!(used, vec!["letter".to_string()]);
+        assert_eq!(steps[0].key.as_deref(), Some("Ctrl+a Backspace"));
+        assert_eq!(steps[1].text.as_deref(), Some("{{letter}}"));
+        assert_eq!(steps[1].expect.as_deref(), Some("text:{{letter}}"));
     }
 }

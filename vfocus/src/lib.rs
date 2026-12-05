@@ -13,13 +13,15 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicUsiz
 use std::time::Duration;
 
 use serde::Deserialize;
-use windows::Win32::Foundation::{CloseHandle, FARPROC, HANDLE, HLOCAL, HMODULE, HWND, LPARAM, LocalFree, POINT, WPARAM};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_PIPE_CONNECTED, FARPROC, HANDLE, HLOCAL, HMODULE, HWND, LPARAM, LRESULT, LocalFree, POINT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile};
 use windows::Win32::System::Diagnostics::Debug::{IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_NT_HEADERS64};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE};
 use windows::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, FreeLibraryAndExitThread, GetModuleHandleW, GetProcAddress};
@@ -41,6 +43,8 @@ static CURSOR_X: AtomicI32 = AtomicI32::new(0);
 static CURSOR_Y: AtomicI32 = AtomicI32::new(0);
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 static KEY_STATE: [AtomicU8; 256] = [const { AtomicU8::new(0) }; 256];
+/// Window holding the virtual mouse capture while enabled; the real capture is never taken.
+static VIRTUAL_CAPTURE: AtomicIsize = AtomicIsize::new(0);
 
 static ORIG_GET_FOREGROUND_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_ACTIVE_WINDOW: AtomicUsize = AtomicUsize::new(0);
@@ -49,7 +53,28 @@ static ORIG_GET_CURSOR_POS: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_KEY_STATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_ASYNC_KEY_STATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_RAW_INPUT_DATA: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_MESSAGE_POS: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SET_CAPTURE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_GET_CAPTURE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_RELEASE_CAPTURE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_ENABLE_WINDOW: AtomicUsize = AtomicUsize::new(0);
 static ORIG_GET_PROC_ADDRESS: AtomicUsize = AtomicUsize::new(0);
+
+/// Every hooked user32 export with the slot holding its real address.
+static USER32_HOOKED: [(&str, &AtomicUsize); 12] = [
+    ("GetForegroundWindow", &ORIG_GET_FOREGROUND_WINDOW),
+    ("GetActiveWindow", &ORIG_GET_ACTIVE_WINDOW),
+    ("GetFocus", &ORIG_GET_FOCUS),
+    ("GetCursorPos", &ORIG_GET_CURSOR_POS),
+    ("GetKeyState", &ORIG_GET_KEY_STATE),
+    ("GetAsyncKeyState", &ORIG_GET_ASYNC_KEY_STATE),
+    ("GetRawInputData", &ORIG_GET_RAW_INPUT_DATA),
+    ("GetMessagePos", &ORIG_GET_MESSAGE_POS),
+    ("SetCapture", &ORIG_SET_CAPTURE),
+    ("GetCapture", &ORIG_GET_CAPTURE),
+    ("ReleaseCapture", &ORIG_RELEASE_CAPTURE),
+    ("EnableWindow", &ORIG_ENABLE_WINDOW),
+];
 
 struct SendRaw(RAWINPUT);
 unsafe impl Send for SendRaw {}
@@ -81,6 +106,17 @@ type FnGetCursorPos = unsafe extern "system" fn(*mut POINT) -> BOOL;
 type FnGetKeyState = unsafe extern "system" fn(i32) -> i16;
 type FnGetRawInputData = unsafe extern "system" fn(HRAWINPUT, RAW_INPUT_DATA_COMMAND_FLAGS, *mut core::ffi::c_void, *mut u32, u32) -> u32;
 type FnGetProcAddress = unsafe extern "system" fn(HMODULE, PCSTR) -> FARPROC;
+type FnGetMessagePos = unsafe extern "system" fn() -> u32;
+type FnSetCapture = unsafe extern "system" fn(HWND) -> HWND;
+type FnReleaseCapture = unsafe extern "system" fn() -> BOOL;
+type FnEnableWindow = unsafe extern "system" fn(HWND, BOOL) -> BOOL;
+
+/// The real API resolved into `slot`, typed as `F`.
+unsafe fn original<F: Copy>(slot: &AtomicUsize) -> Option<F> {
+    const { assert!(core::mem::size_of::<F>() == core::mem::size_of::<usize>()) };
+    let p = slot.load(Ordering::Acquire);
+    (p != 0).then(|| unsafe { core::mem::transmute_copy::<usize, F>(&p) })
+}
 
 unsafe extern "system" fn hook_get_foreground_window() -> HWND {
     let _g = InFlightGuard::enter();
@@ -216,6 +252,54 @@ unsafe extern "system" fn hook_get_raw_input_data(
     }
 }
 
+unsafe extern "system" fn hook_get_message_pos() -> u32 {
+    let _g = InFlightGuard::enter();
+    if ENABLED.load(Ordering::Acquire) {
+        return pack_point(CURSOR_X.load(Ordering::Acquire), CURSOR_Y.load(Ordering::Acquire));
+    }
+    unsafe { original::<FnGetMessagePos>(&ORIG_GET_MESSAGE_POS) }.map_or(0, |f| unsafe { f() })
+}
+
+unsafe extern "system" fn hook_set_capture(hwnd: HWND) -> HWND {
+    let _g = InFlightGuard::enter();
+    if ENABLED.load(Ordering::Acquire) {
+        let new = hwnd.0 as isize;
+        let prev = VIRTUAL_CAPTURE.swap(new, Ordering::AcqRel);
+        if let Some(lost) = capture_loser(prev, new) {
+            notify_capture_lost(lost, new);
+        }
+        return as_hwnd(prev);
+    }
+    unsafe { original::<FnSetCapture>(&ORIG_SET_CAPTURE) }.map_or(HWND::default(), |f| unsafe { f(hwnd) })
+}
+
+unsafe extern "system" fn hook_get_capture() -> HWND {
+    let _g = InFlightGuard::enter();
+    if ENABLED.load(Ordering::Acquire) {
+        let c = live_capture();
+        if c != 0 {
+            return as_hwnd(c);
+        }
+    }
+    unsafe { original::<FnGetHwnd>(&ORIG_GET_CAPTURE) }.map_or(HWND::default(), |f| unsafe { f() })
+}
+
+/// Without a virtual capture the real one is released: giving capture back never hurts the user.
+unsafe extern "system" fn hook_release_capture() -> BOOL {
+    let _g = InFlightGuard::enter();
+    if ENABLED.load(Ordering::Acquire) && release_virtual_capture() {
+        return BOOL(1);
+    }
+    own_call(|| unsafe { original::<FnReleaseCapture>(&ORIG_RELEASE_CAPTURE) }.map_or(BOOL(0), |f| unsafe { f() }))
+}
+
+/// EnableWindow(FALSE) sends WM_CANCELMODE, WM_CAPTURECHANGED and WM_KILLFOCUS naming nobody,
+/// while the window still reads as enabled: only the call itself tells it apart.
+unsafe extern "system" fn hook_enable_window(hwnd: HWND, enable: BOOL) -> BOOL {
+    let _g = InFlightGuard::enter();
+    own_call(|| unsafe { original::<FnEnableWindow>(&ORIG_ENABLE_WINDOW) }.map_or(BOOL(0), |f| unsafe { f(hwnd, enable) }))
+}
+
 unsafe extern "system" fn hook_get_proc_address(hmod: HMODULE, name: PCSTR) -> FARPROC {
     let _g = InFlightGuard::enter();
     let orig = ORIG_GET_PROC_ADDRESS.load(Ordering::Acquire);
@@ -224,26 +308,23 @@ unsafe extern "system" fn hook_get_proc_address(hmod: HMODULE, name: PCSTR) -> F
     } else {
         None
     };
-    if !name.is_null()
+    if ENABLED.load(Ordering::Acquire)
+        && !name.is_null()
         && (name.0 as usize) > 0xFFFF
         && let Ok(s) = unsafe { CStr::from_ptr(name.0.cast()) }.to_str()
         && let Some(addr) = hook_addr_for(s)
         && let Some(real_fn) = real
     {
         let real_addr = real_fn as usize;
-        if real_addr == ORIG_GET_FOREGROUND_WINDOW.load(Ordering::Relaxed)
-            || real_addr == ORIG_GET_ACTIVE_WINDOW.load(Ordering::Relaxed)
-            || real_addr == ORIG_GET_FOCUS.load(Ordering::Relaxed)
-            || real_addr == ORIG_GET_CURSOR_POS.load(Ordering::Relaxed)
-            || real_addr == ORIG_GET_KEY_STATE.load(Ordering::Relaxed)
-            || real_addr == ORIG_GET_ASYNC_KEY_STATE.load(Ordering::Relaxed)
-            || real_addr == ORIG_GET_RAW_INPUT_DATA.load(Ordering::Relaxed)
-        {
+        if USER32_HOOKED.iter().any(|(_, orig)| orig.load(Ordering::Relaxed) == real_addr) {
+            HANDED_OUT_HOOK_PTR.store(true, Ordering::Release);
             return unsafe { core::mem::transmute::<usize, FARPROC>(addr) };
         }
     }
     real
 }
+
+static HANDED_OUT_HOOK_PTR: AtomicBool = AtomicBool::new(false);
 
 fn hook_addr_for(name: &str) -> Option<usize> {
     Some(match name {
@@ -254,28 +335,311 @@ fn hook_addr_for(name: &str) -> Option<usize> {
         "GetKeyState" => hook_get_key_state as *const () as usize,
         "GetAsyncKeyState" => hook_get_async_key_state as *const () as usize,
         "GetRawInputData" => hook_get_raw_input_data as *const () as usize,
+        "GetMessagePos" => hook_get_message_pos as *const () as usize,
+        "SetCapture" => hook_set_capture as *const () as usize,
+        "GetCapture" => hook_get_capture as *const () as usize,
+        "ReleaseCapture" => hook_release_capture as *const () as usize,
+        "EnableWindow" => hook_enable_window as *const () as usize,
         _ => return None,
     })
+}
+
+// ---------- Virtual capture ----------
+
+/// Marks a WM_CAPTURECHANGED the DLL sends itself, so the target subclass lets it through.
+const VIRTUAL_CC_MARK: usize = 0x4355_4343;
+
+fn as_hwnd(v: isize) -> HWND {
+    HWND(v as *mut core::ffi::c_void)
+}
+
+/// MAKELONG(x, y) as GetMessagePos and mouse lParams carry it: two signed 16-bit words.
+fn pack_point(x: i32, y: i32) -> u32 {
+    ((y as u16 as u32) << 16) | (x as u16 as u32)
+}
+
+/// The window that loses capture when it moves from `prev` to `new` (0 = none).
+fn capture_loser(prev: isize, new: isize) -> Option<isize> {
+    (prev != 0 && prev != new).then_some(prev)
+}
+
+/// Tells the old holder it lost capture, synchronously, as real SetCapture/ReleaseCapture do.
+fn notify_capture_lost(old: isize, new: isize) {
+    let wp = if subclass_installed(old) { VIRTUAL_CC_MARK } else { 0 };
+    send_sync(as_hwnd(old), WM_CAPTURECHANGED, wp, LPARAM(new));
+}
+
+/// The virtual capture holder; a destroyed holder counts as none.
+fn live_capture() -> isize {
+    let c = VIRTUAL_CAPTURE.load(Ordering::Acquire);
+    if c != 0 && !unsafe { IsWindow(Some(as_hwnd(c))) }.as_bool() {
+        let _ = VIRTUAL_CAPTURE.compare_exchange(c, 0, Ordering::AcqRel, Ordering::Acquire);
+        return 0;
+    }
+    c
+}
+
+/// Clears the virtual capture; false when there was none.
+fn release_virtual_capture() -> bool {
+    let prev = VIRTUAL_CAPTURE.swap(0, Ordering::AcqRel);
+    match capture_loser(prev, 0) {
+        Some(lost) => {
+            notify_capture_lost(lost, 0);
+            true
+        }
+        None => false,
+    }
+}
+
+// ---------- Target window subclass ----------
+
+/// Win32 facts the swallow decision needs; asked only about loss messages.
+trait Surroundings {
+    /// `hwnd` is a window of this process (NULL is nobody's).
+    fn is_ours(&self, hwnd: isize) -> bool;
+    /// The real foreground window is one of this process's.
+    fn foreground_is_ours(&self) -> bool;
+    /// The app is inside its own EnableWindow or ReleaseCapture call.
+    fn in_own_call(&self) -> bool;
+}
+
+/// The live process, asked through this DLL's own user32 imports, which are never hooked.
+struct Live;
+
+impl Surroundings for Live {
+    fn is_ours(&self, hwnd: isize) -> bool {
+        hwnd != 0 && is_own_window(as_hwnd(hwnd))
+    }
+
+    fn foreground_is_ours(&self) -> bool {
+        self.is_ours(unsafe { GetForegroundWindow() }.0 as isize)
+    }
+
+    fn in_own_call(&self) -> bool {
+        OWN_CALLS.load(Ordering::Acquire) != 0
+    }
+}
+
+/// For a message telling the target it lost focus, activation, capture or a mode: the window
+/// taking over (0 when none is named). None for every other message.
+fn loss_taker(msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    match msg {
+        WM_KILLFOCUS => Some(wparam as isize),
+        WM_ACTIVATE if (wparam & 0xFFFF) as u32 == WA_INACTIVE => Some(lparam),
+        // Documented as unused under visual styles, yet Windows passes the window being activated.
+        WM_NCACTIVATE if wparam == 0 => Some(lparam),
+        WM_CAPTURECHANGED if wparam != VIRTUAL_CC_MARK => Some(lparam),
+        WM_CANCELMODE => Some(0),
+        _ => None,
+    }
+}
+
+/// Swallows a loss only when the user's activity in another process caused it: the app still
+/// hears of its own dialogs, focus moves, modals and capture releases.
+fn swallows(msg: u32, wparam: usize, lparam: isize, around: &impl Surroundings) -> bool {
+    loss_taker(msg, wparam, lparam)
+        .is_some_and(|taker| !around.in_own_call() && !around.is_ours(taker) && !around.foreground_is_ours())
+}
+
+/// Calls of the app now running that end focus or capture without naming who takes over.
+static OWN_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Runs one of the app's own calls with the target told apart from user activity elsewhere.
+fn own_call<R>(call: impl FnOnce() -> R) -> R {
+    OWN_CALLS.fetch_add(1, Ordering::AcqRel);
+    let r = call();
+    OWN_CALLS.fetch_sub(1, Ordering::AcqRel);
+    r
+}
+
+#[derive(Clone, Copy)]
+struct Subclass {
+    hwnd: isize,
+    orig: isize,
+    unicode: bool,
+    installed: bool,
+}
+
+impl Subclass {
+    fn window(&self) -> HWND {
+        as_hwnd(self.hwnd)
+    }
+
+    unsafe fn current_proc(&self) -> isize {
+        unsafe {
+            if self.unicode {
+                GetWindowLongPtrW(self.window(), GWLP_WNDPROC)
+            } else {
+                GetWindowLongPtrA(self.window(), GWLP_WNDPROC)
+            }
+        }
+    }
+
+    unsafe fn set_proc(&self, proc_addr: isize) -> isize {
+        unsafe {
+            if self.unicode {
+                SetWindowLongPtrW(self.window(), GWLP_WNDPROC, proc_addr)
+            } else {
+                SetWindowLongPtrA(self.window(), GWLP_WNDPROC, proc_addr)
+            }
+        }
+    }
+
+    unsafe fn forward(&self, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        let orig = unsafe { core::mem::transmute::<isize, WNDPROC>(self.orig) };
+        unsafe {
+            if self.unicode {
+                CallWindowProcW(orig, self.window(), msg, wp, lp)
+            } else {
+                CallWindowProcA(orig, self.window(), msg, wp, lp)
+            }
+        }
+    }
+
+    unsafe fn default_proc(&self, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe {
+            if self.unicode {
+                DefWindowProcW(self.window(), msg, wp, lp)
+            } else {
+                DefWindowProcA(self.window(), msg, wp, lp)
+            }
+        }
+    }
+}
+
+/// Every window subclassed so far; restored entries stay so frames still running can forward.
+static SUBCLASSES: Mutex<Vec<Subclass>> = Mutex::new(Vec::new());
+/// The window that should carry the subclass now; written only by the pipe worker.
+static SUBCLASS_TARGET: AtomicIsize = AtomicIsize::new(0);
+
+fn subclasses() -> std::sync::MutexGuard<'static, Vec<Subclass>> {
+    SUBCLASSES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn subclass_of(hwnd: isize) -> Option<Subclass> {
+    subclasses().iter().find(|s| s.hwnd == hwnd).copied()
+}
+
+fn subclass_installed(hwnd: isize) -> bool {
+    subclass_of(hwnd).is_some_and(|s| s.installed)
+}
+
+fn record_subclass(sc: Subclass) {
+    let mut g = subclasses();
+    match g.iter_mut().find(|s| s.hwnd == sc.hwnd) {
+        Some(s) => *s = sc,
+        None => g.push(sc),
+    }
+}
+
+fn forget_subclass(hwnd: isize) {
+    subclasses().retain(|s| s.hwnd != hwnd);
+}
+
+fn subclass_proc_addr() -> isize {
+    subclass_proc as *const () as isize
+}
+
+fn is_own_window(h: HWND) -> bool {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(h, Some(&mut pid)) };
+    pid == unsafe { GetCurrentProcessId() }
+}
+
+fn is_live_target(h: HWND) -> bool {
+    ENABLED.load(Ordering::Acquire) && TARGET_HWND.load(Ordering::Acquire) == h.0 as isize
+}
+
+unsafe extern "system" fn subclass_proc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let _g = InFlightGuard::enter();
+    let Some(sc) = subclass_of(h.0 as isize) else {
+        return unsafe { DefWindowProcW(h, msg, wp, lp) };
+    };
+    if is_live_target(h) && swallows(msg, wp.0, lp.0, &Live) {
+        // The system still finishes a deactivation (frame repaint, TRUE result); only the app never hears of it.
+        return if msg == WM_NCACTIVATE { unsafe { sc.default_proc(msg, wp, lp) } } else { LRESULT(0) };
+    }
+    let wp = if msg == WM_CAPTURECHANGED && wp.0 == VIRTUAL_CC_MARK { WPARAM(0) } else { wp };
+    let res = unsafe { sc.forward(msg, wp, lp) };
+    if msg == WM_NCDESTROY {
+        forget_subclass(sc.hwnd);
+    }
+    res
+}
+
+/// Puts `subclass_proc` in front of the window's own procedure (same process, any thread).
+unsafe fn subclass(hwnd: isize) {
+    let h = as_hwnd(hwnd);
+    if hwnd == 0 || subclass_installed(hwnd) || !is_own_window(h) {
+        return;
+    }
+    let mut sc = Subclass { hwnd, orig: 0, unicode: unsafe { IsWindowUnicode(h) }.as_bool(), installed: true };
+    sc.orig = unsafe { sc.current_proc() };
+    if sc.orig == 0 || sc.orig == subclass_proc_addr() {
+        return;
+    }
+    // Recorded before the swap so the very first message already finds `orig`.
+    record_subclass(sc);
+    let prev = unsafe { sc.set_proc(subclass_proc_addr()) };
+    if prev == 0 {
+        sc.installed = false;
+        record_subclass(sc);
+    } else if prev != sc.orig {
+        sc.orig = prev;
+        record_subclass(sc);
+    }
+}
+
+/// Takes `subclass_proc` out again; false while another subclass sits on top of it.
+unsafe fn unsubclass(hwnd: isize) -> bool {
+    let Some(mut sc) = subclass_of(hwnd).filter(|s| s.installed) else {
+        return true;
+    };
+    if !unsafe { IsWindow(Some(sc.window())) }.as_bool() {
+        forget_subclass(hwnd);
+        return true;
+    }
+    if unsafe { sc.current_proc() } != subclass_proc_addr() {
+        return false;
+    }
+    unsafe { sc.set_proc(sc.orig) };
+    sc.installed = false;
+    record_subclass(sc);
+    true
+}
+
+unsafe fn retarget_subclass(hwnd: isize) {
+    let old = SUBCLASS_TARGET.swap(hwnd, Ordering::AcqRel);
+    if old != hwnd {
+        unsafe { unsubclass(old) };
+    }
+    unsafe { subclass(hwnd) };
+}
+
+/// Restores every subclass it can; the ones left stranded pin the DLL (see `may_unload`).
+unsafe fn release_subclasses() {
+    SUBCLASS_TARGET.store(0, Ordering::Release);
+    let installed: Vec<isize> = subclasses().iter().filter(|s| s.installed).map(|s| s.hwnd).collect();
+    for hwnd in installed {
+        unsafe { unsubclass(hwnd) };
+    }
 }
 
 // ---------- x64 PE IAT hooking ----------
 
 unsafe fn resolve_originals() {
     let load = |dll: &str, func: &str, slot: &AtomicUsize| {
+        let name = format!("{func}\0");
         if let Ok(h) = unsafe { GetModuleHandleW(&HSTRING::from(dll)) }
-            && let Some(p) = unsafe { GetProcAddress(h, PCSTR(func.as_ptr())) }
+            && let Some(p) = unsafe { GetProcAddress(h, PCSTR(name.as_ptr())) }
         {
             slot.store(p as usize, Ordering::Release);
         }
     };
-    load("user32.dll", "GetForegroundWindow\0", &ORIG_GET_FOREGROUND_WINDOW);
-    load("user32.dll", "GetActiveWindow\0", &ORIG_GET_ACTIVE_WINDOW);
-    load("user32.dll", "GetFocus\0", &ORIG_GET_FOCUS);
-    load("user32.dll", "GetCursorPos\0", &ORIG_GET_CURSOR_POS);
-    load("user32.dll", "GetKeyState\0", &ORIG_GET_KEY_STATE);
-    load("user32.dll", "GetAsyncKeyState\0", &ORIG_GET_ASYNC_KEY_STATE);
-    load("user32.dll", "GetRawInputData\0", &ORIG_GET_RAW_INPUT_DATA);
-    load("kernel32.dll", "GetProcAddress\0", &ORIG_GET_PROC_ADDRESS);
+    for (name, slot) in &USER32_HOOKED {
+        load("user32.dll", name, slot);
+    }
+    load("kernel32.dll", "GetProcAddress", &ORIG_GET_PROC_ADDRESS);
 }
 
 unsafe fn patch_iat_slot(slot: *mut usize, replacement: usize) -> Option<usize> {
@@ -384,18 +748,38 @@ unsafe fn uninstall_hooks() {
     ENABLED.store(false, Ordering::Release);
     TARGET_HWND.store(0, Ordering::Release);
     clear_keys();
+    // A resident DLL serves the next client: no stale synthetic packet may reach it.
+    if let Ok(mut q) = RAW_QUEUE.lock() {
+        q.clear();
+    }
     if let Ok(mut g) = PATCHED_SLOTS.lock() {
         for (slot, orig) in g.drain(..) {
             unsafe { let _ = patch_iat_slot(slot as *mut usize, orig); }
         }
     }
+    drain_in_flight();
+    // Only after the drain: no hook can set the capture again, and the holder ends its drag.
+    release_virtual_capture();
+    unsafe { release_subclasses() };
+    drain_in_flight();
+    std::thread::sleep(Duration::from_millis(10));
+}
+
+fn drain_in_flight() {
     for _ in 0..100 {
         if IN_FLIGHT.load(Ordering::Acquire) == 0 {
             break;
         }
         std::thread::sleep(Duration::from_millis(2));
     }
-    std::thread::sleep(Duration::from_millis(10));
+}
+
+/// Unloading is safe only while nothing can still jump into this DLL's code.
+fn may_unload() -> bool {
+    !HANDED_OUT_HOOK_PTR.load(Ordering::Acquire)
+        && IN_FLIGHT.load(Ordering::Acquire) == 0
+        && PATCHED_SLOTS.lock().is_ok_and(|g| g.is_empty())
+        && !subclasses().iter().any(|s| s.installed)
 }
 
 // ---------- Virtual input dispatch ----------
@@ -429,7 +813,38 @@ fn client_to_screen(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
 }
 
 fn make_lparam(x: i32, y: i32) -> LPARAM {
-    LPARAM(((y as u32 as isize & 0xFFFF) << 16) | (x as u32 as isize & 0xFFFF))
+    LPARAM(pack_point(x, y) as isize)
+}
+
+fn set_cursor(x: i32, y: i32) {
+    CURSOR_X.store(x, Ordering::Release);
+    CURSOR_Y.store(y, Ordering::Release);
+}
+
+/// Points virtual input at `hwnd` and detaches that window from the user's mouse and activation.
+fn engage(hwnd: isize) {
+    TARGET_HWND.store(hwnd, Ordering::Release);
+    ENABLED.store(true, Ordering::Release);
+    unsafe { retarget_subclass(hwnd) };
+}
+
+fn fake_activate(h: HWND) {
+    send_sync(h, WM_NCACTIVATE, 1, LPARAM(0));
+    send_sync(h, WM_ACTIVATE, 1, LPARAM(0));
+    send_sync(h, WM_SETFOCUS, 0, LPARAM(0));
+}
+
+/// Mouse messages go to the virtual capture holder when there is one, as real capture routes them.
+fn send_mouse(h: HWND, msg: u32, wp: usize, x: i32, y: i32) {
+    let cap = live_capture();
+    if cap == 0 || cap == h.0 as isize {
+        send_sync(h, msg, wp, make_lparam(x, y));
+        return;
+    }
+    let (sx, sy) = client_to_screen(h, x, y);
+    let mut pt = POINT { x: sx, y: sy };
+    unsafe { let _ = ScreenToClient(as_hwnd(cap), &mut pt); }
+    send_sync(as_hwnd(cap), msg, wp, make_lparam(pt.x, pt.y));
 }
 
 fn button_msgs(button: &str, mods: u8) -> (u32, u32, usize, usize) {
@@ -530,69 +945,57 @@ fn handle_cmd(cmd: Cmd) -> (bool, Result<(), String>) {
         Cmd::Ping => (false, Ok(())),
         Cmd::Detach => (true, Ok(())),
         Cmd::Move { hwnd, x, y } => {
-            let h = HWND(hwnd as *mut core::ffi::c_void);
+            let h = as_hwnd(hwnd);
             let (sx, sy) = client_to_screen(h, x, y);
-            TARGET_HWND.store(hwnd, Ordering::Release);
-            CURSOR_X.store(sx, Ordering::Release);
-            CURSOR_Y.store(sy, Ordering::Release);
-            ENABLED.store(true, Ordering::Release);
-            send_sync(h, WM_MOUSEMOVE, 0, make_lparam(x, y));
+            set_cursor(sx, sy);
+            engage(hwnd);
+            send_mouse(h, WM_MOUSEMOVE, 0, x, y);
             (false, Ok(()))
         }
         Cmd::Click { hwnd, x, y, button, count, mods } => {
-            let h = HWND(hwnd as *mut core::ffi::c_void);
+            let h = as_hwnd(hwnd);
             let (sx, sy) = client_to_screen(h, x, y);
-            TARGET_HWND.store(hwnd, Ordering::Release);
-            CURSOR_X.store(sx, Ordering::Release);
-            CURSOR_Y.store(sy, Ordering::Release);
-            ENABLED.store(true, Ordering::Release);
+            set_cursor(sx, sy);
+            engage(hwnd);
             set_mods(mods, true);
             let (down, up, mk, mk_up) = button_msgs(&button, mods);
             let mk_move = mk_up & 0xFFFF;
-            let lp = make_lparam(x, y);
-            send_sync(h, WM_NCACTIVATE, 1, LPARAM(0));
-            send_sync(h, WM_ACTIVATE, 1, LPARAM(0));
-            send_sync(h, WM_SETFOCUS, 0, LPARAM(0));
-            send_sync(h, WM_MOUSEMOVE, mk_move, lp);
+            fake_activate(h);
+            send_mouse(h, WM_MOUSEMOVE, mk_move, x, y);
             for i in 0..count.max(1) {
                 let d = if i == 1 && button == "left" { WM_LBUTTONDBLCLK } else { down };
                 push_raw_mouse(0, 0, 1);
-                send_sync(h, d, mk, lp);
+                send_mouse(h, d, mk, x, y);
                 push_raw_mouse(0, 0, 2);
-                send_sync(h, up, mk_up, lp);
+                send_mouse(h, up, mk_up, x, y);
             }
             set_mods(mods, false);
             (false, Ok(()))
         }
         Cmd::MouseState { hwnd, x, y, button, mods, down } => {
-            let h = HWND(hwnd as *mut core::ffi::c_void);
+            let h = as_hwnd(hwnd);
             let (sx, sy) = client_to_screen(h, x, y);
-            TARGET_HWND.store(hwnd, Ordering::Release);
-            CURSOR_X.store(sx, Ordering::Release);
-            CURSOR_Y.store(sy, Ordering::Release);
-            ENABLED.store(true, Ordering::Release);
+            set_cursor(sx, sy);
+            engage(hwnd);
             set_mods(mods, down);
             let (dm, um, mk, mk_up) = button_msgs(&button, mods);
-            let lp = make_lparam(x, y);
-            send_sync(h, WM_MOUSEMOVE, if down { mk_up & 0xFFFF } else { mk & 0xFFFF }, lp);
+            send_mouse(h, WM_MOUSEMOVE, if down { mk_up & 0xFFFF } else { mk & 0xFFFF }, x, y);
             if down {
-                send_sync(h, dm, mk, lp);
+                send_mouse(h, dm, mk, x, y);
             } else {
-                send_sync(h, um, mk_up, lp);
+                send_mouse(h, um, mk_up, x, y);
             }
             (false, Ok(()))
         }
         Cmd::Drag { hwnd, x1, y1, x2, y2, button, mods, duration_ms } => {
-            let h = HWND(hwnd as *mut core::ffi::c_void);
+            let h = as_hwnd(hwnd);
             let (sx1, sy1) = client_to_screen(h, x1, y1);
-            TARGET_HWND.store(hwnd, Ordering::Release);
-            CURSOR_X.store(sx1, Ordering::Release);
-            CURSOR_Y.store(sy1, Ordering::Release);
-            ENABLED.store(true, Ordering::Release);
+            set_cursor(sx1, sy1);
+            engage(hwnd);
             set_mods(mods, true);
             let (down, up, mk, mk_up) = button_msgs(&button, mods);
-            send_sync(h, WM_MOUSEMOVE, mk_up & 0xFFFF, make_lparam(x1, y1));
-            send_sync(h, down, mk, make_lparam(x1, y1));
+            send_mouse(h, WM_MOUSEMOVE, mk_up & 0xFFFF, x1, y1);
+            send_mouse(h, down, mk, x1, y1);
             let (steps, pause_ms) = match duration_ms {
                 Some(ms) => {
                     let s = (ms / 12).clamp(8, 120) as i32;
@@ -605,22 +1008,19 @@ fn handle_cmd(cmd: Cmd) -> (bool, Result<(), String>) {
                 let ix = x1 + ((x2 - x1) as f64 * t).round() as i32;
                 let iy = y1 + ((y2 - y1) as f64 * t).round() as i32;
                 let (sx, sy) = client_to_screen(h, ix, iy);
-                CURSOR_X.store(sx, Ordering::Release);
-                CURSOR_Y.store(sy, Ordering::Release);
+                set_cursor(sx, sy);
                 std::thread::sleep(Duration::from_millis(pause_ms));
-                send_sync(h, WM_MOUSEMOVE, mk & 0xFFFF, make_lparam(ix, iy));
+                send_mouse(h, WM_MOUSEMOVE, mk & 0xFFFF, ix, iy);
             }
-            send_sync(h, up, mk_up, make_lparam(x2, y2));
+            send_mouse(h, up, mk_up, x2, y2);
             set_mods(mods, false);
             (false, Ok(()))
         }
         Cmd::Wheel { hwnd, x, y, dx, dy, mods } => {
-            let h = HWND(hwnd as *mut core::ffi::c_void);
+            let h = as_hwnd(hwnd);
             let (sx, sy) = client_to_screen(h, x, y);
-            TARGET_HWND.store(hwnd, Ordering::Release);
-            CURSOR_X.store(sx, Ordering::Release);
-            CURSOR_Y.store(sy, Ordering::Release);
-            ENABLED.store(true, Ordering::Release);
+            set_cursor(sx, sy);
+            engage(hwnd);
             set_mods(mods, true);
             let mk_mod = (if mods & 2 != 0 { 0x0004usize } else { 0 }) | (if mods & 1 != 0 { 0x0008usize } else { 0 });
             let lp = make_lparam(sx, sy);
@@ -636,12 +1036,9 @@ fn handle_cmd(cmd: Cmd) -> (bool, Result<(), String>) {
             (false, Ok(()))
         }
         Cmd::Text { hwnd, text } => {
-            let h = HWND(hwnd as *mut core::ffi::c_void);
-            TARGET_HWND.store(hwnd, Ordering::Release);
-            ENABLED.store(true, Ordering::Release);
-            send_sync(h, WM_NCACTIVATE, 1, LPARAM(0));
-            send_sync(h, WM_ACTIVATE, 1, LPARAM(0));
-            send_sync(h, WM_SETFOCUS, 0, LPARAM(0));
+            let h = as_hwnd(hwnd);
+            engage(hwnd);
+            fake_activate(h);
             for u in text.encode_utf16() {
                 let ch = if u == b'\n' as u16 { b'\r' as u16 } else { u };
                 send_sync(h, WM_CHAR, ch as usize, LPARAM(1));
@@ -649,16 +1046,13 @@ fn handle_cmd(cmd: Cmd) -> (bool, Result<(), String>) {
             (false, Ok(()))
         }
         Cmd::Key { hwnd, vk, mods, text, extended } => {
-            let h = HWND(hwnd as *mut core::ffi::c_void);
-            TARGET_HWND.store(hwnd, Ordering::Release);
-            ENABLED.store(true, Ordering::Release);
+            let h = as_hwnd(hwnd);
+            engage(hwnd);
             set_mods(mods, true);
             if (vk as usize) < 256 {
                 KEY_STATE[vk as usize].store(0x80, Ordering::Release);
             }
-            send_sync(h, WM_NCACTIVATE, 1, LPARAM(0));
-            send_sync(h, WM_ACTIVATE, 1, LPARAM(0));
-            send_sync(h, WM_SETFOCUS, 0, LPARAM(0));
+            fake_activate(h);
             push_raw_key(vk, false);
             send_sync(h, WM_KEYDOWN, vk as usize, key_lparam(extended, false));
             if let Some(t) = text {
@@ -675,17 +1069,14 @@ fn handle_cmd(cmd: Cmd) -> (bool, Result<(), String>) {
             (false, Ok(()))
         }
         Cmd::KeyState { hwnd, vk, mods, down, text, extended } => {
-            let h = HWND(hwnd as *mut core::ffi::c_void);
-            TARGET_HWND.store(hwnd, Ordering::Release);
-            ENABLED.store(true, Ordering::Release);
+            let h = as_hwnd(hwnd);
+            engage(hwnd);
             if down {
                 set_mods(mods, true);
                 if (vk as usize) < 256 {
                     KEY_STATE[vk as usize].store(0x80, Ordering::Release);
                 }
-                send_sync(h, WM_NCACTIVATE, 1, LPARAM(0));
-                send_sync(h, WM_ACTIVATE, 1, LPARAM(0));
-                send_sync(h, WM_SETFOCUS, 0, LPARAM(0));
+                fake_activate(h);
                 push_raw_key(vk, false);
                 send_sync(h, WM_KEYDOWN, vk as usize, key_lparam(extended, false));
                 if let Some(t) = text {
@@ -763,54 +1154,143 @@ fn write_line(pipe: HANDLE, line: &str) -> bool {
     unsafe { WriteFile(pipe, Some(&data), Some(&mut written), None).is_ok() }
 }
 
-unsafe extern "system" fn worker(_: *mut core::ffi::c_void) -> u32 {
-    let _ = std::panic::catch_unwind(|| {
-        unsafe { install_hooks() };
-        let pid = unsafe { GetCurrentProcessId() };
-        let pipe_name = format!(r"\\.\pipe\cua-vfocus-{pid}");
-        if let Some(pipe) = create_user_pipe(&pipe_name) {
-            let connected = unsafe { ConnectNamedPipe(pipe, None) };
-            let ok_conn = connected.is_ok()
-                || connected.err().is_some_and(|e| e.code() == windows::Win32::Foundation::ERROR_PIPE_CONNECTED.to_hresult());
-            if ok_conn {
-                let mut acc = Vec::new();
-                let mut chunk = [0u8; 4096];
-                'outer: loop {
-                    let mut n = 0u32;
-                    if unsafe { ReadFile(pipe, Some(&mut chunk), Some(&mut n), None) }.is_err() || n == 0 {
-                        break;
-                    }
-                    acc.extend_from_slice(&chunk[..n as usize]);
-                    while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
-                        let line = String::from_utf8_lossy(&acc[..pos]).trim().to_string();
-                        acc.drain(..=pos);
-                        if line.is_empty() {
-                            continue;
-                        }
-                        match serde_json::from_str::<Cmd>(&line) {
-                            Ok(cmd) => {
-                                let (should_detach, res) = handle_cmd(cmd);
-                                let resp = match res {
-                                    Ok(()) => r#"{"ok":true}"#.to_string(),
-                                    Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
-                                };
-                                let _ = write_line(pipe, &resp);
-                                if should_detach {
-                                    break 'outer;
-                                }
-                            }
-                            Err(e) => {
-                                let _ = write_line(pipe, &serde_json::json!({"ok": false, "error": e.to_string()}).to_string());
-                            }
-                        }
-                    }
-                }
-                unsafe { let _ = DisconnectNamedPipe(pipe); }
-            }
-            unsafe { let _ = CloseHandle(pipe); }
+/// Runs one command line and writes its reply; true when the client detached.
+fn answer(pipe: HANDLE, line: &str) -> bool {
+    let (detach, res) = match serde_json::from_str::<Cmd>(line) {
+        Ok(cmd) => handle_cmd(cmd),
+        Err(e) => (false, Err(e.to_string())),
+    };
+    let reply = match res {
+        Ok(()) => r#"{"ok":true}"#.to_string(),
+        Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
+    };
+    let _ = write_line(pipe, &reply);
+    detach
+}
+
+/// Answers the client's commands until it detaches or goes away.
+fn serve(pipe: HANDLE) {
+    let mut acc = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let mut n = 0u32;
+        if unsafe { ReadFile(pipe, Some(&mut chunk), Some(&mut n), None) }.is_err() || n == 0 {
+            return;
         }
-        unsafe { uninstall_hooks() };
-    });
+        acc.extend_from_slice(&chunk[..n as usize]);
+        while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
+            let line = String::from_utf8_lossy(&acc[..pos]).trim().to_string();
+            acc.drain(..=pos);
+            if !line.is_empty() && answer(pipe, &line) {
+                // DisconnectNamedPipe drops unread bytes: let the client read the reply first.
+                unsafe { let _ = FlushFileBuffers(pipe); }
+                return;
+            }
+        }
+    }
+}
+
+fn pipe_name(pid: u32) -> String {
+    format!(r"\\.\pipe\cua-vfocus-{pid}")
+}
+
+/// The server end of one pipe instance; dropping it, even in a panic, frees the name for the next.
+struct ServerPipe(HANDLE);
+
+impl ServerPipe {
+    fn create(name: &str) -> Option<Self> {
+        create_user_pipe(name).map(Self)
+    }
+
+    /// Blocks without CPU until a client opens the pipe.
+    fn accept(&self) -> bool {
+        let connected = unsafe { ConnectNamedPipe(self.0, None) };
+        connected.is_ok() || connected.err().is_some_and(|e| e.code() == ERROR_PIPE_CONNECTED.to_hresult())
+    }
+}
+
+impl Drop for ServerPipe {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DisconnectNamedPipe(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// How one round of the worker ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Round {
+    /// A client connected and left, detached or gone.
+    Served,
+    /// The pipe could not be created or connected, or the round panicked.
+    Failed,
+}
+
+/// What the worker does after a round.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Next {
+    Unload,
+    /// Serve the next client after this pause.
+    Wait(Duration),
+}
+
+const RETRY_FIRST: Duration = Duration::from_millis(50);
+const RETRY_MAX: Duration = Duration::from_secs(5);
+
+/// Unloads once nothing can jump into the DLL; otherwise stays resident for the next client,
+/// backing off while the pipe keeps failing.
+fn next_round(round: Round, failures: u32, may_unload: bool) -> (Next, u32) {
+    if may_unload {
+        return (Next::Unload, 0);
+    }
+    match round {
+        Round::Served => (Next::Wait(Duration::ZERO), 0),
+        Round::Failed => {
+            let failures = failures.saturating_add(1);
+            let pause = RETRY_FIRST.saturating_mul(1 << (failures - 1).min(16)).min(RETRY_MAX);
+            (Next::Wait(pause), failures)
+        }
+    }
+}
+
+/// One client on a fresh pipe instance, from connect to disconnect.
+fn serve_round(name: &str, session: impl FnOnce(HANDLE)) -> Round {
+    let Some(pipe) = ServerPipe::create(name) else {
+        return Round::Failed;
+    };
+    if !pipe.accept() {
+        return Round::Failed;
+    }
+    session(pipe.0);
+    Round::Served
+}
+
+/// Hooks live only while a client is connected, so a resident DLL leaves the app unpatched.
+fn session(pipe: HANDLE) {
+    unsafe { install_hooks() };
+    serve(pipe);
+}
+
+/// Serves clients one after another; returns once the DLL may unload.
+fn serve_until_unloadable(name: &str) {
+    let mut failures = 0;
+    loop {
+        let round = std::panic::catch_unwind(|| serve_round(name, session)).unwrap_or(Round::Failed);
+        // Every round ends as a detach does, so the next client finds a clean process.
+        let _ = std::panic::catch_unwind(|| unsafe { uninstall_hooks() });
+        let (next, f) = next_round(round, failures, may_unload());
+        failures = f;
+        match next {
+            Next::Unload => return,
+            Next::Wait(pause) => std::thread::sleep(pause),
+        }
+    }
+}
+
+/// The DLL's single thread: LoadLibraryW of a resident DLL runs no DllMain, so it never exits while pinned.
+unsafe extern "system" fn worker(_: *mut core::ffi::c_void) -> u32 {
+    serve_until_unloadable(&pipe_name(unsafe { GetCurrentProcessId() }));
     let hmod = HMODULE(SELF_MODULE.load(Ordering::Acquire) as *mut core::ffi::c_void);
     unsafe { FreeLibraryAndExitThread(hmod, 0) }
 }
@@ -827,4 +1307,228 @@ pub extern "system" fn DllMain(hmod: HMODULE, reason: u32, _reserved: *mut core:
         }
     }
     BOOL(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unpack(v: u32) -> (i16, i16) {
+        ((v & 0xFFFF) as u16 as i16, (v >> 16) as u16 as i16)
+    }
+
+    #[test]
+    fn pack_point_matches_makelong_with_signed_words() {
+        assert_eq!(pack_point(10, 20), 0x0014_000A);
+        assert_eq!(unpack(pack_point(-5, 10)), (-5, 10));
+        assert_eq!(unpack(pack_point(100, -1)), (100, -1));
+        assert_eq!(unpack(pack_point(-32768, 32767)), (-32768, 32767));
+        assert_eq!(make_lparam(-5, 10).0, pack_point(-5, 10) as isize);
+    }
+
+    /// A window of the target's own process (its dialog, popup or child control).
+    const OURS: isize = 0x0D1A;
+    /// A window of another process.
+    const THEIRS: isize = 0x0F0E;
+
+    struct Fake {
+        foreground: isize,
+        own_call: bool,
+    }
+
+    impl Surroundings for Fake {
+        fn is_ours(&self, hwnd: isize) -> bool {
+            hwnd == OURS
+        }
+        fn foreground_is_ours(&self) -> bool {
+            self.is_ours(self.foreground)
+        }
+        fn in_own_call(&self) -> bool {
+            self.own_call
+        }
+    }
+
+    /// The vfocus case: the user works in another app while the target sits behind it.
+    const BACKGROUND: Fake = Fake { foreground: THEIRS, own_call: false };
+
+    /// Every loss message, naming `taker` as the window that takes over where the message can.
+    fn losses(taker: isize) -> [(&'static str, u32, usize, isize); 5] {
+        [
+            ("WM_ACTIVATE(WA_INACTIVE)", WM_ACTIVATE, WA_INACTIVE as usize, taker),
+            ("WM_NCACTIVATE(FALSE)", WM_NCACTIVATE, 0, taker),
+            ("WM_KILLFOCUS", WM_KILLFOCUS, taker as usize, 0),
+            ("WM_CAPTURECHANGED", WM_CAPTURECHANGED, 0, taker),
+            ("WM_CANCELMODE", WM_CANCELMODE, 0, 0),
+        ]
+    }
+
+    #[test]
+    fn losses_to_another_process_or_to_nobody_are_swallowed() {
+        for taker in [THEIRS, 0] {
+            for (name, msg, wp, lp) in losses(taker) {
+                assert!(swallows(msg, wp, lp, &BACKGROUND), "{name} to {taker:#x}");
+            }
+        }
+        assert!(swallows(WM_ACTIVATE, 0x0001_0000, THEIRS, &BACKGROUND), "WA_INACTIVE while minimized");
+    }
+
+    #[test]
+    fn own_dialog_activation_focus_moves_and_capture_moves_reach_the_app() {
+        for (name, msg, wp, lp) in losses(OURS) {
+            assert_eq!(swallows(msg, wp, lp, &BACKGROUND), msg == WM_CANCELMODE, "{name} to our own window");
+        }
+    }
+
+    #[test]
+    fn nothing_is_swallowed_while_this_process_is_in_front() {
+        let front = Fake { foreground: OURS, own_call: false };
+        for taker in [THEIRS, 0] {
+            for (name, msg, wp, lp) in losses(taker) {
+                assert!(!swallows(msg, wp, lp, &front), "{name} to {taker:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_apps_own_enable_window_and_release_capture_reach_the_app() {
+        // EnableWindow(FALSE) sends these three naming nobody; ReleaseCapture the second.
+        let own = Fake { foreground: THEIRS, own_call: true };
+        assert!(!swallows(WM_CANCELMODE, 0, 0, &own));
+        assert!(!swallows(WM_CAPTURECHANGED, 0, 0, &own));
+        assert!(!swallows(WM_KILLFOCUS, 0, 0, &own));
+    }
+
+    #[test]
+    fn own_call_marks_the_process_only_while_the_call_runs() {
+        assert!(!Live.in_own_call());
+        assert!(own_call(|| Live.in_own_call()));
+        assert!(!Live.in_own_call());
+    }
+
+    #[test]
+    fn gains_and_the_dlls_own_capture_loss_pass() {
+        let passing = [
+            (WM_ACTIVATE, WA_ACTIVE as usize, THEIRS),
+            (WM_ACTIVATE, WA_CLICKACTIVE as usize, THEIRS),
+            (WM_NCACTIVATE, 1, THEIRS),
+            (WM_CAPTURECHANGED, VIRTUAL_CC_MARK, THEIRS),
+            (WM_SETFOCUS, THEIRS as usize, 0),
+            (WM_LBUTTONUP, 0, 0),
+            (WM_NCDESTROY, 0, 0),
+        ];
+        for (msg, wp, lp) in passing {
+            assert!(!swallows(msg, wp, lp, &BACKGROUND), "{msg:#x}");
+        }
+    }
+
+    /// Answers nothing: ordinary traffic to the target must not cost a Win32 lookup.
+    struct Mute;
+
+    impl Surroundings for Mute {
+        fn is_ours(&self, _: isize) -> bool {
+            panic!("asked whose window it is")
+        }
+        fn foreground_is_ours(&self) -> bool {
+            panic!("asked for the foreground")
+        }
+        fn in_own_call(&self) -> bool {
+            panic!("asked for an own call")
+        }
+    }
+
+    #[test]
+    fn ordinary_messages_ask_nothing() {
+        for msg in [WM_MOUSEMOVE, WM_PAINT, WM_SETFOCUS, WM_KEYDOWN, WM_TIMER] {
+            assert!(!swallows(msg, 0, 0, &Mute));
+        }
+    }
+
+    #[test]
+    fn a_resident_worker_waits_for_the_next_client_and_unloads_once_it_may() {
+        assert_eq!(next_round(Round::Served, 0, true), (Next::Unload, 0));
+        assert_eq!(next_round(Round::Failed, 3, true), (Next::Unload, 0), "a pipe that never came up unloads as before");
+        assert_eq!(next_round(Round::Served, 4, false), (Next::Wait(Duration::ZERO), 0), "straight back to ConnectNamedPipe");
+    }
+
+    #[test]
+    fn a_failing_pipe_backs_off_so_the_worker_never_spins() {
+        let mut failures = 0;
+        let mut pauses = Vec::new();
+        for _ in 0..12 {
+            let (next, f) = next_round(Round::Failed, failures, false);
+            failures = f;
+            let Next::Wait(pause) = next else { panic!("unloaded while pinned") };
+            pauses.push(pause.as_millis());
+        }
+        assert_eq!(pauses[..4], [50, 100, 200, 400]);
+        assert!(pauses.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(*pauses.last().unwrap(), 5_000);
+        assert_eq!(next_round(Round::Served, failures, false).1, 0, "a served client resets the backoff");
+    }
+
+    fn open_client(name: &str) -> std::fs::File {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match std::fs::OpenOptions::new().read(true).write(true).open(name) {
+                Ok(f) => return f,
+                Err(_) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+                Err(e) => panic!("open {name}: {e}"),
+            }
+        }
+    }
+
+    fn ask(pipe: &mut std::fs::File, line: &str) -> String {
+        use std::io::{Read, Write};
+        pipe.write_all(format!("{line}\n").as_bytes()).unwrap();
+        let mut reply = Vec::new();
+        let mut byte = [0u8; 1];
+        while reply.last() != Some(&b'\n') {
+            pipe.read_exact(&mut byte).unwrap();
+            reply.push(byte[0]);
+        }
+        String::from_utf8(reply).unwrap().trim().to_string()
+    }
+
+    #[test]
+    fn the_worker_serves_a_new_client_after_the_last_one_detached() {
+        const OK: &str = r#"{"ok":true}"#;
+        let name = format!(r"\\.\pipe\cua-vfocus-test-{}", std::process::id());
+        let server = {
+            let name = name.clone();
+            std::thread::spawn(move || [serve_round(&name, serve), serve_round(&name, serve)])
+        };
+        let mut first = open_client(&name);
+        assert_eq!(ask(&mut first, r#"{"cmd":"ping"}"#), OK);
+        let bad: serde_json::Value = serde_json::from_str(&ask(&mut first, "nonsense")).unwrap();
+        assert_eq!(bad["ok"], false, "bad lines get an error reply");
+        assert_eq!(ask(&mut first, r#"{"cmd":"detach"}"#), OK);
+        // The old client still holds its end, as a slow cua-mcp would.
+        let t = std::time::Instant::now();
+        let mut second = open_client(&name);
+        assert!(t.elapsed() < Duration::from_secs(1), "re-attach took {:?}", t.elapsed());
+        assert_eq!(ask(&mut second, r#"{"cmd":"ping"}"#), OK);
+        assert_eq!(ask(&mut second, r#"{"cmd":"detach"}"#), OK);
+        assert_eq!(server.join().unwrap(), [Round::Served, Round::Served]);
+        drop(first);
+    }
+
+    #[test]
+    fn capture_loser_follows_set_and_release_capture() {
+        assert_eq!(capture_loser(0, 0xA), None, "first capture");
+        assert_eq!(capture_loser(0xA, 0xA), None, "same window again");
+        assert_eq!(capture_loser(0xA, 0xB), Some(0xA), "another window takes it");
+        assert_eq!(capture_loser(0xA, 0), Some(0xA), "release");
+        assert_eq!(capture_loser(0, 0), None, "release without capture");
+    }
+
+    #[test]
+    fn every_hooked_user32_api_has_a_hook() {
+        for (name, _) in &USER32_HOOKED {
+            assert!(hook_addr_for(name).is_some(), "{name} has no hook");
+        }
+        for name in ["GetMessagePos", "SetCapture", "GetCapture", "ReleaseCapture", "GetCursorPos", "EnableWindow"] {
+            assert!(USER32_HOOKED.iter().any(|(n, _)| *n == name), "{name} is not hooked");
+        }
+        assert_eq!(hook_addr_for("GetProcAddress"), None);
+    }
 }

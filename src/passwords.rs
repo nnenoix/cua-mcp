@@ -1,14 +1,21 @@
-//! Password generator and plaintext host-indexed store (`%LOCALAPPDATA%\cua-mcp\passwords.json`).
+//! Password generator and DPAPI-encrypted host-indexed store (`%LOCALAPPDATA%\cua-mcp\passwords.json`).
 //! Used by `act` `type` steps with `key="gen_password"` / `key="saved_password"` on user-allowed sites.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
-use windows::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
+use windows::Win32::Foundation::{HLOCAL, LocalFree};
+use windows::Win32::Security::Cryptography::{
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+};
+use windows::core::PCWSTR;
 
 pub const DEFAULT_PASSWORD_LEN: usize = 20;
+const DPAPI_PREFIX: &str = "CUA_DPAPI_V1:";
+const MAX_PREV_PASSWORDS: usize = 5;
 
 const LOWER: &[u8] = b"abcdefghijkmnopqrstuvwxyz";
 const UPPER: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -19,6 +26,8 @@ const ALL: &[u8] = b"abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub password: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub previous_passwords: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -74,12 +83,55 @@ pub fn generate_password(len: usize) -> Result<String, String> {
     String::from_utf8(out).map_err(|e| format!("utf8 password: {e}"))
 }
 
-pub fn list_entries(dir: &Path) -> BTreeMap<String, Entry> {
+fn dpapi_protect(plain: &[u8]) -> Result<Vec<u8>, String> {
+    let input = CRYPT_INTEGER_BLOB { cbData: plain.len() as u32, pbData: plain.as_ptr() as *mut u8 };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptProtectData(&input, PCWSTR::null(), None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+            .map_err(|e| format!("CryptProtectData failed: {e}"))?;
+        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
+        Ok(slice)
+    }
+}
+
+fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
+    let input = CRYPT_INTEGER_BLOB { cbData: cipher.len() as u32, pbData: cipher.as_ptr() as *mut u8 };
+    let mut output = CRYPT_INTEGER_BLOB::default();
+    unsafe {
+        CryptUnprotectData(&input, None, None, None, None, CRYPTPROTECT_UI_FORBIDDEN, &mut output)
+            .map_err(|e| format!("CryptUnprotectData failed: {e}"))?;
+        let slice = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
+        let _ = LocalFree(Some(HLOCAL(output.pbData.cast())));
+        Ok(slice)
+    }
+}
+
+fn load_entries_checked(dir: &Path) -> Result<BTreeMap<String, Entry>, String> {
     let path = file_path(dir);
-    std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<BTreeMap<String, Entry>>(&s).ok())
-        .unwrap_or_default()
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let json_text = if let Some(b64) = trimmed.strip_prefix(DPAPI_PREFIX) {
+        let cipher = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .map_err(|e| format!("decode {}: {e}", path.display()))?;
+        let plain = dpapi_unprotect(&cipher).map_err(|e| format!("decrypt {}: {e}", path.display()))?;
+        String::from_utf8(plain).map_err(|e| format!("utf8 {}: {e}", path.display()))?
+    } else {
+        raw
+    };
+    serde_json::from_str::<BTreeMap<String, Entry>>(&json_text).map_err(|e| format!("parse {}: {e}", path.display()))
+}
+
+pub fn list_entries(dir: &Path) -> BTreeMap<String, Entry> {
+    load_entries_checked(dir).unwrap_or_default()
 }
 
 fn save_entries(dir: &Path, entries: &BTreeMap<String, Entry>) -> Result<PathBuf, String> {
@@ -87,7 +139,9 @@ fn save_entries(dir: &Path, entries: &BTreeMap<String, Entry>) -> Result<PathBuf
     let path = file_path(dir);
     let tmp = dir.join(format!("passwords.json.tmp.{}", std::process::id()));
     let json = serde_json::to_string_pretty(entries).map_err(|e| format!("serialize passwords: {e}"))?;
-    std::fs::write(&tmp, format!("{json}\n")).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    let cipher = dpapi_protect(json.as_bytes())?;
+    let encoded = format!("{DPAPI_PREFIX}{}\n", base64::engine::general_purpose::STANDARD.encode(cipher));
+    std::fs::write(&tmp, encoded).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     if std::fs::rename(&tmp, &path).is_err() {
         std::fs::copy(&tmp, &path).map_err(|e| format!("save {}: {e}", path.display()))?;
         let _ = std::fs::remove_file(&tmp);
@@ -95,19 +149,33 @@ fn save_entries(dir: &Path, entries: &BTreeMap<String, Entry>) -> Result<PathBuf
     Ok(path)
 }
 
-/// Generate a strong password for `host`, save it in `dir/passwords.json`, and return `(password, path)`.
+/// Generate a strong password for `host`, save it encrypted via DPAPI in `dir/passwords.json`, and return `(password, path)`.
 pub fn generate_and_save(dir: &Path, host: &str, url: Option<&str>, login: Option<&str>) -> Result<(String, PathBuf), String> {
     let host = normalize_host(host);
     if host.is_empty() {
         return Err("cannot generate password: page has no host".into());
     }
     let password = generate_password(DEFAULT_PASSWORD_LEN)?;
-    let mut entries = list_entries(dir);
-    let prev_login = entries.get(&host).and_then(|e| e.login.clone());
+    let mut entries = load_entries_checked(dir)?;
+    let (prev_login, mut previous_passwords) = match entries.get(&host) {
+        Some(prev) => {
+            let mut hist = prev.previous_passwords.clone();
+            if !prev.password.is_empty() && hist.last().map(String::as_str) != Some(prev.password.as_str()) {
+                hist.push(prev.password.clone());
+                if hist.len() > MAX_PREV_PASSWORDS {
+                    let drop_n = hist.len() - MAX_PREV_PASSWORDS;
+                    hist.drain(0..drop_n);
+                }
+            }
+            (prev.login.clone(), hist)
+        }
+        None => (None, Vec::new()),
+    };
     let clean_login = login.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).or(prev_login);
     let clean_url = url.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-    entries.insert(host, Entry { password: password.clone(), login: clean_login, url: clean_url, updated_at: now });
+    previous_passwords.retain(|p| p != &password);
+    entries.insert(host, Entry { password: password.clone(), previous_passwords, login: clean_login, url: clean_url, updated_at: now });
     let path = save_entries(dir, &entries)?;
     Ok((password, path))
 }
@@ -154,6 +222,20 @@ mod tests {
         assert!(load_saved(&dir, "missing.example").is_err());
         let entries = list_entries(&dir);
         assert_eq!(entries["arena.ai"].login.as_deref(), Some("me@example.com"));
+        // On-disk file must be DPAPI-encrypted (never contain plaintext password).
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(on_disk.starts_with(DPAPI_PREFIX), "expected DPAPI prefix, got {on_disk}");
+        assert!(!on_disk.contains(&pw1), "plaintext password leaked to disk");
+        // Regenerating keeps the previous password in history instead of silently losing it.
+        let (pw1_new, _) = generate_and_save(&dir, "arena.ai", None, None).unwrap();
+        assert_ne!(pw1_new, pw1);
+        let entries = list_entries(&dir);
+        assert_eq!(entries["arena.ai"].password, pw1_new);
+        assert_eq!(entries["arena.ai"].previous_passwords, vec![pw1]);
+        // Corrupt/unreadable file must fail instead of being silently wiped on next generate.
+        std::fs::write(&path, "CUA_DPAPI_V1:not-valid-base64!!!").unwrap();
+        assert!(generate_and_save(&dir, "new.example", None, None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "CUA_DPAPI_V1:not-valid-base64!!!");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -84,14 +84,17 @@ pub fn detect() -> i32 {
             format!("helpers {helpers:?}, helper VRAM {vram:?} B, master VRAM {:?} B", gpumem::usage(master, "Dedicated Usage")),
         );
     }
+    println!("    device: {}", device_of(helpers.first().copied(), &t));
+    println!("    first call (helper start, model load, first inference): {} ms, model {:?} ms", first.as_millis(), model_ms(&t));
 
-    let (p50, p95, busy) = series(&c, &id, master);
+    let cached = series(&c, &id, master, 30, false);
+    let fresh = series(&c, &id, master, 30, true);
     r.check(
-        &format!("detect p95 measured, {want} ({})", if real { "your model" } else { "the stand-in model" }),
-        p95 < 5_000.0,
-        format!("p50 {p50} ms, p95 {p95} ms (n=30); the first call, with the load, {} ms", first.as_millis()),
+        &format!("detect p95 measured uncached, {want} ({})", if real { "your model" } else { "the stand-in model" }),
+        fresh.p95 < 5_000.0 && fresh.cached == 0 && fresh.model.len() == 30,
+        format!("{}; cached: {}", fresh.line(), cached.line()),
     );
-    r.check("detect: at most 2 working threads in each cua-mcp process", busy.over == 0, format!("{busy:?}"));
+    r.check("detect: at most 2 working threads in each cua-mcp process", fresh.busy.over == 0, format!("{:?}", fresh.busy));
 
     // Idle: the helper leaves and takes its VRAM along.
     let deadline = Instant::now() + Duration::from_secs(IDLE_SECS + 15);
@@ -102,8 +105,13 @@ pub fn detect() -> i32 {
     r.check(&format!("idle: the detector helper exits {IDLE_SECS} s after the last request"), left.is_empty(), format!("left {left:?}"));
     let idle = gpumem::usage(master, "Dedicated Usage");
     r.check("idle: 0 dedicated VRAM in the master", idle == Some(0), format!("{idle:?} B"));
-    let (e, t) = c.call("vision", json!({"target_id": id, "mode": "detect"})).unwrap_or_else(|e| (true, e));
-    r.check("after the unload a request loads the model again", !e && t.contains(" detect in "), t.lines().next().unwrap_or(""));
+    let t0 = Instant::now();
+    let (e, t) = c.call("vision", json!({"target_id": id, "mode": "detect", "region": "40,0,9999,9999"})).unwrap_or_else(|e| (true, e));
+    r.check(
+        "after the unload a request loads the model again",
+        !e && t.contains(" detect in ") && model_ms(&t).is_some(),
+        format!("{} ms; {}", t0.elapsed().as_millis(), t.lines().next().unwrap_or("")),
+    );
 
     let _ = c.call("target", json!({"action": "close", "target_id": id}));
     c.close();
@@ -121,33 +129,85 @@ pub fn detect() -> i32 {
     let c = tg.client(Elicit::Accept).expect("client");
     let (_, t) = c.call("target", json!({"action": "launch", "app": "fx-canvas", "isolate": "none"})).unwrap_or_else(|e| (true, e));
     let id = first_token(&t);
+    let t0 = Instant::now();
     let (e, t) = c.call("vision", json!({"target_id": id, "mode": "detect"})).unwrap_or_else(|e| (true, e));
-    r.check("with a game running, detect runs on the CPU", !e && t.contains("on the CPU"), t.lines().next().unwrap_or(""));
+    r.check("with a game running, detect runs on the CPU", !e && t.contains("on the CPU"), format!("{} ms; {}", t0.elapsed().as_millis(), t.lines().next().unwrap_or("")));
     let master = status(&c)["pid"].as_u64().unwrap_or(0) as u32;
-    let (p50, p95, busy) = series(&c, &id, master);
-    r.check("on the CPU: at most 2 working threads in each cua-mcp process", busy.over == 0, format!("p50 {p50} ms, p95 {p95} ms (n=30); {busy:?}"));
+    let fresh = series(&c, &id, master, 10, true);
+    r.check("on the CPU: at most 2 working threads in each cua-mcp process", fresh.busy.over == 0, format!("uncached {}; {:?}", fresh.line(), fresh.busy));
     let _ = c.call("target", json!({"action": "close", "target_id": id}));
     c.close();
     kill_pid(master);
     r.finish()
 }
 
-/// 30 detect calls: p50 and p95 in ms, and the working threads of the master and its helper.
-fn series(c: &cua_mcp::client::Client, id: &str, master: u32) -> (f64, f64, super::audit::Busy) {
+/// A run of detect calls: the master's p50/p95 for the call, the model's own times (answers
+/// computed, not cached), how many came from the frame cache, the working threads.
+struct Series {
+    p50: f64,
+    p95: f64,
+    model: Vec<f64>,
+    cached: usize,
+    busy: super::audit::Busy,
+}
+
+impl Series {
+    fn line(&self) -> String {
+        let mut m = self.model.clone();
+        m.sort_by(f64::total_cmp);
+        let pct = |p: f64| m[((m.len() as f64 - 1.0) * p).round() as usize];
+        let model = if m.is_empty() { "no model run".to_string() } else { format!("model p50 {} ms, p95 {} ms", pct(0.5), pct(0.95)) };
+        format!("call p50 {} ms, p95 {} ms; {model} (n={}, {} cached)", self.p50, self.p95, self.model.len() + self.cached, self.cached)
+    }
+}
+
+/// `n` detect calls; `moving` shifts the region 1 px right each call, so each is computed anew.
+fn series(c: &cua_mcp::client::Client, id: &str, master: u32, n: u32, moving: bool) -> Series {
     let mut pids = vec![master];
     pids.extend(helpers_of(master));
     let pids = Mutex::new(pids);
     let stop = AtomicBool::new(false);
+    let (mut model, mut cached) = (Vec::new(), 0);
     let _ = stats(c, true);
     let busy = std::thread::scope(|s| {
         let sampler = s.spawn(|| super::audit::sample_busy(&pids, &stop));
-        for _ in 0..30 {
-            let _ = c.call("vision", json!({"target_id": id, "mode": "detect"}));
+        for i in 0..n {
+            let region = format!("{},0,9999,9999", if moving { 1 + i } else { 0 });
+            let (_, t) = c.call("vision", json!({"target_id": id, "mode": "detect", "region": region})).unwrap_or_default();
+            cached += usize::from(t.contains(", cached)"));
+            model.extend(model_ms(&t));
         }
         stop.store(true, Ordering::SeqCst);
         sampler.join().unwrap_or_default()
     });
     let s = stats(c, true);
     let ms = |f: &str| s["vision.detect"][f].as_f64().unwrap_or(f64::MAX);
-    (ms("p50_ms"), ms("p95_ms"), busy)
+    Series { p50: ms("p50_ms"), p95: ms("p95_ms"), model, cached, busy }
+}
+
+/// The model's own time in a computed detect answer: "(3 found, 41 ms, model 12 ms on the GPU)".
+fn model_ms(t: &str) -> Option<f64> {
+    t.split_once(", model ")?.1.split_once(" ms on the ")?.0.parse().ok()
+}
+
+/// Where the helper ran the model: the device the answer names and the adapter its VRAM is on.
+fn device_of(helper: Option<u32>, answer: &str) -> String {
+    let named = answer.split_once(" ms on the ").map_or("?", |(_, d)| d.split(')').next().unwrap_or("?"));
+    let adapters = helper.and_then(|p| gpumem::by_adapter(p, "Dedicated Usage")).unwrap_or_default();
+    let on: Vec<String> = adapters
+        .iter()
+        .filter(|(_, b)| *b > 0)
+        .map(|(luid, b)| format!("{} ({luid}): {} MB VRAM", gpumem::adapter_name(luid).unwrap_or_else(|| "unknown adapter".into()), b >> 20))
+        .collect();
+    format!("{named}; helper {helper:?} holds {}", if on.is_empty() { "no VRAM on any adapter".to_string() } else { on.join(", ") })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_model_time_is_read_only_from_computed_answers() {
+        let computed = "w1 rev 3 detect in 1,0 599x400 of 600x400 (2 found, 41 ms, model 12 ms on the GPU). Each: ...";
+        assert_eq!(super::model_ms(computed), Some(12.0));
+        assert_eq!(super::model_ms("w1 rev 3 detect in 0,0 600x400 of 600x400 (2 found, 0 ms, cached). Each: ..."), None);
+    }
 }

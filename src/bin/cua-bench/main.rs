@@ -1269,6 +1269,8 @@ fn agentrpc() -> i32 {
     println!("--- isolate ->\n{t}");
     let sid = first_token(&t);
     r.check("isolate starts the agent and the app, first list", !e && sid.starts_with('s') && t.contains("btn \"Add\""), format!("{} in {} ms", t.lines().next().unwrap_or(""), t0.elapsed().as_millis()));
+    let mut book = Book::default();
+    book.absorb(&t);
     let st = status(&c);
     let agent_pid = st["agent"]["pid"].as_u64().unwrap_or(0) as u32;
     r.check("status shows the agent (test mode: no real input)", agent_pid != 0 && st["agent"]["real_input"] == false, format!("{}", st["agent"]));
@@ -1284,8 +1286,25 @@ fn agentrpc() -> i32 {
         .unwrap();
     println!("--- act ->\n{t}");
     r.check("6 steps through the agent", !e, t.lines().next().unwrap_or(""));
+    // Steps by id run inside the agent in one round trip (run_batch); the step with an expect after them does not.
+    let (add, agree) = (book.find("btn", "Add").unwrap_or(0), book.find("check", "Agree to terms").unwrap_or(0));
+    let t1 = Instant::now();
+    let (e, t) = c
+        .call("act", json!({"target_id": sid, "steps": [
+            {"op": "click", "id": add},
+            {"op": "click", "id": add},
+            {"op": "click", "id": agree},
+            {"op": "click", "id": add, "expect": "text:Count: 5"}
+        ]}))
+        .unwrap();
+    println!("--- act by ids ->\n{t}");
+    r.check(
+        "3 steps by id in one agent batch, then one with an expect",
+        !e && t.starts_with("done 4/4") && t.contains("check \"Agree to terms\"\n"),
+        format!("{} in {} ms", t.lines().next().unwrap_or(""), t1.elapsed().as_millis()),
+    );
     let (e, t) = c.call("vision", json!({"target_id": sid, "mode": "ocr"})).unwrap();
-    r.check("vision through the agent (frame as PNG over the pipe)", !e && t.contains("Submitted"), crate_clip(&t));
+    r.check("vision through the agent (raw frame over the pipe)", !e && t.contains("Submitted"), crate_clip(&t));
     let (_, t) = c.call("target", json!({"action": "list"})).unwrap();
     r.check("target list includes the session target", t.lines().any(|l| l.starts_with(&sid)), crate_clip(&t));
     let _ = stats(&c, true);
@@ -1295,6 +1314,15 @@ fn agentrpc() -> i32 {
     let s = stats(&c, true);
     let p95 = s["observe"]["p95_ms"].as_f64().unwrap_or(f64::MAX);
     r.check("observe through the agent <= 30 ms p95", p95 <= 30.0, format!("p50 {} ms, p95 {p95} ms (n=50)", s["observe"]["p50_ms"]));
+    // A 64 px crop of a 1600x1000 window: the time is the agent's capture and the frame's way over the pipe.
+    let (e, _) = c.call("target", json!({"action": "resize", "target_id": sid, "size": "1600x1000"})).unwrap_or_else(|e| (true, e));
+    // The first frame after the resize waits for the repaint; it names the frame size.
+    let (_, warm) = c.call("vision", json!({"target_id": sid, "mode": "boxes"})).unwrap_or_default();
+    let size = warm.split_once(" of ").and_then(|(_, r)| r.split_whitespace().next()).unwrap_or("?").to_string();
+    // A blank-looking frame of a process younger than 5 s is retried for 1.5 s (capture_window).
+    std::thread::sleep(Duration::from_secs(6).saturating_sub(t0.elapsed()));
+    let frames = vision_series(&c, &[&sid], "crop", (0, 0, 64, 64), 30, true);
+    r.check(&format!("a whole {size} frame through the agent"), !e && frames.n == 30 && frames.last.contains(" crop "), frames.line());
     kill_pid(agent_pid);
     std::thread::sleep(Duration::from_millis(300));
     let t1 = Instant::now();
@@ -1398,6 +1426,42 @@ fn vision_gl() -> i32 {
     r.finish()
 }
 
+/// A series of `vision` calls: the master's own p50/p95 for the mode, and how many answers came
+/// from the frame cache.
+struct Series {
+    p50: f64,
+    p95: f64,
+    n: usize,
+    cached: usize,
+    /// The last answer's text.
+    last: String,
+}
+
+impl Series {
+    fn line(&self) -> String {
+        format!("p50 {} ms, p95 {} ms (n={}, {} cached)", self.p50, self.p95, self.n, self.cached)
+    }
+}
+
+/// `n` rounds of `mode` over each target in region `(x, y, w, h)`; `moving` shifts the region
+/// 1 px right each call, so no answer can come from the cache.
+fn vision_series(c: &Client, ids: &[&str], mode: &str, (x, y, w, h): (u32, u32, u32, u32), n: usize, moving: bool) -> Series {
+    let _ = stats(c, true);
+    let (mut cached, mut last) = (0, String::new());
+    for i in 0..n as u32 {
+        let x = if moving { x + 1 + i } else { x };
+        for id in ids {
+            let (_, t) = c.call("vision", json!({"target_id": id, "mode": mode, "region": format!("{x},{y},{w},{h}")})).unwrap_or_default();
+            cached += usize::from(t.contains(", cached)"));
+            last = t;
+        }
+    }
+    let s = stats(c, true);
+    let key = format!("vision.{mode}");
+    let ms = |f: &str| s[&key][f].as_f64().unwrap_or(f64::MAX);
+    Series { p50: ms("p50_ms"), p95: ms("p95_ms"), n: s[&key]["n"].as_u64().unwrap_or(0) as usize, cached, last }
+}
+
 /// Pixels: capture of parked windows (GDI children, GDI canvas, DirectX), CV boxes, OCR, crops,
 /// pixel clicks, the web path through CDP screenshots, the WGC fallback; no GPU memory at idle.
 fn vision() -> i32 {
@@ -1463,29 +1527,29 @@ fn vision() -> i32 {
     }
     unsafe { std::env::remove_var("CUA_CAPTURE") };
 
-    // Latency series in this build.
-    let _ = stats(&c, true);
-    for _ in 0..50 {
-        let _ = c.call("vision", json!({"target_id": cid, "mode": "boxes"}));
-        let _ = c.call("vision", json!({"target_id": did, "mode": "boxes"}));
-    }
-    for _ in 0..20 {
-        let _ = c.call("vision", json!({"target_id": did, "mode": "ocr"}));
-        let _ = c.call("vision", json!({"target_id": did, "mode": "crop", "region": "0,0,300,150"}));
-    }
-    let s = stats(&c, true);
-    let ms = |k: &str, f: &str| s[k][f].as_f64().unwrap_or(f64::MAX);
+    // Latency series in this build: the same question again (boxes and ocr answer from the frame
+    // cache) and a region 1 px further each call (computed anew). Crops have no answer cache.
+    let whole = (0, 0, 9999, 9999);
+    let boxes_cached = vision_series(&c, &[&cid, &did], "boxes", whole, 50, false);
+    let boxes = vision_series(&c, &[&cid, &did], "boxes", whole, 50, true);
+    let computed = boxes.cached == 0 && boxes.n == 100 && boxes.last.contains(" boxes in ");
+    r.check("vision boxes, uncached (capture + CV) <= 50 ms p95", boxes.p95 <= 50.0 && computed, boxes.line());
+    println!("    boxes cached: {}", boxes_cached.line());
+    let ocr_cached = vision_series(&c, &[&did], "ocr", whole, 20, false);
+    let ocr = vision_series(&c, &[&did], "ocr", whole, 20, true);
+    r.check("vision ocr, uncached: every answer computed anew", ocr.cached == 0 && ocr.n == 20 && ocr.last.contains(" ocr ("), ocr.line());
+    println!("    ocr cached: {}", ocr_cached.line());
+    let crop_same = vision_series(&c, &[&did], "crop", (0, 0, 300, 150), 20, false);
+    let crop = vision_series(&c, &[&did], "crop", (0, 0, 300, 150), 20, true);
+    println!("    crop 300x150 same region: {}; moving region: {}", crop_same.line(), crop.line());
+    // A crop wider than CROP_MAX_SIDE is scaled down before it is encoded.
+    let (e, t) = c.call("target", json!({"action": "resize", "target_id": did, "size": "1700x1000"})).unwrap_or_else(|e| (true, e));
+    let wide_same = vision_series(&c, &[&did], "crop", whole, 10, false);
+    let wide = vision_series(&c, &[&did], "crop", whole, 10, true);
     r.check(
-        "vision boxes (capture + CV) <= 50 ms p95",
-        ms("vision.boxes", "p95_ms") <= 50.0,
-        format!("p50 {} ms, p95 {} ms (n=100)", ms("vision.boxes", "p50_ms"), ms("vision.boxes", "p95_ms")),
-    );
-    println!(
-        "    ocr p50 {} p95 {} ms; crop p50 {} p95 {} ms (n=20 each)",
-        ms("vision.ocr", "p50_ms"),
-        ms("vision.ocr", "p95_ms"),
-        ms("vision.crop", "p50_ms"),
-        ms("vision.crop", "p95_ms")
+        "crop wider than 1280 px is scaled to 1280",
+        !e && wide.last.contains(" -> 1280x"),
+        format!("{}; same region: {}; {}", wide.line(), wide_same.line(), wide.last.lines().next().unwrap_or(t.as_str())),
     );
 
     // Idle: nothing on the GPU, small working set.

@@ -9,6 +9,7 @@ use std::sync::Mutex;
 
 use super::Region;
 use super::cv::{self, BoxPx};
+use super::detect::Detection;
 use super::ocr::{self, Line, Script};
 use crate::engine::Frame;
 
@@ -29,6 +30,7 @@ pub enum Look {
 pub enum Found {
     Boxes(Vec<BoxPx>),
     Lines(Vec<Line>),
+    Detections(Vec<Detection>),
 }
 
 /// Everything a reading depends on: OCR reads the hint only through the engines it picks.
@@ -36,6 +38,7 @@ pub enum Found {
 enum Reading {
     Boxes,
     Text(Vec<Script>),
+    Detect,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,7 +78,7 @@ impl FrameCache {
             Look::Boxes => Reading::Boxes,
             Look::Ocr => Reading::Text(ocr::wanted(hint)),
         };
-        let key = Key { width: frame.width, height: frame.height, pixels: pixel_hash(&frame.bgra, self.point), region: r, reading };
+        let key = Key { width: frame.width, height: frame.height, pixels: region_pixel_hash(frame, r, self.point), region: r, reading };
         if let Some(found) = self.get(id, &key) {
             return Ok((found, true));
         }
@@ -84,6 +87,26 @@ impl FrameCache {
             Look::Ocr => Found::Lines(ocr::recognize(frame, r, hint)?),
         };
         self.put(id, key, found.clone());
+        Ok((found, false))
+    }
+
+    /// Cached object detections for region `r` of target `id`'s frame.
+    pub fn read_detect<F>(&self, id: &str, frame: &Frame, r: Region, compute: F) -> Result<(Vec<Detection>, bool), String>
+    where
+        F: FnOnce() -> Result<Vec<Detection>, String>,
+    {
+        let key = Key {
+            width: frame.width,
+            height: frame.height,
+            pixels: region_pixel_hash(frame, r, self.point),
+            region: r,
+            reading: Reading::Detect,
+        };
+        if let Some(Found::Detections(found)) = self.get(id, &key) {
+            return Ok((found, true));
+        }
+        let found = compute()?;
+        self.put(id, key, Found::Detections(found.clone()));
         Ok((found, false))
     }
 
@@ -142,6 +165,25 @@ fn word(bytes: &[u8]) -> u64 {
     w[..bytes.len()].copy_from_slice(bytes);
     let v = u64::from_le_bytes(w);
     reduce((v & P) + (v >> 61))
+}
+
+fn region_pixel_hash(frame: &Frame, r: Region, point: u64) -> u64 {
+    if r.x == 0 && r.y == 0 && r.w == frame.width && r.h == frame.height {
+        return pixel_hash(&frame.bgra, point);
+    }
+    let stride = (frame.width as usize) * 4;
+    let x0 = (r.x as usize) * 4;
+    let row_bytes = (r.w as usize) * 4;
+    let mut h = 0u64;
+    for y in r.y..r.y.saturating_add(r.h).min(frame.height) {
+        let start = (y as usize) * stride + x0;
+        let end = (start + row_bytes).min(frame.bgra.len());
+        if start < end {
+            let rh = pixel_hash(&frame.bgra[start..end], point);
+            h = reduce(mul_mod(h, point) + rh);
+        }
+    }
+    h
 }
 
 /// The bytes as a polynomial mod P in 8-byte words, at `point`, in four lanes for speed. Frames

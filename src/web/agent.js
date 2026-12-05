@@ -385,6 +385,38 @@
         h = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
       }
     }
+    const tryDismissCookieOverlay = (cover) => {
+      let cur = cover;
+      let box = null;
+      for (let i = 0; cur && i < 10; i++, cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host)) {
+        if (cur === document.body || cur === document.documentElement) break;
+        const idc = ((cur.id || '') + ' ' + (typeof cur.className === 'string' ? cur.className : '') + ' ' + (cur.getAttribute('aria-label') || '') + ' ' + (cur.getAttribute('role') || '')).toLowerCase();
+        const st = getComputedStyle(cur);
+        const floating = st.position === 'fixed' || st.position === 'sticky' || cur.getAttribute('role') === 'dialog' || cur.getAttribute('aria-modal') === 'true';
+        if (floating && /(cookie|consent|gdpr|onetrust|cookiebot|didomi|cmp-|privacy-banner|куки)/.test(idc)) {
+          box = cur;
+          break;
+        }
+      }
+      if (!box) return false;
+      const btns = box.querySelectorAll('button, [role="button"], a[href="#"], input[type="button"]');
+      for (const b of btns) {
+        const br = b.getBoundingClientRect();
+        if (br.width < 12 || br.height < 12) continue;
+        const label = ((b.innerText || b.value || b.getAttribute('aria-label') || '')).trim().toLowerCase();
+        if (/^(accept( all)?|allow( all)?|agree|i agree|got it|ok|reject( all)?|decline|close|принять( все)?|согласен|понятно|закрыть|ок)$/.test(label)) {
+          try { b.click(); return true; } catch (e) { return false; }
+        }
+      }
+      return false;
+    };
+    if (h && tryDismissCookieOverlay(h)) {
+      ({ ox, oy } = frameOffset(el));
+      r = el.getBoundingClientRect();
+      ok = hitPoint(el, r, ox, oy, vw, vh);
+      if (ok) return ok;
+      h = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
+    }
     const d = describe(h);
     return { err: 'covered', by: d.key, byText: d.text, x: r.left + r.width / 2 + ox, y: r.top + r.height / 2 + oy };
   };
@@ -447,10 +479,21 @@
     return text(el);
   };
 
+  // A radio group, fieldset or listbox: the key of its choice labelled like the option (its visible label for a hidden radio).
+  const choiceIn = (el, label) => {
+    const want = clean(label).toLowerCase();
+    if (!want) return null;
+    const cands = Array.from(el.querySelectorAll('input[type=radio],[role=radio],[role=option]'));
+    const name = (c) => nameOf(c, roleOf(c) || 'radio').toLowerCase();
+    const c = cands.find((x) => name(x) === want) || cands.find((x) => String(x.value || '').toLowerCase() === want) || cands.find((x) => name(x).includes(want));
+    if (!c) return null;
+    return key(visibleBox(c) ? c : Array.from(c.labels || []).find((l) => visibleBox(l)) || c);
+  };
+
   const select = (k, label) => {
     const el = find(k);
     if (!el) return 'element is gone';
-    if (el.tagName !== 'SELECT') return 'custom';
+    if (el.tagName !== 'SELECT') { const c = choiceIn(el, label); return c ? 'pick:' + c : 'custom'; }
     const want = clean(label).toLowerCase();
     const opts = Array.from(el.options);
     const o = opts.find((o) => clean(o.textContent).toLowerCase() === want)
@@ -532,6 +575,47 @@
       setTimeout(tick, 20);
     };
     setTimeout(tick, 20);
+  });
+
+  // Resolves once the DOM has not changed for `quiet` ms (`first` ms if it never changed) or at `max` ms.
+  // `throttled`: a hidden tab's timers fire once a second, so idle-priority tasks wake it instead.
+  const waitQuiet = (quiet, max, first = quiet, throttled = false) => new Promise((res) => {
+    const t0 = performance.now(), m0 = muts;
+    let last = muts, lastChange = t0, done = false, queued = false, ticking = false, timer = 0, armed = false, ch = null;
+    const spin = throttled && document.hidden;
+    const onTick = () => { ticking = false; probe(); };
+    const tick = () => {
+      if (window.scheduler && scheduler.postTask) { scheduler.postTask(onTick, { priority: 'background' }); return; }
+      if (!ch) { ch = new MessageChannel(); ch.port1.onmessage = onTick; }
+      ch.port2.postMessage(0);
+    };
+    const fin = (now) => {
+      done = true;
+      obs.disconnect();
+      clearTimeout(timer);
+      if (ch) { ch.port1.onmessage = null; ch.port1.close(); ch.port2.close(); }
+      res({ ms: Math.round(now - t0), changed: last !== m0 });
+    };
+    const probe = () => {
+      queued = false;
+      if (done) return;
+      const now = performance.now();
+      if (muts !== last) { last = muts; lastChange = now; }
+      const quietAt = lastChange + (last === m0 ? first : quiet);
+      if ((now >= quietAt && document.readyState !== 'loading') || now >= t0 + max) { fin(now); return; }
+      if (spin) {
+        if (!ticking) { ticking = true; tick(); }
+      } else if (!armed) {
+        // Quiet but still loading: look again shortly (readyState changes are not mutations).
+        const at = Math.min(now >= quietAt ? now + 50 : quietAt, t0 + max);
+        armed = true;
+        // Timers truncate to whole ms and may fire early; the probe then arms the next one.
+        timer = setTimeout(() => { armed = false; probe(); }, Math.max(1, Math.ceil(at - now)));
+      }
+    };
+    const obs = new MutationObserver(() => { if (!queued) { queued = true; queueMicrotask(probe); } });
+    obs.observe(document, { subtree: true, childList: true, attributes: true, characterData: true });
+    probe();
   });
 
   const cssPath = (el) => {
@@ -1142,7 +1226,7 @@
   window.__cua = {
     snap, point, box, view, focus, setValue, valueNow, select, findOption, check, wait, settle, loc, findLoc, el: find,
     addShadowRoot, actClick, actHover, actDrag, actMouse, actType, actKey, actWheel, exportStorage, layout, captchaState, hudInit, hudMove, hudKey, hudOff,
-    text: () => bodyText().slice(0, 60000), fp: () => location.href + '#' + muts,
+    text: () => bodyText().slice(0, 60000), fp: () => location.href + '#' + muts, waitQuiet,
     selection: () => String(window.getSelection ? window.getSelection() : ''),
   };
   return 'installed';

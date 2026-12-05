@@ -44,6 +44,12 @@ const DENIED_EXES: &[&str] = &[
     "robloxplayerbeta.exe",
     "genshinimpact.exe",
     "starrail.exe",
+    "r5apex.exe",
+    "fortniteclient-win64-shipping.exe",
+    "tslgame.exe",
+    "rainbowsix.exe",
+    "escapefromtarkov.exe",
+    "league of legends.exe",
     // Anti-cheat services & clients
     "vgc.exe",
     "vgtray.exe",
@@ -78,6 +84,7 @@ const DENIED_EXES: &[&str] = &[
 /// Module name substrings indicating an anti-cheat or protected game runtime inside a process.
 const DENIED_MODULE_SUBSTRS: &[&str] = &[
     "easyanticheat",
+    "battleye",
     "bedaisy",
     "vgk",
     "faceit",
@@ -250,12 +257,48 @@ fn inject_dll(pid: u32, dll_path: &Path) -> Result<(), String> {
                 return Err(format!("CreateRemoteThread: {e}"));
             }
         };
-        WaitForSingleObject(th, 5_000);
+        let waited = WaitForSingleObject(th, 5_000);
         let _ = CloseHandle(th);
-        let _ = VirtualFreeEx(proc, mem, 0, MEM_RELEASE);
+        // Only free the remote path buffer if LoadLibraryW actually finished; otherwise leak the
+        // tiny allocation rather than pulling memory out from under a slow remote loader thread.
+        if waited == windows::Win32::Foundation::WAIT_OBJECT_0 {
+            let _ = VirtualFreeEx(proc, mem, 0, MEM_RELEASE);
+        }
         let _ = CloseHandle(proc);
     }
     Ok(())
+}
+
+/// Whether a process's loaded `modules` include the DLL file `file`.
+fn lists_module(modules: &[String], file: &str) -> bool {
+    modules.iter().any(|m| m.eq_ignore_ascii_case(file))
+}
+
+fn dll_resident(pid: u32, dll: &Path) -> Result<bool, String> {
+    let file = dll.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    Ok(lists_module(&loaded_module_names(pid)?, &file))
+}
+
+/// Connects to the DLL's worker, injecting only a DLL that is not loaded yet: a second
+/// LoadLibraryW runs no DllMain and leaves a refcount the worker's one FreeLibrary cannot undo.
+fn open_pipe(pid: u32, dll: &Path) -> Result<File, String> {
+    if let Ok(pipe) = connect_pipe(pid, Duration::from_millis(80)) {
+        return Ok(pipe);
+    }
+    // A second pass covers a worker that unloaded between the residency check and the connect.
+    for _ in 0..2 {
+        if !dll_resident(pid, dll)? {
+            inject_dll(pid, dll)?;
+        }
+        match connect_pipe(pid, Duration::from_secs(3)) {
+            Ok(pipe) => return Ok(pipe),
+            Err(e) if dll_resident(pid, dll)? => {
+                return Err(format!("{e}: cua_vfocus.dll is loaded in pid {pid} but its pipe is busy or not answering"));
+            }
+            Err(_) => {}
+        }
+    }
+    Err(format!("vfocus pipe for pid {pid} never came up"))
 }
 
 fn connect_pipe(pid: u32, timeout: Duration) -> Result<File, String> {
@@ -286,16 +329,39 @@ pub struct VFocusClient {
 
 impl VFocusClient {
     pub fn attach(hwnd: HWND, games: &[String]) -> Result<Self, String> {
+        // Refuse any DLL injection while a protected game or kernel anti-cheat service is running.
+        for (_, running_exe) in win::running_processes() {
+            let low = running_exe.to_ascii_lowercase();
+            if games.iter().any(|g| g.eq_ignore_ascii_case(&low))
+                || matches!(
+                    low.as_str(),
+                    "cs2.exe"
+                        | "dota2.exe"
+                        | "valorant.exe"
+                        | "valorant-win64-shipping.exe"
+                        | "vgc.exe"
+                        | "easyanticheat.exe"
+                        | "easyanticheat_eos.exe"
+                        | "beservice.exe"
+                        | "battleye.exe"
+                        | "faceitclient.exe"
+                        | "faceitservice.exe"
+                        | "eaanticheat.gameservice.exe"
+                        | "sguard64.exe"
+                        | "r5apex.exe"
+                        | "fortniteclient-win64-shipping.exe"
+                        | "tslgame.exe"
+                        | "rainbowsix.exe"
+                        | "escapefromtarkov.exe"
+                        | "league of legends.exe"
+                )
+            {
+                return Err(format!("vfocus refused while game/anti-cheat '{running_exe}' is running"));
+            }
+        }
         let pid = win::content_pid(hwnd);
         let _exe = check_target_allowed(pid, games)?;
-        let dll = find_dll()?;
-        let pipe = match connect_pipe(pid, Duration::from_millis(80)) {
-            Ok(p) => p,
-            Err(_) => {
-                inject_dll(pid, &dll)?;
-                connect_pipe(pid, Duration::from_secs(3))?
-            }
-        };
+        let pipe = open_pipe(pid, &find_dll()?)?;
         let client = Self { pid, hwnd: hwnd.0 as isize, pipe: Mutex::new(Some(pipe)) };
         client.send(json!({"cmd": "ping"}))?;
         Ok(client)
@@ -477,6 +543,15 @@ mod tests {
         }
         assert!(!is_denied_exe("fx-fgonly.exe", &games));
         assert!(!is_denied_exe("notepad++.exe", &games));
+    }
+
+    #[test]
+    fn a_resident_dll_is_found_by_file_name_in_any_case() {
+        let mods: Vec<String> = vec!["ntdll.dll".into(), "CUA_VFOCUS.DLL".into()];
+        assert!(lists_module(&mods, "cua_vfocus.dll"));
+        assert!(!lists_module(&mods, "cua-vfocus.dll"));
+        assert!(!lists_module(&["cua_vfocus.dll.bak".into()], "cua_vfocus.dll"));
+        assert!(!lists_module(&[], "cua_vfocus.dll"));
     }
 
     #[test]

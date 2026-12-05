@@ -14,29 +14,29 @@ pub fn list() -> Value {
     } else {
         json!(["boxes", "ocr", "crop"])
     };
-    let vision_desc = if has_detect {
-        "Pixels, for canvas, games and custom-drawn UI. mode: boxes (UI boxes) | ocr (text lines) | crop (WebP/JPEG image of region, up to 1280px) | detect (ML icon detector). Coordinates are target pixels; click with act x,y. region: \"x,y,w,h\"."
+    let vision_mode_desc = if has_detect {
+        "boxes | ocr | crop (WebP/JPEG <=1280px) | detect (YOLO)"
     } else {
-        "Pixels, for canvas, games, visual checks and custom-drawn UI. mode: boxes (UI boxes) | ocr (text lines) | crop (crisp WebP/JPEG image of region, up to 1280px). Coordinates are target pixels; click with act x,y. region: \"x,y,w,h\"."
+        "boxes | ocr | crop (WebP/JPEG <=1280px)"
     };
     json!([
         {
             "name": "target",
-            "description": "Manage targets: tabs (t1), desktop windows (w2), isolated windows (s3), user browser tabs (u4), local Electron/CEF CDP apps (c5). action: list (filter?) | open_url (url or urls[]; read: true; browser: user) | launch (app, args) | close (target_id or target_ids[]) | isolate (app, args, isolate; or target_id to promote to child) | resize (target_id, size: \"WxH [mobile] [@2x]\" | \"reset\") | user (connect user browser) | attach_cdp (url?: \"127.0.0.1:port\" or auto) | vfocus / vfocus_detach (target_id: opt-in virtual focus on unprotected WinSta0 app) | allow_captcha (enable CAPTCHA clicks for this session only, strictly after explicit user approval in chat).",
+            "description": "Manage targets: t* (agent Chrome), u* (user Chrome), c* (Electron/CEF CDP), w* (desktop windows), s* (isolated apps).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["list", "open_url", "launch", "close", "isolate", "resize", "user", "attach_cdp", "vfocus", "vfocus_detach", "allow_captcha"]},
-                    "target_id": {"type": "string"},
+                    "action": {"type": "string", "enum": ["list", "open_url", "launch", "close", "isolate", "resize", "user", "attach_cdp", "vfocus", "vfocus_detach", "allow_captcha"], "description": "close=own targets; vfocus=opt-in non-game w*; allow_captcha=only after user says yes in chat"},
+                    "target_id": {"type": "string", "description": "t1/u2/c3/w4/s5; with isolate, promotes unmutated desktop target to child"},
                     "target_ids": {"type": "array", "items": {"type": "string"}},
-                    "url": {"type": "string"},
-                    "urls": {"type": "array", "items": {"type": "string"}},
-                    "read": {"type": "boolean"},
-                    "browser": {"type": "string", "enum": ["agent", "user"]},
+                    "url": {"type": "string", "description": "open_url URL, or attach_cdp 127.0.0.1:port (omit=auto)"},
+                    "urls": {"type": "array", "items": {"type": "string"}, "description": "Up to 12 parallel URLs"},
+                    "read": {"type": "boolean", "description": "Return initial observe"},
+                    "browser": {"type": "string", "enum": ["agent", "user"], "description": "user=logged-in Chrome tab; agent=hidden Chrome"},
                     "app": {"type": "string", "description": "exe path, name, or AppUserModelID"},
                     "args": {"type": "string"},
-                    "isolate": {"type": "string", "enum": ["desktop", "child", "none"]},
-                    "size": {"type": "string"},
+                    "isolate": {"type": "string", "enum": ["desktop", "child", "none"], "description": "child=real SendInput/hotkeys/drag/clipboard/UWP/DX; desktop=hidden"},
+                    "size": {"type": "string", "description": "\"WxH [mobile] [@2x]\" or \"reset\""},
                     "filter": {"type": "string"}
                 },
                 "required": ["action"]
@@ -44,43 +44,44 @@ pub fn list() -> Value {
         },
         {
             "name": "observe",
-            "description": "Interactive elements of a target as lines: [id] role \"name\" =value flags. First call lists all visible elements with rev N; later calls return only changes (+added, ~changed, -removed) plus any new page errors. mode: auto | full | all (include offscreen) | text (visible text) | layout (overlap/clipping/occlusion check) | console (errors, warnings, failed HTTP). find: filter by name/value.",
+            "description": "List visible elements as [id] role \"name\" =value flags (rev N); later calls return delta (+/~/-) and errors. Skip right after act.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_id": {"type": "string"},
-                    "mode": {"type": "string", "enum": ["auto", "full", "all", "text", "layout", "console"]},
-                    "find": {"type": "string"}
+                    "mode": {"type": "string", "enum": ["auto", "full", "all", "text", "layout", "console"], "description": "auto (delta) | full | all (+offscreen) | text | layout (clip/overlap) | console (errors/HTTP)"},
+                    "find": {"type": "string", "description": "Filter by name/value"}
                 },
                 "required": ["target_id"]
             }
         },
         {
             "name": "act",
-            "description": "Run steps without stealing focus; returns changes, new text, errors, downloads. Step: op, id/name/x,y (drag dest or pixel-scroll delta: to_id/to_name/to_x,to_y), text, key (click: mods/triple/back/forward; type: keys/clear/gen_password/saved_password/paste_file/drop_file/Enter; key: chords/seqs/key*N, F1-F24, Numpad*, Media*, L/R mods; scroll: Ctrl zoom; clipboard: paste), timeout_ms (or smooth drag ms), expect. ops: click, dblclick, rclick, mclick, hover, drag, mouse_down, mouse_up, type, key, key_down, key_up, scroll, select, navigate (url|back|forward|reload), wait_for, assert, read, clipboard. expect: text:, notext:, url:, title:, exists:<id>, gone:<id>, value:<id>=, changed, pixel_changed, pixel:x,y,w,h.",
+            "description": "Run sequential steps without stealing focus; stops on first error, returns delta, new text, errors, downloads.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_id": {"type": "string"},
-                    "rev": {"type": "integer"},
+                    "rev": {"type": "integer", "description": "Observe rev to guard id steps"},
                     "steps": {
                         "type": "array",
+                        "description": "5-15 steps. Ex: [{\"op\":\"type\",\"name\":\"Email\",\"text\":\"a@b.com\",\"key\":\"clear+Tab\"},{\"op\":\"click\",\"name\":\"Sign in\",\"expect\":\"text:Welcome\"}]",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "op": {"type": "string", "enum": Op::ALL},
-                                "id": {"type": "integer"},
-                                "name": {"type": "string"},
-                                "x": {"type": "number"},
-                                "y": {"type": "number"},
+                                "id": {"type": "integer", "description": "Observe id (valid until re-render)"},
+                                "name": {"type": "string", "description": "Label resolved at step time (waits 2s; survives screens)"},
+                                "x": {"type": "number", "description": "Client px X or wheel dx"},
+                                "y": {"type": "number", "description": "Client px Y or wheel dy (>0 down)"},
                                 "to_id": {"type": "integer"},
                                 "to_name": {"type": "string"},
-                                "to_x": {"type": "number"},
-                                "to_y": {"type": "number"},
-                                "text": {"type": "string"},
-                                "key": {"type": "string"},
-                                "timeout_ms": {"type": "integer"},
-                                "expect": {"type": "string"}
+                                "to_x": {"type": "number", "description": "Drag dest X or scroll dx"},
+                                "to_y": {"type": "number", "description": "Drag dest Y or scroll dy"},
+                                "text": {"type": "string", "description": "Type text, select option, file path, navigate URL|back|forward|reload, or read label"},
+                                "key": {"type": "string", "description": "key: chords/seqs/key*N (Ctrl+S, Down*5, F1-F24, Numpad*); type: clear|keys|gen_password|saved_password|paste_file|drop_file|Enter; click: mods|triple|back|forward; scroll: Ctrl; clipboard: paste"},
+                                "timeout_ms": {"type": "integer", "description": "Wait ms (or smooth drag ms)"},
+                                "expect": {"type": "string", "description": "text:, notext:, url:, title:, exists:<id>, gone:<id>, value:<id>=, changed, pixel_changed, pixel:x,y,w,h"}
                             },
                             "required": ["op"]
                         }
@@ -91,30 +92,30 @@ pub fn list() -> Value {
         },
         {
             "name": "vision",
-            "description": vision_desc,
+            "description": "Pixels for canvas, games, custom UI and visual checks (target px for act x,y).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_id": {"type": "string"},
-                    "mode": {"type": "string", "enum": vision_modes},
-                    "region": {"type": "string"}
+                    "mode": {"type": "string", "enum": vision_modes, "description": vision_mode_desc},
+                    "region": {"type": "string", "description": "\"x,y,w,h\""}
                 },
                 "required": ["target_id", "mode"]
             }
         },
         {
             "name": "net",
-            "description": "Network & downloads of a browser tab. action: list (recent requests, filter?) | get (body of request n) | fetch (url, method, body, headers JSON; uses tab cookies) | downloads (list downloaded files). Only allowlisted domains; non-GET needs user confirmation.",
+            "description": "Tab network & downloads (allowlisted; non-GET confirms). Prefer fetch over pagination.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_id": {"type": "string"},
-                    "action": {"type": "string", "enum": ["list", "get", "fetch", "downloads"]},
-                    "n": {"type": "integer"},
+                    "action": {"type": "string", "enum": ["list", "get", "fetch", "downloads"], "description": "get=body of n; fetch=tab cookies"},
+                    "n": {"type": "integer", "description": "Request index"},
                     "url": {"type": "string"},
                     "method": {"type": "string"},
                     "body": {"type": "string"},
-                    "headers": {"type": "string"},
+                    "headers": {"type": "string", "description": "JSON object"},
                     "filter": {"type": "string"}
                 },
                 "required": ["target_id", "action"]
@@ -122,14 +123,14 @@ pub fn list() -> Value {
         },
         {
             "name": "skill",
-            "description": "Record a multi-target route once, replay for free. action: record (target_id?; tracks all targets acted on) | save (name, params?) | cancel | run (name, target_id?, params JSON) | list | show (name) | delete (name). Supports {{var}} capture from read/clipboard, if_text/if_not_text guards and optional steps.",
+            "description": "Record/replay routes or BFS-navigate learned screens.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["record", "save", "cancel", "run", "list", "show", "delete"]},
-                    "name": {"type": "string"},
+                    "action": {"type": "string", "enum": ["record", "save", "cancel", "run", "goto", "list", "show", "delete"], "description": "goto=BFS to learned screen"},
+                    "name": {"type": "string", "description": "Skill name, or goto screen title/url"},
                     "target_id": {"type": "string"},
-                    "params": {"type": "string"}
+                    "params": {"type": "string", "description": "JSON for run, or names for save"}
                 },
                 "required": ["action"]
             }

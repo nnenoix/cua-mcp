@@ -1,10 +1,12 @@
 //! Direct loopback CDP attachment for local Electron / CEF desktop apps (e.g. Steam with
 //! `-cef-enable-debugging`, VS Code / Antigravity / Claude / Obsidian with
-//! `--remote-debugging-port=<N>`). Strictly loopback (`127.0.0.1`), never closes user windows.
+//! `--remote-debugging-port=<N>`, or any Chromium/Electron app `target launch` started in an
+//! isolated profile with port 0). Strictly loopback (`127.0.0.1`), never closes user windows.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -17,6 +19,9 @@ use crate::model::RawSnapshot;
 use super::WebDriver;
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+
+/// The file in a user-data dir where Chromium writes its DevTools port and browser path.
+pub const DEVTOOLS_ACTIVE_PORT: &str = "DevToolsActivePort";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiscoveredEndpoint {
@@ -66,9 +71,8 @@ pub fn extract_cmdline_port(exe: &str, cmdline: &str) -> Option<u16> {
     if lower.contains("chrome-profile") && lower.contains("cua-mcp") {
         return None;
     }
-    let tokens: Vec<&str> = cmdline.split_whitespace().collect();
-    for (i, tok) in tokens.iter().enumerate() {
-        let t = tok.trim_matches('"');
+    let tokens = cmdline_args(cmdline);
+    for (i, t) in tokens.iter().enumerate() {
         let tl = t.to_ascii_lowercase();
         if let Some(rest) = tl.strip_prefix("--remote-debugging-port=") {
             if let Ok(p) = rest.parse::<u16>()
@@ -78,7 +82,7 @@ pub fn extract_cmdline_port(exe: &str, cmdline: &str) -> Option<u16> {
             }
         } else if tl == "--remote-debugging-port"
             && let Some(next) = tokens.get(i + 1)
-            && let Ok(p) = next.trim_matches('"').parse::<u16>()
+            && let Ok(p) = next.parse::<u16>()
             && p > 0
         {
             return Some(p);
@@ -89,6 +93,69 @@ pub fn extract_cmdline_port(exe: &str, cmdline: &str) -> Option<u16> {
         return Some(8080);
     }
     None
+}
+
+/// Arguments of a Windows command line: whitespace splits outside double quotes, quotes are dropped.
+fn cmdline_args(cmdline: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let (mut quoted, mut open) = (false, false);
+    for c in cmdline.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                open = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if open {
+                    out.push(std::mem::take(&mut cur));
+                    open = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                open = true;
+            }
+        }
+    }
+    if open {
+        out.push(cur);
+    }
+    out
+}
+
+/// Value of a `name=value` switch as Chromium reads it: `--`, `-` or `/` prefix, the last one wins.
+fn switch_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
+    args.iter().rev().find_map(|a| {
+        let bare = a.strip_prefix("--").or_else(|| a.strip_prefix(['-', '/']))?;
+        let (k, v) = bare.split_once('=')?;
+        k.eq_ignore_ascii_case(name).then_some(v)
+    })
+}
+
+/// True when `dir` lies strictly below `root` (case-insensitive, no `..` steps out of it).
+fn is_inside(dir: &Path, root: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    !dir.components().any(|c| c == Component::ParentDir)
+        && norm(dir).strip_prefix(&norm(root)).is_some_and(|rest| rest.starts_with('\\'))
+}
+
+/// Where a process's loopback DevTools port is read from.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum PortSource {
+    /// On the command line (or Steam's fixed 8080).
+    Fixed(u16),
+    /// A port-0 app in one of our isolated launch profiles: the port it wrote to this file.
+    File(PathBuf),
+}
+
+fn port_source(exe: &str, cmdline: &str, iso_root: &Path) -> Option<PortSource> {
+    if let Some(p) = extract_cmdline_port(exe, cmdline) {
+        return Some(PortSource::Fixed(p));
+    }
+    let args = cmdline_args(cmdline);
+    let dir = Path::new(switch_value(&args, "user-data-dir")?);
+    (switch_value(&args, "remote-debugging-port") == Some("0") && is_inside(dir, iso_root)).then(|| PortSource::File(dir.join(DEVTOOLS_ACTIVE_PORT)))
 }
 
 /// Validate a `webSocketDebuggerUrl` returned by `/json/version` and extract its `(port, ws_path)`.
@@ -144,25 +211,36 @@ pub fn probe_loopback(port: u16, source_exe: &str) -> Result<DiscoveredEndpoint,
     Ok(DiscoveredEndpoint { port, ws_path, browser, source_exe: source_exe.to_string() })
 }
 
-/// Scan running local processes for loopback CDP debug flags and probe each unique port.
+/// The endpoint a live browser wrote to its DevToolsActivePort; the browser path must match, so a stale file's reused port is refused.
+pub fn endpoint_from_port_file(file: &Path, exe: &str) -> Option<DiscoveredEndpoint> {
+    let (port, ws_path) = std::fs::read_to_string(file).ok().as_deref().and_then(super::chrome::parse_port_file)?;
+    probe_loopback(port, exe).ok().filter(|ep| ep.ws_path == ws_path)
+}
+
+/// Endpoints of `(exe, command line)` processes: each source probed once, each port listed once.
+fn endpoints_of(procs: impl IntoIterator<Item = (String, String)>, iso_root: &Path) -> Vec<DiscoveredEndpoint> {
+    let mut sources = HashSet::new();
+    let candidates: Vec<(PortSource, String)> = procs
+        .into_iter()
+        .filter_map(|(exe, cmd)| Some((port_source(&exe, &cmd, iso_root)?, exe)))
+        .filter(|(src, _)| sources.insert(src.clone()))
+        .collect();
+    let mut ports = BTreeSet::new();
+    candidates
+        .into_iter()
+        .filter_map(|(src, exe)| match src {
+            PortSource::Fixed(p) => probe_loopback(p, &exe).ok(),
+            PortSource::File(f) => endpoint_from_port_file(&f, &exe),
+        })
+        .filter(|ep| ports.insert(ep.port))
+        .collect()
+}
+
+/// Scan running local processes (every session) for loopback CDP debug flags and probe each source.
 pub fn discover_endpoints() -> Vec<DiscoveredEndpoint> {
-    let mut seen = BTreeSet::new();
-    let mut candidates: Vec<(u16, String)> = Vec::new();
-    for (pid, exe) in crate::win::running_processes() {
-        let Some(cmd) = crate::win::command_line(pid) else { continue };
-        if let Some(port) = extract_cmdline_port(&exe, &cmd)
-            && seen.insert(port)
-        {
-            candidates.push((port, exe));
-        }
-    }
-    let mut out = Vec::new();
-    for (port, exe) in candidates {
-        if let Ok(ep) = probe_loopback(port, &exe) {
-            out.push(ep);
-        }
-    }
-    out
+    let iso_root = crate::desktop::isolate_env::profiles_root(&crate::config::data_dir_path());
+    let procs = crate::win::running_processes().into_iter().filter_map(|(pid, exe)| Some((exe, crate::win::command_line(pid)?)));
+    endpoints_of(procs, &iso_root)
 }
 
 /// Multi-endpoint CDP driver for attached local Electron/CEF desktop applications.
@@ -227,7 +305,7 @@ impl AppCdpDriver {
                 let found = discover_endpoints();
                 if found.is_empty() {
                     return Err(
-                        "no local Electron/CEF CDP apps found; start the app with --remote-debugging-port=<port> (or Steam with -cef-enable-debugging) and pass url=\"127.0.0.1:<port>\""
+                        "no local Electron/CEF CDP apps found; target launch opens loopback CDP for Chromium/Electron apps it isolates, or start the app with --remote-debugging-port=<port> (Steam: -cef-enable-debugging) and pass url=\"127.0.0.1:<port>\""
                             .into(),
                     );
                 }
@@ -431,6 +509,99 @@ mod tests {
         assert_eq!(extract_cmdline_port("steam.exe", r#""steam.exe" -cef-enable-debugging"#), Some(8080));
         assert_eq!(extract_cmdline_port("chrome.exe", r#""chrome.exe" --remote-debugging-port=0 --user-data-dir=C:\cua-mcp\chrome-profile"#), None);
         assert_eq!(extract_cmdline_port("chrome.exe", r#""chrome.exe" --remote-debugging-port=9222 --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\chrome-profile"#), None);
+    }
+
+    /// A loopback DevTools stand-in that answers `/json/version` for browser `guid`, `conns` times.
+    fn fake_devtools(guid: &str, conns: usize) -> u16 {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let body = format!(r#"{{"Browser":"Electron/30.0","webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/{guid}"}}"#);
+        std::thread::spawn(move || {
+            for mut s in l.incoming().take(conns).flatten() {
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+        port
+    }
+
+    fn closed_port() -> u16 {
+        std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("cua cdp {name} {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn devtools_port_file_is_read_defensively_and_must_name_the_live_browser() {
+        let file = scratch("file").join("DevToolsActivePort");
+        assert_eq!(endpoint_from_port_file(&file, "Code.exe"), None, "not written yet");
+        let stale = closed_port();
+        for bad in ["".to_string(), "garbage\n/devtools/browser/x".into(), "0\n/devtools/browser/x".into(), format!("{stale}"), format!("{stale}\n/devtools/browser/x")] {
+            std::fs::write(&file, &bad).unwrap();
+            assert_eq!(endpoint_from_port_file(&file, "Code.exe"), None, "{bad:?}");
+        }
+        std::fs::write(&file, [0xffu8, 0xfe, 0x00]).unwrap();
+        assert_eq!(endpoint_from_port_file(&file, "Code.exe"), None, "not text");
+
+        let port = fake_devtools("live-guid", 2);
+        std::fs::write(&file, format!("{port}\r\n/devtools/browser/live-guid\r\n")).unwrap();
+        let ep = endpoint_from_port_file(&file, "Code.exe").expect("the live browser");
+        assert_eq!((ep.port, ep.ws_path.as_str(), ep.source_exe.as_str()), (port, "/devtools/browser/live-guid", "Code.exe"));
+        std::fs::write(&file, format!("{port}\n/devtools/browser/old-guid\n")).unwrap();
+        assert_eq!(endpoint_from_port_file(&file, "Code.exe"), None, "a stale file whose port another browser now holds");
+    }
+
+    #[test]
+    fn port_zero_app_in_an_isolated_profile_is_found_through_its_devtools_port_file() {
+        let data = scratch("discovery");
+        let iso = crate::desktop::isolate_env::profiles_root(&data);
+        let profile = iso.join("code").join("user-data");
+        std::fs::create_dir_all(&profile).unwrap();
+        let port = fake_devtools("g1", 1);
+        std::fs::write(profile.join("DevToolsActivePort"), format!("{port}\n/devtools/browser/g1\n")).unwrap();
+        let main = format!(r#""C:\Apps\Code.exe" --user-data-dir="{}" --remote-debugging-port=0 --new-window"#, profile.display());
+        let renderer = format!(r#""C:\Apps\Code.exe" --type=renderer --user-data-dir="{}""#, profile.display());
+        let agent = format!(r#""chrome.exe" --remote-debugging-port=0 --user-data-dir={}"#, data.join("chrome-profile").display());
+        let procs = vec![
+            ("code.exe".to_string(), renderer.clone()),
+            ("code.exe".to_string(), main.clone()),
+            ("code.exe".to_string(), main),
+            ("chrome.exe".to_string(), agent),
+            ("chrome.exe".to_string(), format!(r#""chrome.exe" --remote-debugging-port={}"#, closed_port())),
+        ];
+        let found = endpoints_of(procs, &iso);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!((found[0].port, found[0].ws_path.as_str(), found[0].source_exe.as_str()), (port, "/devtools/browser/g1", "code.exe"));
+        assert_eq!(port_source("code.exe", &renderer, &iso), None, "a child process has no debugging port");
+    }
+
+    #[test]
+    fn only_our_isolated_profiles_are_read_for_a_port_zero_app() {
+        let iso = Path::new(r"C:\Users\x\AppData\Local\cua-mcp\iso-profiles");
+        let src = |cmd: &str| port_source("chrome.exe", cmd, iso);
+        assert_eq!(
+            src(r#""chrome.exe" "--user-data-dir=C:\Users\x\AppData\Local\cua-mcp\iso-profiles\chrome\user-data" --remote-debugging-port=0"#),
+            Some(PortSource::File(iso.join(r"chrome\user-data\DevToolsActivePort")))
+        );
+        assert_eq!(src(r#""chrome.exe" --remote-debugging-port=9333 --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\iso-profiles\chrome\user-data"#), Some(PortSource::Fixed(9333)));
+        for excluded in [
+            r#""chrome.exe" --remote-debugging-port=0 --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\chrome-profile"#,
+            r#""chrome.exe" --remote-debugging-port=0 --user-data-dir="C:\Users\x\AppData\Local\Google\Chrome\User Data""#,
+            r#""chrome.exe" --remote-debugging-port=0"#,
+            r#""chrome.exe" --remote-debugging-port=0 --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\iso-profiles\..\..\Google\Chrome\User Data"#,
+            r#""chrome.exe" --remote-debugging-port=0 --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\iso-profiles-evil\x"#,
+            r#""chrome.exe" --remote-debugging-port=0 --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\iso-profiles"#,
+            r#""chrome.exe" --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\iso-profiles\chrome\user-data"#,
+            r#""chrome.exe" --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\iso-profiles\chrome\user-data --remote-debugging-port=0 /user-data-dir=D:\mine"#,
+        ] {
+            assert_eq!(src(excluded), None, "{excluded}");
+        }
     }
 
     #[test]
