@@ -2,10 +2,13 @@
 //! area or tab viewport, physical), the same space `act` x,y uses.
 
 pub mod cache;
+#[cfg(windows)]
 pub mod capture;
 pub mod cv;
 pub mod detect;
 pub mod encode;
+pub mod gap;
+#[cfg_attr(unix, path = "ocr_unix.rs")]
 pub mod ocr;
 
 use std::fmt::Write as _;
@@ -17,6 +20,7 @@ use base64::Engine as _;
 use crate::engine::{Content, Frame, ToolOutput};
 use cache::{FrameCache, Found, Look};
 
+#[cfg(windows)]
 pub use capture::capture_window;
 
 static CACHE: LazyLock<FrameCache> = LazyLock::new(FrameCache::new);
@@ -40,7 +44,12 @@ impl Region {
         if self.x >= f.width || self.y >= f.height {
             return None;
         }
-        Some(Region { x: self.x, y: self.y, w: self.w.min(f.width - self.x), h: self.h.min(f.height - self.y) })
+        let w = self.w.min(f.width - self.x);
+        let h = self.h.min(f.height - self.y);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        Some(Region { x: self.x, y: self.y, w, h })
     }
 }
 
@@ -56,6 +65,29 @@ pub fn captcha_crop_b64(
 ) -> Result<(String, &'static str, u32, u32), String> {
     let (bytes, w, h, mime) = encode::crop_annotated(frame, r, CAPTCHA_CROP_MAX_SIDE, boxes)?;
     Ok((base64::engine::general_purpose::STANDARD.encode(&bytes), mime, w, h))
+}
+
+pub struct RuledCropB64 {
+    pub b64: String,
+    pub mime: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub left_pad: u32,
+    pub top_pad: u32,
+}
+
+/// Crop a non-tile CAPTCHA challenge (slider, puzzle, rotation, canvas) with a slim outer target-px
+/// ruler border so the model reads `act` coordinates directly without mental math.
+pub fn captcha_crop_ruled_b64(frame: &Frame, r: Region, target_origin: (u32, u32)) -> Result<RuledCropB64, String> {
+    let rc = encode::crop_with_ruler(frame, r, CAPTCHA_CROP_MAX_SIDE, target_origin)?;
+    Ok(RuledCropB64 {
+        b64: base64::engine::general_purpose::STANDARD.encode(&rc.bytes),
+        mime: rc.mime,
+        width: rc.width,
+        height: rc.height,
+        left_pad: rc.left_pad,
+        top_pad: rc.top_pad,
+    })
 }
 
 /// Crop a pre-clipped frame whose top-left sits at `origin` in target physical pixels.
@@ -378,5 +410,9 @@ mod tests {
         assert_eq!(parse_region(" 1 2 3 4 ").unwrap(), Region { x: 1, y: 2, w: 3, h: 4 });
         assert!(parse_region("1,2,3").is_err());
         assert!(parse_region("1,2,0,4").is_err());
+        let f = Frame { width: 10, height: 10, bgra: vec![0; 400] };
+        assert_eq!(Region { x: 0, y: 0, w: 0, h: 5 }.clamp(&f), None);
+        assert_eq!(Region { x: 0, y: 0, w: 5, h: 0 }.clamp(&f), None);
+        assert_eq!(Region { x: 8, y: 8, w: 5, h: 5 }.clamp(&f), Some(Region { x: 8, y: 8, w: 2, h: 2 }));
     }
 }

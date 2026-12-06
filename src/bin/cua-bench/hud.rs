@@ -44,11 +44,15 @@ fn launch(c: &Client) -> Option<String> {
 }
 
 fn fixture_window() -> Option<HWND> {
-    cua_mcp::win::running_processes()
-        .into_iter()
-        .filter(|(_, n)| n == "fx-win32.exe")
-        .flat_map(|(p, _)| cua_mcp::win::windows_of(p))
-        .find(|h| cua_mcp::win::title(*h) == "FX Win32 Test")
+    let find = || {
+        cua_mcp::win::running_processes()
+            .into_iter()
+            .filter(|(_, n)| n == "fx-win32.exe")
+            .flat_map(|(p, _)| cua_mcp::win::windows_of(p))
+            .find(|h| cua_mcp::win::title(*h) == "FX Win32 Test")
+            .map(|h| h.0 as isize)
+    };
+    find().or_else(|| cua_mcp::win::on_desktop("Default", find).ok().flatten()).map(|r| HWND(r as *mut _))
 }
 
 fn fg_exe() -> String {

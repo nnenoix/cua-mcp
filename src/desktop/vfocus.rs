@@ -5,22 +5,23 @@
 //! all games, Steam, anti-cheat services/modules, Windows system/shell processes, PPL, AppContainer,
 //! elevated processes, and cross-session targets.
 
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer};
 use windows::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE, TH32CS_SNAPMODULE32,
+};
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAllocEx, VirtualFreeEx};
-use windows::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows::Win32::System::Threading::{
-    CreateRemoteThread, GetProcessInformation, OpenProcess, OpenProcessToken, PROCESS_CREATE_THREAD,
+    CreateRemoteThread, GetProcessInformation, IsWow64Process2, OpenProcess, OpenProcessToken, PROCESS_CREATE_THREAD,
     PROCESS_PROTECTION_LEVEL_INFORMATION, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ,
     PROCESS_VM_WRITE, PROTECTION_LEVEL_NONE, ProcessProtectionLevelInfo, WaitForSingleObject,
 };
@@ -28,19 +29,17 @@ use windows::core::{PCSTR, w};
 
 use crate::security;
 use crate::steps::{Button, Chord, Mods};
+use crate::transport::pipe::Pipe;
 use crate::win;
 
-/// Immutable denylist: games, Steam, anti-cheat, core Windows/shell processes, and cua-mcp itself.
-const DENIED_EXES: &[&str] = &[
-    // Games & Steam
+/// Protected games and anti-cheat services/clients: blocked both as targets and as concurrent
+/// running processes (any active entry refuses vfocus DLL injection into any process).
+const DENIED_GAME_ANTICHEAT_EXES: &[&str] = &[
+    // Games
     "cs2.exe",
     "dota2.exe",
-    "steam.exe",
-    "steamwebhelper.exe",
-    "steamservice.exe",
     "valorant.exe",
     "valorant-win64-shipping.exe",
-    "riotclientservices.exe",
     "robloxplayerbeta.exe",
     "genshinimpact.exe",
     "starrail.exe",
@@ -63,6 +62,16 @@ const DENIED_EXES: &[&str] = &[
     "eaanticheat.gameservicelauncher.exe",
     "sguard64.exe",
     "sguardsvc64.exe",
+];
+
+/// Launchers and core Windows/shell processes: permanently refused as vfocus targets, without
+/// blocking vfocus on unrelated desktop apps merely because Steam or Explorer is running.
+const DENIED_TARGET_ONLY_EXES: &[&str] = &[
+    // Game launchers
+    "steam.exe",
+    "steamwebhelper.exe",
+    "steamservice.exe",
+    "riotclientservices.exe",
     // Core Windows & shell processes
     "system",
     "smss.exe",
@@ -98,19 +107,32 @@ const DENIED_MODULE_SUBSTRS: &[&str] = &[
     "gameoverlayrenderer",
 ];
 
+fn normalize_exe(exe: &str) -> String {
+    exe.rsplit(['\\', '/']).next().unwrap_or(exe).trim().to_ascii_lowercase()
+}
+
+fn matches_game_list(base: &str, games: &[String]) -> bool {
+    games.iter().any(|g| {
+        let gl = normalize_exe(g);
+        !gl.is_empty() && (gl == base || format!("{gl}.exe") == base)
+    })
+}
+
+/// True when `exe` is a game or anti-cheat process whose presence blocks any vfocus DLL injection.
+pub fn is_blocking_game_or_anticheat(exe: &str, games: &[String]) -> bool {
+    let base = normalize_exe(exe);
+    !base.is_empty() && (DENIED_GAME_ANTICHEAT_EXES.contains(&base.as_str()) || matches_game_list(&base, games))
+}
+
 /// Pure name-level check (unit-testable without opening a live process).
 pub fn is_denied_exe(exe: &str, games: &[String]) -> bool {
-    let base = exe.rsplit(['\\', '/']).next().unwrap_or(exe).trim().to_ascii_lowercase();
+    let base = normalize_exe(exe);
     if base.is_empty() {
         return true;
     }
-    if DENIED_EXES.contains(&base.as_str()) {
-        return true;
-    }
-    games.iter().any(|g| {
-        let gl = g.rsplit(['\\', '/']).next().unwrap_or(g).trim().to_ascii_lowercase();
-        !gl.is_empty() && (gl == base || format!("{gl}.exe") == base)
-    })
+    DENIED_GAME_ANTICHEAT_EXES.contains(&base.as_str())
+        || DENIED_TARGET_ONLY_EXES.contains(&base.as_str())
+        || matches_game_list(&base, games)
 }
 
 pub fn has_denied_module(modules: &[String]) -> Option<String> {
@@ -156,10 +178,30 @@ fn process_is_protected(pid: u32) -> bool {
     }
 }
 
+fn process_is_non_native(pid: u32) -> bool {
+    use windows::Win32::System::SystemInformation::{IMAGE_FILE_MACHINE, IMAGE_FILE_MACHINE_UNKNOWN};
+    unsafe {
+        let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return true };
+        let mut proc_machine = IMAGE_FILE_MACHINE::default();
+        let mut native_machine = IMAGE_FILE_MACHINE::default();
+        let ok = IsWow64Process2(proc, &mut proc_machine, Some(&mut native_machine)).is_ok();
+        let _ = CloseHandle(proc);
+        if !ok {
+            return true;
+        }
+        #[cfg(target_arch = "x86_64")]
+        let arch_mismatch = native_machine != windows::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_AMD64;
+        #[cfg(not(target_arch = "x86_64"))]
+        let arch_mismatch = true;
+        proc_machine != IMAGE_FILE_MACHINE_UNKNOWN || arch_mismatch
+    }
+}
+
 fn loaded_module_names(pid: u32) -> Result<Vec<String>, String> {
     let mut out = Vec::new();
     unsafe {
-        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid).map_err(|e| format!("inspect modules of pid {pid}: {e}"))?;
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid)
+            .map_err(|e| format!("inspect modules of pid {pid}: {e}"))?;
         let mut me = MODULEENTRY32W { dwSize: std::mem::size_of::<MODULEENTRY32W>() as u32, ..Default::default() };
         if Module32FirstW(snap, &mut me).is_ok() {
             loop {
@@ -193,6 +235,9 @@ pub fn check_target_allowed(pid: u32, games: &[String]) -> Result<String, String
     {
         return Err(why);
     }
+    if process_is_non_native(pid) {
+        return Err(format!("vfocus refused on '{exe}': 32-bit/WOW64 or non-native process is not supported"));
+    }
     if process_is_protected(pid) {
         return Err(format!("vfocus refused on '{exe}': Protected Process (PPL)"));
     }
@@ -225,46 +270,69 @@ pub fn find_dll() -> Result<PathBuf, String> {
     Err(format!("cua_vfocus.dll not found next to {} (build workspace with `cargo build --release --workspace`)", exe.display()))
 }
 
+struct ProcHandle(HANDLE);
+impl Drop for ProcHandle {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+struct RemoteMem {
+    proc: HANDLE,
+    ptr: *mut core::ffi::c_void,
+}
+
+impl RemoteMem {
+    fn disarm(&mut self) {
+        self.ptr = std::ptr::null_mut();
+    }
+}
+
+impl Drop for RemoteMem {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() {
+            unsafe {
+                let _ = VirtualFreeEx(self.proc, self.ptr, 0, MEM_RELEASE);
+            }
+        }
+    }
+}
+
 fn inject_dll(pid: u32, dll_path: &Path) -> Result<(), String> {
     let wide: Vec<u16> = dll_path.as_os_str().to_string_lossy().encode_utf16().chain(Some(0)).collect();
     let byte_len = wide.len() * 2;
     unsafe {
-        let proc = OpenProcess(
-            PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
-            false,
-            pid,
-        )
-        .map_err(|e| format!("OpenProcess({pid}): {e}"))?;
-        let mem = VirtualAllocEx(proc, None, byte_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if mem.is_null() {
-            let _ = CloseHandle(proc);
-            return Err("VirtualAllocEx failed".into());
-        }
-        let mut written = 0usize;
-        if let Err(e) = WriteProcessMemory(proc, mem, wide.as_ptr().cast(), byte_len, Some(&mut written)) {
-            let _ = VirtualFreeEx(proc, mem, 0, MEM_RELEASE);
-            let _ = CloseHandle(proc);
-            return Err(format!("WriteProcessMemory: {e}"));
-        }
         let k32 = GetModuleHandleW(w!("kernel32.dll")).map_err(|e| format!("kernel32: {e}"))?;
         let load_lib = GetProcAddress(k32, PCSTR(c"LoadLibraryW".as_ptr().cast())).ok_or("LoadLibraryW not found")?;
         let start: unsafe extern "system" fn(*mut core::ffi::c_void) -> u32 = core::mem::transmute(load_lib);
-        let th = match CreateRemoteThread(proc, None, 0, Some(start), Some(mem), 0, None) {
-            Ok(t) => t,
-            Err(e) => {
-                let _ = VirtualFreeEx(proc, mem, 0, MEM_RELEASE);
-                let _ = CloseHandle(proc);
-                return Err(format!("CreateRemoteThread: {e}"));
-            }
-        };
+
+        let proc = ProcHandle(
+            OpenProcess(
+                PROCESS_CREATE_THREAD | PROCESS_QUERY_INFORMATION | PROCESS_VM_OPERATION | PROCESS_VM_WRITE | PROCESS_VM_READ,
+                false,
+                pid,
+            )
+            .map_err(|e| format!("OpenProcess({pid}): {e}"))?,
+        );
+        let ptr = VirtualAllocEx(proc.0, None, byte_len, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if ptr.is_null() {
+            return Err("VirtualAllocEx failed".into());
+        }
+        let mut mem = RemoteMem { proc: proc.0, ptr };
+        let mut written = 0usize;
+        WriteProcessMemory(proc.0, mem.ptr, wide.as_ptr().cast(), byte_len, Some(&mut written))
+            .map_err(|e| format!("WriteProcessMemory: {e}"))?;
+        let th = CreateRemoteThread(proc.0, None, 0, Some(start), Some(mem.ptr), 0, None)
+            .map_err(|e| format!("CreateRemoteThread: {e}"))?;
         let waited = WaitForSingleObject(th, 5_000);
         let _ = CloseHandle(th);
         // Only free the remote path buffer if LoadLibraryW actually finished; otherwise leak the
         // tiny allocation rather than pulling memory out from under a slow remote loader thread.
-        if waited == windows::Win32::Foundation::WAIT_OBJECT_0 {
-            let _ = VirtualFreeEx(proc, mem, 0, MEM_RELEASE);
+        if waited != windows::Win32::Foundation::WAIT_OBJECT_0 {
+            mem.disarm();
         }
-        let _ = CloseHandle(proc);
     }
     Ok(())
 }
@@ -281,7 +349,7 @@ fn dll_resident(pid: u32, dll: &Path) -> Result<bool, String> {
 
 /// Connects to the DLL's worker, injecting only a DLL that is not loaded yet: a second
 /// LoadLibraryW runs no DllMain and leaves a refcount the worker's one FreeLibrary cannot undo.
-fn open_pipe(pid: u32, dll: &Path) -> Result<File, String> {
+fn open_pipe(pid: u32, dll: &Path) -> Result<Arc<Pipe>, String> {
     if let Ok(pipe) = connect_pipe(pid, Duration::from_millis(80)) {
         return Ok(pipe);
     }
@@ -301,61 +369,161 @@ fn open_pipe(pid: u32, dll: &Path) -> Result<File, String> {
     Err(format!("vfocus pipe for pid {pid} never came up"))
 }
 
-fn connect_pipe(pid: u32, timeout: Duration) -> Result<File, String> {
-    use std::os::windows::io::AsRawHandle;
+fn connect_pipe(pid: u32, timeout: Duration) -> Result<Arc<Pipe>, String> {
     let name = format!(r"\\.\pipe\cua-vfocus-{pid}");
     let deadline = Instant::now() + timeout;
     loop {
-        match OpenOptions::new().read(true).write(true).open(&name) {
-            Ok(f) => {
-                let mut srv_pid = 0u32;
-                let ok = unsafe { GetNamedPipeServerProcessId(HANDLE(f.as_raw_handle()), &mut srv_pid) }.is_ok();
-                if !ok || srv_pid != pid {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match Pipe::connect(&name, left) {
+            Ok(pipe) => {
+                let srv_pid = pipe.server_pid().map_err(|e| format!("vfocus pipe server pid: {e}"))?;
+                if srv_pid != pid {
+                    pipe.close_now();
                     return Err(format!("vfocus pipe server pid mismatch (got {srv_pid}, expected {pid})"));
                 }
-                return Ok(f);
+                return Ok(Arc::new(pipe));
             }
-            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
             Err(e) => return Err(format!("vfocus pipe connect ({name}): {e}")),
         }
     }
 }
 
+struct WatchdogEntry {
+    id: u64,
+    deadline: Instant,
+    pipe: Arc<Pipe>,
+    fired: Arc<AtomicBool>,
+}
+
+struct Watchdog {
+    entries: Mutex<Vec<WatchdogEntry>>,
+    wake: Condvar,
+    next_id: AtomicU64,
+}
+
+static WATCHDOG: Watchdog = Watchdog {
+    entries: Mutex::new(Vec::new()),
+    wake: Condvar::new(),
+    next_id: AtomicU64::new(1),
+};
+static WATCHDOG_THREAD: std::sync::Once = std::sync::Once::new();
+
+fn watchdog_loop() {
+    let mut g = WATCHDOG.entries.lock().unwrap();
+    loop {
+        let now = Instant::now();
+        let mut expired = Vec::new();
+        let mut i = 0;
+        while i < g.len() {
+            if g[i].deadline <= now {
+                expired.push(g.swap_remove(i));
+            } else {
+                i += 1;
+            }
+        }
+        if !expired.is_empty() {
+            drop(g);
+            for e in expired {
+                e.fired.store(true, Ordering::Release);
+                e.pipe.close_now();
+            }
+            g = WATCHDOG.entries.lock().unwrap();
+            continue;
+        }
+        if let Some(next_deadline) = g.iter().map(|e| e.deadline).min() {
+            let wait = next_deadline.saturating_duration_since(now);
+            g = WATCHDOG.wake.wait_timeout(g, wait).unwrap().0;
+        } else {
+            g = WATCHDOG.wake.wait(g).unwrap();
+        }
+    }
+}
+
+struct PipeDeadline {
+    id: u64,
+    fired: Arc<AtomicBool>,
+}
+
+impl PipeDeadline {
+    fn arm(pipe: &Arc<Pipe>, timeout: Duration) -> Self {
+        WATCHDOG_THREAD.call_once(|| {
+            let _ = std::thread::Builder::new().name("vfocus-watchdog".into()).spawn(watchdog_loop);
+        });
+        let id = WATCHDOG.next_id.fetch_add(1, Ordering::Relaxed);
+        let fired = Arc::new(AtomicBool::new(false));
+        {
+            let mut g = WATCHDOG.entries.lock().unwrap();
+            g.push(WatchdogEntry {
+                id,
+                deadline: Instant::now() + timeout,
+                pipe: pipe.clone(),
+                fired: fired.clone(),
+            });
+        }
+        WATCHDOG.wake.notify_one();
+        Self { id, fired }
+    }
+
+    fn expired(&self) -> bool {
+        self.fired.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for PipeDeadline {
+    fn drop(&mut self) {
+        let mut g = WATCHDOG.entries.lock().unwrap();
+        if let Some(pos) = g.iter().position(|e| e.id == self.id) {
+            g.swap_remove(pos);
+        }
+    }
+}
+
+const CMD_TIMEOUT: Duration = Duration::from_secs(10);
+const CTRL_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn exchange_line(pipe: &Arc<Pipe>, payload: &Value, timeout: Duration) -> Result<Value, String> {
+    let line = format!("{payload}\n");
+    let guard = PipeDeadline::arm(pipe, timeout);
+    if let Err(e) = pipe.write_all(line.as_bytes()) {
+        if guard.expired() {
+            return Err(format!("vfocus timed out after {} ms", timeout.as_millis()));
+        }
+        return Err(format!("vfocus write: {e}"));
+    }
+    let mut reader = BufReader::new(&**pipe);
+    let mut resp = String::new();
+    match reader.read_line(&mut resp) {
+        Ok(0) => {
+            if guard.expired() {
+                return Err(format!("vfocus timed out after {} ms", timeout.as_millis()));
+            }
+            return Err("vfocus pipe closed".into());
+        }
+        Ok(_) => {}
+        Err(e) => {
+            if guard.expired() {
+                return Err(format!("vfocus timed out after {} ms", timeout.as_millis()));
+            }
+            return Err(format!("vfocus read: {e}"));
+        }
+    }
+    serde_json::from_str(resp.trim()).map_err(|e| format!("vfocus response: {e}"))
+}
+
 pub struct VFocusClient {
     pid: u32,
     hwnd: isize,
-    pipe: Mutex<Option<File>>,
+    pipe: Mutex<Option<Arc<Pipe>>>,
 }
 
 impl VFocusClient {
     pub fn attach(hwnd: HWND, games: &[String]) -> Result<Self, String> {
         // Refuse any DLL injection while a protected game or kernel anti-cheat service is running.
         for (_, running_exe) in win::running_processes() {
-            let low = running_exe.to_ascii_lowercase();
-            if games.iter().any(|g| g.eq_ignore_ascii_case(&low))
-                || matches!(
-                    low.as_str(),
-                    "cs2.exe"
-                        | "dota2.exe"
-                        | "valorant.exe"
-                        | "valorant-win64-shipping.exe"
-                        | "vgc.exe"
-                        | "easyanticheat.exe"
-                        | "easyanticheat_eos.exe"
-                        | "beservice.exe"
-                        | "battleye.exe"
-                        | "faceitclient.exe"
-                        | "faceitservice.exe"
-                        | "eaanticheat.gameservice.exe"
-                        | "sguard64.exe"
-                        | "r5apex.exe"
-                        | "fortniteclient-win64-shipping.exe"
-                        | "tslgame.exe"
-                        | "rainbowsix.exe"
-                        | "escapefromtarkov.exe"
-                        | "league of legends.exe"
-                )
-            {
+            if is_blocking_game_or_anticheat(&running_exe, games) {
                 return Err(format!("vfocus refused while game/anti-cheat '{running_exe}' is running"));
             }
         }
@@ -363,7 +531,7 @@ impl VFocusClient {
         let _exe = check_target_allowed(pid, games)?;
         let pipe = open_pipe(pid, &find_dll()?)?;
         let client = Self { pid, hwnd: hwnd.0 as isize, pipe: Mutex::new(Some(pipe)) };
-        client.send(json!({"cmd": "ping"}))?;
+        client.send_with_timeout(json!({"cmd": "ping"}), CTRL_TIMEOUT)?;
         Ok(client)
     }
 
@@ -372,15 +540,21 @@ impl VFocusClient {
     }
 
     fn send(&self, payload: Value) -> Result<(), String> {
+        self.send_with_timeout(payload, CMD_TIMEOUT)
+    }
+
+    fn send_with_timeout(&self, payload: Value, timeout: Duration) -> Result<(), String> {
         let mut g = self.pipe.lock().unwrap();
-        let f = g.as_mut().ok_or("vfocus is detached")?;
-        let line = format!("{payload}\n");
-        f.write_all(line.as_bytes()).map_err(|e| format!("vfocus write: {e}"))?;
-        let _ = f.flush();
-        let mut reader = BufReader::new(f.try_clone().map_err(|e| format!("vfocus clone: {e}"))?);
-        let mut resp = String::new();
-        reader.read_line(&mut resp).map_err(|e| format!("vfocus read: {e}"))?;
-        let v: Value = serde_json::from_str(resp.trim()).map_err(|e| format!("vfocus response: {e}"))?;
+        let pipe = g.as_ref().ok_or("vfocus is detached")?;
+        let v = match exchange_line(pipe, &payload, timeout) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(dead) = g.take() {
+                    dead.close_now();
+                }
+                return Err(e);
+            }
+        };
         if v["ok"].as_bool() == Some(true) {
             Ok(())
         } else {
@@ -431,17 +605,21 @@ impl VFocusClient {
     }
 
     pub fn drag(&self, from: (i32, i32), to: (i32, i32), button: Button, mods: Mods, duration_ms: Option<u64>) -> Result<(), String> {
-        self.send(json!({
-            "cmd": "drag",
-            "hwnd": self.hwnd,
-            "x1": from.0,
-            "y1": from.1,
-            "x2": to.0,
-            "y2": to.1,
-            "button": Self::btn_str(button),
-            "mods": Self::mods_bits(mods),
-            "duration_ms": duration_ms,
-        }))
+        let timeout = CMD_TIMEOUT + Duration::from_millis(duration_ms.unwrap_or(0));
+        self.send_with_timeout(
+            json!({
+                "cmd": "drag",
+                "hwnd": self.hwnd,
+                "x1": from.0,
+                "y1": from.1,
+                "x2": to.0,
+                "y2": to.1,
+                "button": Self::btn_str(button),
+                "mods": Self::mods_bits(mods),
+                "duration_ms": duration_ms,
+            }),
+            timeout,
+        )
     }
 
     pub fn wheel(&self, x: i32, y: i32, dx: i32, dy: i32, mods: Mods) -> Result<(), String> {
@@ -457,7 +635,8 @@ impl VFocusClient {
     }
 
     pub fn type_text(&self, text: &str) -> Result<(), String> {
-        self.send(json!({"cmd": "text", "hwnd": self.hwnd, "text": text}))
+        let extra = Duration::from_millis((text.len() as u64).saturating_mul(20)).min(Duration::from_secs(30));
+        self.send_with_timeout(json!({"cmd": "text", "hwnd": self.hwnd, "text": text}), CMD_TIMEOUT + extra)
     }
 
     pub fn key(&self, chord: &Chord) -> Result<(), String> {
@@ -502,8 +681,10 @@ impl VFocusClient {
     }
 
     pub fn detach(&self) -> Result<(), String> {
-        let res = self.send(json!({"cmd": "detach"}));
-        self.pipe.lock().unwrap().take();
+        let res = self.send_with_timeout(json!({"cmd": "detach"}), CTRL_TIMEOUT);
+        if let Some(pipe) = self.pipe.lock().unwrap().take() {
+            pipe.close_now();
+        }
         res
     }
 }
@@ -543,6 +724,48 @@ mod tests {
         }
         assert!(!is_denied_exe("fx-fgonly.exe", &games));
         assert!(!is_denied_exe("notepad++.exe", &games));
+    }
+
+    #[test]
+    fn running_game_and_anticheat_check_normalizes_configured_games_and_shares_list() {
+        let games = vec!["customgame".into(), r"D:\Games\OtherGame.EXE".into()];
+        for blocking in [
+            "cs2.exe",
+            "DOTA2.EXE",
+            "RobloxPlayerBeta.exe",
+            "GenshinImpact.exe",
+            "SGuardSvc64.exe",
+            "EAAntiCheat.GameServiceLauncher.exe",
+            "customgame.exe",
+            "othergame.exe",
+        ] {
+            assert!(is_blocking_game_or_anticheat(blocking, &games), "{blocking} must block attach");
+            assert!(is_denied_exe(blocking, &games), "{blocking} must also be denied as target");
+        }
+        for non_blocking in ["explorer.exe", "svchost.exe", "steam.exe", "notepad.exe"] {
+            assert!(!is_blocking_game_or_anticheat(non_blocking, &games), "{non_blocking} must not block unrelated targets");
+        }
+    }
+
+    #[test]
+    fn hung_vfocus_pipe_times_out_promptly() {
+        let name = format!(r"\\.\pipe\cua-vfocus-timeout-test-{}", std::process::id());
+        let sec = security::UserOnly::new().unwrap();
+        let server = Pipe::server(&name, &sec, false).unwrap();
+        let client = Arc::new(Pipe::connect(&name, Duration::from_secs(2)).unwrap());
+        server.accept().unwrap();
+
+        let t0 = Instant::now();
+        let err = exchange_line(&client, &json!({"cmd": "ping"}), Duration::from_millis(80)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(t0.elapsed() < Duration::from_secs(2), "took {:?}", t0.elapsed());
+        server.close_now();
+    }
+
+    #[test]
+    fn own_native_process_is_not_rejected_as_wow64() {
+        #[cfg(target_arch = "x86_64")]
+        assert!(!process_is_non_native(std::process::id()));
     }
 
     #[test]

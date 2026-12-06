@@ -6,7 +6,8 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use serde::Serialize;
 
@@ -17,7 +18,8 @@ pub const LIMIT: usize = 2;
 pub static POOL: Pool = Pool::new(LIMIT);
 
 pub struct Pool {
-    limit: usize,
+    base_limit: AtomicUsize,
+    game_cap: AtomicBool,
     state: Mutex<State>,
     turn: Condvar,
 }
@@ -70,18 +72,53 @@ pub struct Stats {
 
 impl Pool {
     pub const fn new(limit: usize) -> Pool {
-        Pool { limit, state: Mutex::new(State { active: 0, peak: 0, queue: VecDeque::new(), next: 0, idle: 0 }), turn: Condvar::new() }
+        Pool {
+            base_limit: AtomicUsize::new(limit),
+            game_cap: AtomicBool::new(false),
+            state: Mutex::new(State { active: 0, peak: 0, queue: VecDeque::new(), next: 0, idle: 0 }),
+            turn: Condvar::new(),
+        }
+    }
+
+    pub fn effective_limit(&self) -> usize {
+        let base = self.base_limit.load(Ordering::Relaxed).clamp(1, 12);
+        if self.game_cap.load(Ordering::Relaxed) { base.min(LIMIT) } else { base }
+    }
+
+    /// Update the configured worker concurrency ceiling (1..=12); kicks queued work if capacity rose.
+    pub fn set_base_limit(&'static self, n: usize) {
+        let clamped = n.clamp(1, 12);
+        let prev = self.base_limit.swap(clamped, Ordering::SeqCst);
+        if prev != clamped {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let staffed = self.staff(&mut s);
+            drop(s);
+            self.turn.notify_all();
+            no_worker(staffed);
+        }
+    }
+
+    /// Cap concurrency back to `LIMIT` (2) while a game or full-screen app owns the foreground.
+    pub fn set_game_cap(&'static self, active: bool) {
+        let prev = self.game_cap.swap(active, Ordering::SeqCst);
+        if prev != active && !active {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let staffed = self.staff(&mut s);
+            drop(s);
+            self.turn.notify_all();
+            no_worker(staffed);
+        }
     }
 
     /// A place in the line, taken where the call arrives (the reader thread): never blocks.
     pub fn enqueue(&'static self) -> Ticket {
-        let n = self.state.lock().unwrap().line_up(None);
+        let n = self.state.lock().unwrap_or_else(|e| e.into_inner()).line_up(None);
         Ticket { pool: self, n, waiting: true }
     }
 
     /// Run `f` on a worker thread once a slot is free, in arrival order.
     pub fn spawn(&'static self, name: &str, f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let n = s.line_up(Some(Call { name: name.into(), run: Box::new(f) }));
         let refused = match self.staff(&mut s) {
             Ok(()) => None,
@@ -94,19 +131,19 @@ impl Pool {
     }
 
     pub fn stats(&self) -> Stats {
-        let s = self.state.lock().unwrap();
-        Stats { active: s.active, peak: s.peak, limit: self.limit, queued: s.queue.len() }
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        Stats { active: s.active, peak: s.peak, limit: self.effective_limit(), queued: s.queue.len() }
     }
 
     pub fn reset_peak(&self) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.peak = s.active;
     }
 
     /// Start a worker for each queued call that may take a free slot now but finds no parked
     /// worker to run it. Whoever frees a slot or a place in the line calls this.
     fn staff(&'static self, s: &mut State) -> std::io::Result<()> {
-        let free = self.limit.saturating_sub(s.active);
+        let free = self.effective_limit().saturating_sub(s.active);
         let runnable = s.queue.iter().take(free).filter_map(|p| p.call.as_ref());
         let unstaffed: Vec<String> = runnable.skip(s.idle).map(|c| c.name.clone()).collect();
         for name in unstaffed {
@@ -130,9 +167,9 @@ impl Pool {
 
     /// Wait, parked, until a call `spawn` queued is first in line and a slot is free; take both.
     fn next_call(&'static self) -> Box<dyn FnOnce() + Send> {
-        let mut s = self.state.lock().unwrap();
-        while !(s.active < self.limit && s.queue.front().is_some_and(|p| p.call.is_some())) {
-            s = self.turn.wait(s).unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !(s.active < self.effective_limit() && s.queue.front().is_some_and(|p| p.call.is_some())) {
+            s = self.turn.wait(s).unwrap_or_else(|e| e.into_inner());
         }
         s.idle -= 1;
         let call = s.admit();
@@ -145,11 +182,11 @@ impl Pool {
     /// A worker's call returned: free the slot it still holds and park, or leave when `limit`
     /// others are parked. True if the worker stays.
     fn finished(&'static self, held: bool) -> bool {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if held {
             s.active -= 1;
         }
-        let stay = s.idle < self.limit;
+        let stay = s.idle < self.effective_limit();
         if stay {
             s.idle += 1;
         }
@@ -161,7 +198,7 @@ impl Pool {
     }
 
     fn release(&'static self) {
-        let mut s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.active -= 1;
         let staffed = self.staff(&mut s);
         drop(s);
@@ -206,9 +243,9 @@ impl Ticket {
 
     fn wait(mut self) -> Permit {
         let pool = self.pool;
-        let mut s = pool.state.lock().unwrap();
-        while !(s.active < pool.limit && s.queue.front().map(|p| p.n) == Some(self.n)) {
-            s = pool.turn.wait(s).unwrap();
+        let mut s = pool.state.lock().unwrap_or_else(|e| e.into_inner());
+        while !(s.active < pool.effective_limit() && s.queue.front().map(|p| p.n) == Some(self.n)) {
+            s = pool.turn.wait(s).unwrap_or_else(|e| e.into_inner());
         }
         s.admit();
         self.waiting = false;
@@ -222,7 +259,7 @@ impl Ticket {
 impl Drop for Ticket {
     fn drop(&mut self) {
         if self.waiting {
-            let mut s = self.pool.state.lock().unwrap();
+            let mut s = self.pool.state.lock().unwrap_or_else(|e| e.into_inner());
             s.queue.retain(|p| p.n != self.n);
             // A call behind it may now take a free slot.
             let staffed = self.pool.staff(&mut s);
@@ -247,6 +284,39 @@ impl Drop for Permit {
 thread_local! {
     /// The slot the call running on this thread holds.
     static HELD: RefCell<Option<Permit>> = const { RefCell::new(None) };
+    /// Cancellation flag of the MCP tool call currently running on this thread.
+    static CANCEL: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+    /// JSON-RPC request id key (`id.to_string()`) of the tool call currently running on this thread.
+    static REQ_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub struct CallContextGuard {
+    prev_cancel: Option<Arc<AtomicBool>>,
+    prev_req: Option<String>,
+}
+
+impl Drop for CallContextGuard {
+    fn drop(&mut self) {
+        CANCEL.with(|c| *c.borrow_mut() = self.prev_cancel.take());
+        REQ_KEY.with(|r| *r.borrow_mut() = self.prev_req.take());
+    }
+}
+
+/// Bind the current worker thread to a cancellation flag and request-id key until dropped.
+pub fn install_call_context(cancel: Arc<AtomicBool>, req_key: String) -> CallContextGuard {
+    let prev_cancel = CANCEL.with(|c| c.borrow_mut().replace(cancel));
+    let prev_req = REQ_KEY.with(|r| r.borrow_mut().replace(req_key));
+    CallContextGuard { prev_cancel, prev_req }
+}
+
+/// True when the active MCP client cancelled the tool call running on this thread (or closed its session).
+pub fn is_cancelled() -> bool {
+    CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::Acquire)))
+}
+
+/// JSON-RPC id key of the tool call running on this thread (used to target HTTP SSE streams).
+pub fn current_req_key() -> Option<String> {
+    REQ_KEY.with(|r| r.borrow().clone())
 }
 
 struct Held;
@@ -498,5 +568,53 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || second.run(|| tx.send(p.stats().queued).unwrap()));
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(0), "the place behind a dropped ticket never came up");
+    }
+
+    #[test]
+    fn adaptive_limit_scales_up_and_caps_to_two_during_game() {
+        let p = pool(2);
+        p.set_base_limit(4);
+        assert_eq!(p.effective_limit(), 4);
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..4 {
+            let b = barrier.clone();
+            let t = tx.clone();
+            p.spawn("scale4", move || {
+                b.wait();
+                t.send(()).unwrap();
+            })
+            .unwrap();
+        }
+        for _ in 0..4 {
+            rx.recv_timeout(Duration::from_secs(3)).expect("all 4 calls must run concurrently when limit=4");
+        }
+        assert_eq!(settled(p).active, 0);
+
+        // With game cap active, effective limit drops back to LIMIT (2) and peak concurrency never exceeds 2.
+        p.set_game_cap(true);
+        assert_eq!(p.effective_limit(), LIMIT);
+        p.reset_peak();
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_seen = Arc::new(AtomicUsize::new(0));
+        for _ in 0..4 {
+            let a = active.clone();
+            let m = max_seen.clone();
+            let t = tx.clone();
+            p.spawn("capped", move || {
+                let cur = a.fetch_add(1, Ordering::SeqCst) + 1;
+                m.fetch_max(cur, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(30));
+                a.fetch_sub(1, Ordering::SeqCst);
+                t.send(()).unwrap();
+            })
+            .unwrap();
+        }
+        for _ in 0..4 {
+            rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        assert!(max_seen.load(Ordering::SeqCst) <= 2, "game cap leaked >2 concurrent calls");
+        p.set_game_cap(false);
+        assert_eq!(p.effective_limit(), 4);
     }
 }

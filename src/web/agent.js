@@ -4,6 +4,12 @@
   const tok = Math.random().toString(36).slice(2, 8);
   let seq = 0;
   let muts = 0;
+  let structMuts = 0;
+  let quietMuts = 0;
+  const QUIET_ATTRS = new Set([
+    'disabled', 'hidden', 'open', 'value', 'checked', 'selected', 'role', 'href', 'src', 'placeholder', 'readonly', 'required',
+    'aria-expanded', 'aria-selected', 'aria-checked', 'aria-disabled', 'aria-hidden', 'aria-busy', 'aria-label', 'aria-pressed', 'aria-current', 'aria-valuenow',
+  ]);
   const keyOf = new WeakMap();
   const byKey = new Map();
   const isOverlayNode = (n) => {
@@ -26,11 +32,20 @@
   };
   const mo = new MutationObserver((recs) => {
     for (const r of recs) {
-      if (!isOverlayRec(r)) muts++;
+      if (isOverlayRec(r)) continue;
+      muts++;
+      if (r.type === 'childList') {
+        structMuts++;
+        quietMuts++;
+      } else if (r.type === 'characterData') {
+        quietMuts++;
+      } else if (r.type === 'attributes' && QUIET_ATTRS.has(r.attributeName)) {
+        quietMuts++;
+      }
     }
   });
   try { mo.observe(document, { subtree: true, childList: true, attributes: true, characterData: true }); } catch (e) {}
-  for (const ev of ['input', 'change', 'scroll']) document.addEventListener(ev, () => { muts++; }, true);
+  for (const ev of ['input', 'change', 'scroll']) document.addEventListener(ev, () => { muts++; quietMuts++; }, true);
 
   const key = (el) => {
     let k = keyOf.get(el);
@@ -168,17 +183,23 @@
     if (el.required === true || el.getAttribute('aria-required') === 'true') f.push('required');
     return f;
   };
-  const deepActive = () => {
-    let a = document.activeElement;
-    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+  // Closed shadow roots discovered via CDP DOM.getDocument(pierce: true) + DOM.resolveNode.
+  const closedByHost = new WeakMap();
+  const extraRoots = [];
+  const deepActive = (start) => {
+    let a = start !== undefined ? start : document.activeElement;
+    while (a) {
+      const sr = a.shadowRoot || closedByHost.get(a);
+      if (!sr || !sr.activeElement || sr.activeElement === a) break;
+      a = sr.activeElement;
+    }
     return a;
   };
 
-  // Closed shadow roots discovered via CDP DOM.getDocument(pierce: true) + DOM.resolveNode.
-  const extraRoots = [];
   const addShadowRoot = (sr) => {
     if (!sr || typeof sr.querySelectorAll !== 'function') return false;
     if (sr.host && sr.host.hasAttribute && sr.host.hasAttribute('data-cua-overlay')) return false;
+    if (sr.host) closedByHost.set(sr.host, sr);
     for (let i = extraRoots.length - 1; i >= 0; i--) {
       const r = extraRoots[i].deref();
       if (!r || (r.host && !r.host.isConnected)) {
@@ -192,29 +213,63 @@
   };
 
   // Roots to search: the document, open shadow roots, CDP-pierced closed shadow roots, same-origin iframes.
+  // Cache discovered open shadow hosts across attribute/text mutations so large SPAs skip querySelectorAll('*').
+  let cachedStructMuts = -1;
+  let cachedShadowHosts = [];
   const roots = () => {
     const out = [];
     const seenRoots = new Set();
-    const visit = (root, ox, oy, depth) => {
+    const rescan = cachedStructMuts !== structMuts;
+    if (rescan) {
+      cachedShadowHosts = [];
+      cachedStructMuts = structMuts;
+    }
+    const visit = (root, ox, oy, depth, scanOpen) => {
       if (!root || seenRoots.has(root)) return;
       seenRoots.add(root);
       out.push({ root, ox, oy });
       if (depth > 4) return;
-      const all = root.querySelectorAll('*');
-      for (const e of all) {
-        if (e.hasAttribute && e.hasAttribute('data-cua-overlay')) continue;
-        if (e.shadowRoot) visit(e.shadowRoot, ox, oy, depth + 1);
-        if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') {
+      if (scanOpen) {
+        const all = root.querySelectorAll('*');
+        for (const e of all) {
+          if (e.hasAttribute && e.hasAttribute('data-cua-overlay')) continue;
+          if (e.shadowRoot) {
+            cachedShadowHosts.push(new WeakRef(e));
+            visit(e.shadowRoot, ox, oy, depth + 1, true);
+          }
+          if (e.tagName === 'IFRAME' || e.tagName === 'FRAME') {
+            let d = null;
+            try { d = e.contentDocument; } catch (x) {}
+            if (d && d.documentElement) {
+              const r = e.getBoundingClientRect();
+              visit(d, ox + r.left + e.clientLeft, oy + r.top + e.clientTop, depth + 1, true);
+            }
+          }
+        }
+      } else {
+        const frames = root.querySelectorAll('iframe, frame');
+        for (const e of frames) {
           let d = null;
           try { d = e.contentDocument; } catch (x) {}
           if (d && d.documentElement) {
             const r = e.getBoundingClientRect();
-            visit(d, ox + r.left + e.clientLeft, oy + r.top + e.clientTop, depth + 1);
+            visit(d, ox + r.left + e.clientLeft, oy + r.top + e.clientTop, depth + 1, false);
           }
         }
       }
     };
-    visit(document, 0, 0, 0);
+    visit(document, 0, 0, 0, rescan);
+    if (!rescan) {
+      for (let i = cachedShadowHosts.length - 1; i >= 0; i--) {
+        const host = cachedShadowHosts[i].deref();
+        if (!host || !host.isConnected || !host.shadowRoot) {
+          cachedShadowHosts.splice(i, 1);
+          continue;
+        }
+        const { ox, oy } = frameOffset(host);
+        visit(host.shadowRoot, ox, oy, 1, false);
+      }
+    }
     for (let i = extraRoots.length - 1; i >= 0; i--) {
       const sr = extraRoots[i].deref();
       if (!sr || (sr.host && !sr.host.isConnected)) {
@@ -222,7 +277,7 @@
         continue;
       }
       const { ox, oy } = sr.host ? frameOffset(sr.host) : { ox: 0, oy: 0 };
-      visit(sr, ox, oy, 1);
+      visit(sr, ox, oy, 1, rescan);
     }
     return out;
   };
@@ -282,29 +337,48 @@
         els.push([key(el), role, name, valueOf(el, role), flagsOf(el), r.left + ox, r.top + oy, r.width, r.height]);
       }
     }
-    // Clickable elements that only show a pointer cursor (common in SPAs).
-    if (els.length < limit && document.body) {
-      const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT, {
-        acceptNode: (e) => (seen.has(e) && roleOf(e) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT),
-      });
+    // Clickable elements that only show a pointer cursor (common in SPAs, including shadow roots).
+    const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'META', 'LINK', 'BR', 'HR', 'SVG', 'PATH', 'G', 'DEFS', 'OPTION', 'HEAD', 'TITLE', 'RECT', 'CIRCLE', 'LINE', 'POLYGON']);
+    if (els.length < limit) {
       let visited = 0;
-      for (let e = walker.nextNode(); e && visited < 4000 && els.length < limit; e = walker.nextNode()) {
-        visited++;
-        if (seen.has(e)) continue;
-        const r = e.getBoundingClientRect();
-        if (r.width < 4 || r.height < 4 || r.width > vw * 0.9) continue;
-        const inView = r.right > 0 && r.bottom > 0 && r.left < vw && r.top < vh;
-        if (!inView && !all) continue;
-        const cs = getComputedStyle(e);
-        if (cs.cursor !== 'pointer') continue;
-        const p = e.parentElement;
-        if (p && getComputedStyle(p).cursor === 'pointer') continue;
-        if (cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) continue;
-        const name = clean(e.getAttribute('aria-label')) || text(e).slice(0, 200) || clean(e.getAttribute('title'));
-        if (!name) continue;
-        if (inView && covered(e, r, 0, 0, vw, vh)) continue;
-        seen.add(e);
-        els.push([key(e), 'click', name, null, [], r.left, r.top, r.width, r.height]);
+      const cursorCache = new WeakMap();
+      const cursorOf = (el) => {
+        let c = cursorCache.get(el);
+        if (c === undefined) {
+          c = getComputedStyle(el).cursor;
+          cursorCache.set(el, c);
+        }
+        return c;
+      };
+      for (const { root, ox, oy } of roots()) {
+        const startNode = root === document ? document.body : root;
+        if (!startNode || visited >= 4000 || els.length >= limit) break;
+        const walker = document.createTreeWalker(startNode, NodeFilter.SHOW_ELEMENT, {
+          acceptNode: (e) => {
+            if (SKIP_TAGS.has(e.tagName)) return NodeFilter.FILTER_REJECT;
+            if (e.hasAttribute && e.hasAttribute('data-cua-overlay')) return NodeFilter.FILTER_REJECT;
+            if (seen.has(e) && roleOf(e)) return NodeFilter.FILTER_REJECT;
+            return NodeFilter.FILTER_ACCEPT;
+          },
+        });
+        for (let e = walker.nextNode(); e && visited < 4000 && els.length < limit; e = walker.nextNode()) {
+          visited++;
+          if (seen.has(e)) continue;
+          const r = e.getBoundingClientRect();
+          if (r.width < 4 || r.height < 4 || r.width > vw * 0.9) continue;
+          const inView = r.right + ox > 0 && r.bottom + oy > 0 && r.left + ox < vw && r.top + oy < vh;
+          if (!inView && !all) continue;
+          if (cursorOf(e) !== 'pointer') continue;
+          const p = e.parentElement;
+          if (p && cursorOf(p) === 'pointer') continue;
+          const cs = getComputedStyle(e);
+          if (cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) continue;
+          const name = clean(e.getAttribute('aria-label')) || text(e).slice(0, 200) || clean(e.getAttribute('title'));
+          if (!name) continue;
+          if (inView && covered(e, r, ox, oy, vw, vh)) continue;
+          seen.add(e);
+          els.push([key(e), 'click', name, null, [], r.left + ox, r.top + oy, r.width, r.height]);
+        }
       }
     }
     return Object.assign(view(), { t: document.title, u: location.href, els, off });
@@ -384,38 +458,6 @@
         if (ok) return ok;
         h = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
       }
-    }
-    const tryDismissCookieOverlay = (cover) => {
-      let cur = cover;
-      let box = null;
-      for (let i = 0; cur && i < 10; i++, cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host)) {
-        if (cur === document.body || cur === document.documentElement) break;
-        const idc = ((cur.id || '') + ' ' + (typeof cur.className === 'string' ? cur.className : '') + ' ' + (cur.getAttribute('aria-label') || '') + ' ' + (cur.getAttribute('role') || '')).toLowerCase();
-        const st = getComputedStyle(cur);
-        const floating = st.position === 'fixed' || st.position === 'sticky' || cur.getAttribute('role') === 'dialog' || cur.getAttribute('aria-modal') === 'true';
-        if (floating && /(cookie|consent|gdpr|onetrust|cookiebot|didomi|cmp-|privacy-banner|куки)/.test(idc)) {
-          box = cur;
-          break;
-        }
-      }
-      if (!box) return false;
-      const btns = box.querySelectorAll('button, [role="button"], a[href="#"], input[type="button"]');
-      for (const b of btns) {
-        const br = b.getBoundingClientRect();
-        if (br.width < 12 || br.height < 12) continue;
-        const label = ((b.innerText || b.value || b.getAttribute('aria-label') || '')).trim().toLowerCase();
-        if (/^(accept( all)?|allow( all)?|agree|i agree|got it|ok|reject( all)?|decline|close|принять( все)?|согласен|понятно|закрыть|ок)$/.test(label)) {
-          try { b.click(); return true; } catch (e) { return false; }
-        }
-      }
-      return false;
-    };
-    if (h && tryDismissCookieOverlay(h)) {
-      ({ ox, oy } = frameOffset(el));
-      r = el.getBoundingClientRect();
-      ok = hitPoint(el, r, ox, oy, vw, vh);
-      if (ok) return ok;
-      h = doc.elementFromPoint(r.left + r.width / 2, r.top + r.height / 2);
     }
     const d = describe(h);
     return { err: 'covered', by: d.key, byText: d.text, x: r.left + r.width / 2 + ox, y: r.top + r.height / 2 + oy };
@@ -524,19 +566,14 @@
   };
 
   const bodyText = () => {
-    let out = document.body ? (document.body.innerText || '') : '';
-    if (extraRoots.length) {
-      for (let i = extraRoots.length - 1; i >= 0; i--) {
-        const sr = extraRoots[i].deref();
-        if (!sr || (sr.host && !sr.host.isConnected)) {
-          extraRoots.splice(i, 1);
-          continue;
-        }
-        const t = clean(sr.textContent);
-        if (t) out += '\n' + t;
-      }
+    const parts = [];
+    if (document.body && document.body.innerText) parts.push(document.body.innerText);
+    for (const { root } of roots()) {
+      if (root === document) continue;
+      const t = root.body ? (root.body.innerText || '') : clean(root.textContent);
+      if (t) parts.push(t);
     }
-    return out;
+    return parts.join('\n');
   };
 
   const check = (c) => {
@@ -577,11 +614,12 @@
     setTimeout(tick, 20);
   });
 
-  // Resolves once the DOM has not changed for `quiet` ms (`first` ms if it never changed) or at `max` ms.
+  // Resolves once semantic DOM state has not changed for `quiet` ms (`first` ms if it never changed) or at `max` ms.
+  // Ignores pure animation style/class churn (`quietMuts`) so spinners on SPAs never stall every click.
   // `throttled`: a hidden tab's timers fire once a second, so idle-priority tasks wake it instead.
   const waitQuiet = (quiet, max, first = quiet, throttled = false) => new Promise((res) => {
-    const t0 = performance.now(), m0 = muts;
-    let last = muts, lastChange = t0, done = false, queued = false, ticking = false, timer = 0, armed = false, ch = null;
+    const t0 = performance.now(), m0 = quietMuts;
+    let last = quietMuts, lastChange = t0, done = false, queued = false, ticking = false, timer = 0, armed = false, ch = null;
     const spin = throttled && document.hidden;
     const onTick = () => { ticking = false; probe(); };
     const tick = () => {
@@ -600,7 +638,7 @@
       queued = false;
       if (done) return;
       const now = performance.now();
-      if (muts !== last) { last = muts; lastChange = now; }
+      if (quietMuts !== last) { last = quietMuts; lastChange = now; }
       const quietAt = lastChange + (last === m0 ? first : quiet);
       if ((now >= quietAt && document.readyState !== 'loading') || now >= t0 + max) { fin(now); return; }
       if (spin) {
@@ -646,7 +684,9 @@
   const findLoc = (l) => {
     const m = /^css=(.+?) role=/.exec(l);
     if (m) {
-      try { const el = document.querySelector(m[1]); if (el && visibleBox(el)) return key(el); } catch (e) {}
+      for (const { root } of roots()) {
+        try { const el = root.querySelector(m[1]); if (el && visibleBox(el)) return key(el); } catch (e) {}
+      }
     }
     const rm = /role=(\S+) name="(.*)"$/.exec(l);
     if (!rm) return null;
@@ -679,8 +719,10 @@
     for (let depth = 0; depth < 8; depth++) {
       let cur = doc.elementFromPoint(x, y);
       if (!cur) return el ? { el, x, y } : null;
-      while (cur && cur.shadowRoot && cur.shadowRoot.elementFromPoint) {
-        const inner = cur.shadowRoot.elementFromPoint(x, y);
+      while (cur) {
+        const sr = cur.shadowRoot || closedByHost.get(cur);
+        if (!sr || !sr.elementFromPoint) break;
+        const inner = sr.elementFromPoint(x, y);
         if (!inner || inner === cur) break;
         cur = inner;
       }
@@ -1225,6 +1267,7 @@
 
   window.__cua = {
     snap, point, box, view, focus, setValue, valueNow, select, findOption, check, wait, settle, loc, findLoc, el: find,
+    deepActive, deepElementFromPoint,
     addShadowRoot, actClick, actHover, actDrag, actMouse, actType, actKey, actWheel, exportStorage, layout, captchaState, hudInit, hudMove, hudKey, hudOff,
     text: () => bodyText().slice(0, 60000), fp: () => location.href + '#' + muts, waitQuiet,
     selection: () => String(window.getSelection ? window.getSelection() : ''),

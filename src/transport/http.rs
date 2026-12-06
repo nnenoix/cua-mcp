@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,24 +37,80 @@ fn answers(m: &Value, id: &Value) -> bool {
     &m["id"] == id && (m.get("result").is_some() || m.get("error").is_some())
 }
 
+struct Waiter {
+    token: u64,
+    streaming: bool,
+    tx: Sender<Value>,
+}
+
 #[derive(Default)]
 struct HttpOut {
-    waiters: Mutex<HashMap<String, Sender<Value>>>,
+    next_token: AtomicU64,
+    waiters: Mutex<HashMap<String, Waiter>>,
+}
+
+struct WaiterGuard<'a> {
+    out: &'a HttpOut,
+    key: String,
+    token: u64,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut w = self.out.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if w.get(&self.key).is_some_and(|e| e.token == self.token) {
+            w.remove(&self.key);
+        }
+    }
+}
+
+impl HttpOut {
+    fn register_waiter(&self, key: String, streaming: bool, tx: Sender<Value>) -> Result<WaiterGuard<'_>, String> {
+        let mut w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        if w.contains_key(&key) {
+            return Err(format!("duplicate in-flight request id {key}"));
+        }
+        let token = self.next_token.fetch_add(1, Ordering::Relaxed);
+        w.insert(key.clone(), Waiter { token, streaming, tx });
+        Ok(WaiterGuard { out: self, key, token })
+    }
 }
 
 impl Outbox for HttpOut {
     fn send(&self, msg: Value) {
+        self.send_for(None, msg);
+    }
+
+    fn send_for(&self, req_key: Option<&str>, msg: Value) {
         let is_response = msg.get("id").is_some() && (msg.get("result").is_some() || msg.get("error").is_some());
-        let w = self.waiters.lock().unwrap();
+        let w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         if is_response {
-            if let Some(tx) = w.get(&msg["id"].to_string()) {
-                let _ = tx.send(msg);
+            if let Some(entry) = w.get(&msg["id"].to_string()) {
+                let _ = entry.tx.send(msg);
             }
-        } else {
-            // Server-to-client requests (elicitation) go to every open call stream of this session.
-            for tx in w.values() {
-                let _ = tx.send(msg.clone());
+            return;
+        }
+        if let Some(k) = req_key {
+            if let Some(entry) = w.get(k)
+                && entry.streaming
+            {
+                let _ = entry.tx.send(msg);
             }
+            return;
+        }
+        // Fallback for untargeted server messages: send only to SSE streams.
+        for entry in w.values() {
+            if entry.streaming {
+                let _ = entry.tx.send(msg.clone());
+            }
+        }
+    }
+
+    fn supports_server_requests(&self, req_key: Option<&str>) -> bool {
+        let w = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        match req_key {
+            Some(k) => w.get(k).is_some_and(|e| e.streaming),
+            None => w.values().any(|e| e.streaming),
         }
     }
 }
@@ -119,6 +175,7 @@ impl Drop for InFlight<'_> {
     }
 }
 
+#[derive(Debug)]
 struct Request {
     method: String,
     path: String,
@@ -181,7 +238,12 @@ fn read_request(r: &mut impl BufRead) -> Result<Option<Request>, Refusal> {
             break;
         }
         if let Some((k, v)) = h.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if matches!(key.as_str(), "content-length" | "transfer-encoding" | "host") && headers.contains_key(&key) {
+                return Err(bad(format!("duplicate {key} header")));
+            }
+            headers.insert(key, val);
         }
     }
     let body = match (headers.get("transfer-encoding"), headers.get("content-length")) {
@@ -214,9 +276,15 @@ fn read_line_within(r: &mut impl BufRead, max: usize) -> Result<String, Refusal>
 /// chunk's data and CRLF, a last chunk of size 0, then trailers up to an empty line.
 fn read_chunked(r: &mut impl BufRead) -> Result<Vec<u8>, Refusal> {
     let mut body = Vec::new();
+    let mut framing: usize = 0;
     loop {
-        let line = read_line_within(r, MAX_HEADERS)?;
-        if !line.ends_with('\n') {
+        let left = MAX_HEADERS.saturating_sub(framing);
+        if left == 0 {
+            return Err(bad("chunk framing too large"));
+        }
+        let line = read_line_within(r, left)?;
+        framing += line.len();
+        if !line.ends_with('\n') || framing > MAX_HEADERS {
             return Err(bad("chunk size line too long or truncated"));
         }
         let size = line.split(';').next().unwrap_or("").trim();
@@ -231,19 +299,89 @@ fn read_chunked(r: &mut impl BufRead) -> Result<Vec<u8>, Refusal> {
         let start = body.len();
         body.resize(start + n, 0);
         r.read_exact(&mut body[start..])?;
-        if !matches!(read_line_within(r, 2)?.as_str(), "\r\n" | "\n") {
+        let crlf = read_line_within(r, 2)?;
+        framing = framing.saturating_add(crlf.len());
+        if !matches!(crlf.as_str(), "\r\n" | "\n") {
             return Err(bad("chunk data longer than its size"));
         }
+        if framing > MAX_HEADERS {
+            return Err(bad("chunk framing too large"));
+        }
     }
-    let mut total = 0;
     loop {
-        let line = read_line_within(r, MAX_HEADERS + 1 - total)?;
-        total += line.len();
-        if !line.ends_with('\n') || total > MAX_HEADERS {
+        let left = MAX_HEADERS.saturating_sub(framing);
+        if left == 0 {
+            return Err(bad("trailers too large or truncated"));
+        }
+        let line = read_line_within(r, left)?;
+        framing += line.len();
+        if !line.ends_with('\n') || framing > MAX_HEADERS {
             return Err(bad("trailers too large or truncated"));
         }
         if line.trim_end().is_empty() {
             return Ok(body);
+        }
+    }
+}
+
+/// Wraps a `TcpStream` to enforce a wall-clock per-request read deadline while allowing a longer
+/// idle wait between keep-alive requests; resets the read timeout on the first byte of each request.
+struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Option<Instant>,
+    request_timeout: Duration,
+    idle_timed_out: bool,
+}
+
+impl DeadlineStream {
+    fn new(stream: TcpStream, request_timeout: Duration) -> Self {
+        let mut ds = Self { stream, deadline: None, request_timeout, idle_timed_out: false };
+        ds.start_request();
+        ds
+    }
+
+    fn start_request(&mut self) {
+        self.idle_timed_out = false;
+        let deadline = Instant::now() + self.request_timeout;
+        self.deadline = Some(deadline);
+        let _ = self.stream.set_read_timeout(Some(self.request_timeout));
+    }
+
+    fn set_idle(&mut self, idle: Duration) {
+        self.idle_timed_out = false;
+        self.deadline = None;
+        let _ = self.stream.set_read_timeout(Some(idle));
+    }
+
+    fn is_idle_timeout(&self) -> bool {
+        self.idle_timed_out
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(deadline) = self.deadline {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "request read deadline exceeded"));
+            }
+            let _ = self.stream.set_read_timeout(Some(rem));
+        }
+        match self.stream.read(buf) {
+            Ok(n) => {
+                if self.deadline.is_none() && n > 0 {
+                    self.start_request();
+                }
+                Ok(n)
+            }
+            Err(e) => {
+                if self.deadline.is_none()
+                    && matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock)
+                {
+                    self.idle_timed_out = true;
+                }
+                Err(e)
+            }
         }
     }
 }
@@ -308,19 +446,19 @@ impl Server {
         // `accept()` already incremented `active_conns` before spawning; compensate so net count is +1.
         self.active_conns.fetch_sub(1, Ordering::SeqCst);
         let _ = stream.set_nodelay(true);
-        let _ = stream.set_read_timeout(Some(HEADER_READ_TIMEOUT));
         let Ok(mut w) = stream.try_clone() else { return };
-        let mut r = BufReader::new(stream);
+        let mut r = BufReader::new(DeadlineStream::new(stream, HEADER_READ_TIMEOUT));
         loop {
             let req = match read_request(&mut r) {
                 Ok(Some(req)) => req,
                 Ok(None) => return,
                 Err(e) => {
-                    let _ = respond(&mut w, e.status, "text/plain", &[], e.why.as_bytes());
+                    if !r.get_ref().is_idle_timeout() {
+                        let _ = respond(&mut w, e.status, "text/plain", &[], e.why.as_bytes());
+                    }
                     return;
                 }
             };
-            let _ = r.get_ref().set_read_timeout(Some(IDLE_READ_TIMEOUT));
             *self.state.last_activity.lock().unwrap() = Instant::now();
             // A client that asked to close waits for the end of the stream, not for a timeout.
             let close = req.header("connection").is_some_and(|v| v.eq_ignore_ascii_case("close"));
@@ -329,7 +467,14 @@ impl Server {
                 self.handle(&req, &mut w)
             };
             match handled {
-                Ok(true) if !close => continue,
+                Ok(true) if !close => {
+                    if r.buffer().is_empty() {
+                        r.get_mut().set_idle(IDLE_READ_TIMEOUT);
+                    } else {
+                        r.get_mut().start_request();
+                    }
+                    continue;
+                }
                 _ => return,
             }
         }
@@ -413,13 +558,18 @@ impl Server {
         };
         let id = id.clone();
         let key = id.to_string();
-        let (tx, rx) = mpsc::channel();
-        hs.out.waiters.lock().unwrap().insert(key.clone(), tx);
         let streaming = method == "tools/call" && req.header("accept").is_some_and(|a| a.contains("text/event-stream"));
+        let (tx, rx) = mpsc::channel();
+        let _waiter = match hs.out.register_waiter(key, streaming, tx) {
+            Ok(g) => g,
+            Err(why) => {
+                let b = protocol::err(&id, &protocol::RpcError::new(protocol::INVALID_REQUEST, why)).to_string();
+                respond(w, "409 Conflict", "application/json", &[("Mcp-Session-Id", sid)], b.as_bytes())?;
+                return Ok(true);
+            }
+        };
         hs.sess.handle(msg);
-        let res = if streaming { self.stream(w, &sid, &id, &rx) } else { self.single(w, &sid, &id, &rx) };
-        hs.out.waiters.lock().unwrap().remove(&key);
-        res
+        if streaming { self.stream(w, &sid, &id, &rx) } else { self.single(w, &sid, &id, &rx) }
     }
 
     fn single(&self, w: &mut TcpStream, sid: &str, id: &Value, rx: &mpsc::Receiver<Value>) -> std::io::Result<bool> {
@@ -471,13 +621,17 @@ impl Server {
     }
 
     fn expire_sessions(&self, now: Instant) {
-        let mut g = self.sessions.lock().unwrap();
-        let stale: Vec<String> =
-            g.iter().filter(|(_, s)| now.saturating_duration_since(*s.last.lock().unwrap()) > SESSION_TTL).map(|(k, _)| k.clone()).collect();
-        for k in stale {
-            if let Some(s) = g.remove(&k) {
-                s.sess.close();
-            }
+        let expired: Vec<Arc<HttpSession>> = {
+            let mut g = self.sessions.lock().unwrap();
+            let stale: Vec<String> = g
+                .iter()
+                .filter(|(_, s)| now.saturating_duration_since(*s.last.lock().unwrap()) > SESSION_TTL)
+                .map(|(k, _)| k.clone())
+                .collect();
+            stale.into_iter().filter_map(|k| g.remove(&k)).collect()
+        };
+        for s in expired {
+            s.sess.close();
         }
     }
 }
@@ -602,5 +756,93 @@ mod tests {
         assert_eq!(status(big_line.as_bytes()), "400 Bad Request");
         let big_hdr = format!("GET / HTTP/1.1\r\nX-Pad: {}\r\n\r\n", "y".repeat(MAX_HEADERS + 64));
         assert_eq!(status(big_hdr.as_bytes()), "400 Bad Request");
+    }
+
+    #[test]
+    fn duplicate_framing_or_host_headers_are_rejected() {
+        assert_eq!(
+            status(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"),
+            "400 Bad Request"
+        );
+        assert_eq!(
+            status(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:1\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"),
+            "400 Bad Request"
+        );
+        assert_eq!(
+            status(b"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:1\r\nHost: evil.example\r\n\r\n"),
+            "400 Bad Request"
+        );
+    }
+
+    #[test]
+    fn chunked_framing_cumulative_bytes_are_capped() {
+        let mut raw = CHUNKED.as_bytes().to_vec();
+        // Many small 1-byte chunks whose cumulative framing lines exceed MAX_HEADERS.
+        for _ in 0..((MAX_HEADERS / 5) + 10) {
+            raw.extend_from_slice(b"1\r\na\r\n");
+        }
+        raw.extend_from_slice(b"0\r\n\r\n");
+        assert_eq!(status(&raw), "400 Bad Request");
+    }
+
+    #[test]
+    fn waiter_guard_rejects_duplicate_id_and_cleans_up_on_drop() {
+        let out = HttpOut::default();
+        let (tx1, rx1) = mpsc::channel();
+        let g1 = out.register_waiter("1".into(), true, tx1).unwrap();
+        let (tx2, _rx2) = mpsc::channel();
+        assert!(out.register_waiter("1".into(), true, tx2).is_err(), "active duplicate id must be rejected");
+        out.send(json!({"jsonrpc": "2.0", "id": 1, "result": {"ok": true}}));
+        assert_eq!(rx1.try_recv().unwrap()["result"]["ok"], json!(true));
+        drop(g1);
+        assert!(out.waiters.lock().unwrap().is_empty(), "guard drop must remove waiter");
+        let (tx3, _rx3) = mpsc::channel();
+        let _g3 = out.register_waiter("1".into(), false, tx3).unwrap();
+    }
+
+    #[test]
+    fn sse_server_requests_route_only_to_target_stream_and_reject_non_sse() {
+        let out = HttpOut::default();
+        let (tx_a, rx_a) = mpsc::channel();
+        let (tx_b, rx_b) = mpsc::channel();
+        let (tx_json, _rx_json) = mpsc::channel();
+        let _ga = out.register_waiter("1".into(), true, tx_a).unwrap();
+        let _gb = out.register_waiter("2".into(), true, tx_b).unwrap();
+        let _gj = out.register_waiter("3".into(), false, tx_json).unwrap();
+        assert!(out.supports_server_requests(Some("1")));
+        assert!(!out.supports_server_requests(Some("3")));
+        let elicit = json!({"jsonrpc": "2.0", "id": 99, "method": "elicitation/create", "params": {}});
+        out.send_for(Some("1"), elicit.clone());
+        assert_eq!(rx_a.try_recv().unwrap()["id"], json!(99));
+        assert!(rx_b.try_recv().is_err(), "sibling SSE stream must not receive another call's elicitation");
+    }
+
+    #[test]
+    fn deadline_stream_enforces_wall_clock_deadline_and_resets_after_idle() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(addr).unwrap();
+            let _ = c.set_nodelay(true);
+            // Send first tiny request, wait briefly (simulating keep-alive idle), then trickle bytes past deadline.
+            c.write_all(b"GET /mcp HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+            std::thread::sleep(Duration::from_millis(60));
+            for b in b"POST /mcp HTTP/1.1\r\nHost: x\r\nX-Slow: 1234567890\r\n\r\n" {
+                if c.write_all(&[*b]).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        });
+        let (server_stream, _) = listener.accept().unwrap();
+        let mut r = BufReader::new(DeadlineStream::new(server_stream, Duration::from_millis(120)));
+        let req1 = read_request(&mut r).unwrap().unwrap();
+        assert_eq!(req1.method, "GET");
+        r.get_mut().set_idle(Duration::from_secs(5));
+        let t0 = Instant::now();
+        let err = read_request(&mut r).unwrap_err();
+        assert_eq!(err.status, "400 Bad Request");
+        assert!(t0.elapsed() < Duration::from_secs(2), "wall-clock deadline should cut off trickle promptly");
+        let _ = client.join();
     }
 }

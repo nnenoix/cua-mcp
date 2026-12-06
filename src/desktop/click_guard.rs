@@ -131,12 +131,20 @@ fn speed(a: &MouseSample, b: &MouseSample) -> f64 {
     if ms > 0.0 { distance(a, b) / ms } else { 0.0 }
 }
 
-/// px/ms over the last PACE, counting no motion from before `since`.
+/// px/ms over the last PACE (or across a longer stall gap), counting no motion from before `since`.
 fn pace(samples: &[MouseSample], since: Duration) -> f64 {
     let Some(last) = samples.last() else { return 0.0 };
+    if last.t <= since {
+        return 0.0;
+    }
     let from = since.max(last.t.saturating_sub(PACE));
-    let start = samples.iter().find(|s| s.t >= from).unwrap_or(last);
-    distance(start, last) / millis(PACE)
+    let start = samples
+        .iter()
+        .rfind(|s| s.t <= from && s.t >= since)
+        .or_else(|| samples.iter().find(|s| s.t >= since))
+        .unwrap_or(last);
+    let elapsed = last.t.saturating_sub(start.t).max(PACE);
+    distance(start, last) / millis(elapsed)
 }
 
 /// The user's mouse and a clock, so the timing loop runs without Win32 in tests.
@@ -163,7 +171,7 @@ pub fn wait_for_quiet(mouse: &mut impl Mouse) -> Verdict {
         samples.push(mouse.sample());
         match decide(&samples) {
             Decision::Fire(cause) => {
-                let waited = samples[samples.len() - 1].t - samples[0].t;
+                let waited = samples[samples.len() - 1].t.saturating_sub(samples[0].t);
                 return Verdict { cause, waited, held };
             }
             Decision::Wait(Hold::Probe) => {}
@@ -341,5 +349,17 @@ mod tests {
         assert_eq!(decide(&[s(0, 0, LEFT)]), Decision::Wait(Hold::ButtonDown));
         assert_eq!(decide(&[s(0, 0, UP)]), Decision::Wait(Hold::Probe));
         assert_eq!(decide(&[s(0, 0, UP), s(2, 0, UP), s(4, 0, UP)]), Decision::Fire(Cause::Clear));
+    }
+
+    #[test]
+    fn pace_handles_scheduling_stall_wider_than_window() {
+        let s = |t: u64, x: i32| MouseSample { t: ms(t), x, y: 0, buttons: UP };
+        // Fast flick (0..2), slowdown (2..6), then a 20 ms scheduling stall during which cursor sped up (40 px / 20 ms = 2.0 > FAST).
+        let fast_stall = [s(0, 0), s(2, 6), s(4, 7), s(6, 7), s(26, 47)];
+        assert_eq!(decide(&fast_stall), Decision::Fire(Cause::SpedUp));
+
+        // Same 20 ms stall with only 8 px slow drift (8 / 20 = 0.4 < FAST): must stay Decelerating, not fire SpedUp.
+        let slow_stall = [s(0, 0), s(2, 6), s(4, 7), s(6, 7), s(26, 15)];
+        assert_eq!(decide(&slow_stall), Decision::Wait(Hold::Decelerating));
     }
 }

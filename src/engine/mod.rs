@@ -141,6 +141,8 @@ pub enum DAction {
         mods: Mods,
         #[serde(default)]
         duration_ms: Option<u64>,
+        #[serde(default)]
+        human: bool,
     },
     MouseDown {
         at: Pointer,
@@ -441,8 +443,8 @@ pub trait Driver: Send + Sync {
     }
     /// Wait briefly after a CAPTCHA interaction for the widget to pass or open its challenge grid.
     fn settle_captcha(&self, _handle: &str, _timeout: Duration) {}
-    /// Tight physical-pixel bounding box of an active CAPTCHA challenge iframe (e.g. reCAPTCHA `bframe`).
-    fn captcha_challenge_region(&self, _handle: &str) -> Option<crate::vision::Region> {
+    /// Tight physical-pixel bounding box of an active CAPTCHA challenge iframe or DOM modal/slider.
+    fn captcha_challenge_region(&self, _handle: &str, _had_captcha_action: bool) -> Option<crate::vision::Region> {
         None
     }
     /// True when an intercepted browser file chooser dialog is open on `handle`.
@@ -607,6 +609,10 @@ pub struct Engine {
     dl_cursors: Mutex<HashMap<(u64, Kind), u64>>,
     leases: Mutex<HashMap<String, Lease>>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Foreground lane lock for Child Session (`isolate: child`) so parallel tool calls on distinct
+    /// child windows (e.g. Notepad + Calc) never fight over Session 2 focus or `SendInput`.
+    /// Strict lock order: `child_lane` MUST always be acquired before any per-target `op_lock`.
+    child_lane: Arc<Mutex<()>>,
     /// Per-session, per-host, time-limited grants for password entry.
     auth_grants: Mutex<HashMap<(u64, String, AuthScope), Instant>>,
     /// Per-session, per-host, per-parent-directory TTL grants for local file uploads.
@@ -619,9 +625,11 @@ pub struct Engine {
     captcha_sessions: Mutex<std::collections::HashSet<u64>>,
     /// Data directory for `config.json` hot-reload and `passwords.json`.
     data_dir: std::path::PathBuf,
-    /// When true, hot-reload `auth_allowlist` from `<data_dir>/config.json` on mtime change.
+    /// When true, hot-reload allowlists from `<data_dir>/config.json` on mtime change.
     watch_config: bool,
     live_auth_allow: Mutex<(Option<std::time::SystemTime>, Vec<String>)>,
+    live_upload_allow: Mutex<(Option<std::time::SystemTime>, Vec<String>)>,
+    live_net_write_allow: Mutex<(Option<std::time::SystemTime>, Vec<String>)>,
     pub skills: crate::skill::Skills,
     pub graph: crate::graph::UiGraph,
     /// Recently forgotten target ids (newest last).
@@ -695,6 +703,10 @@ fn arg_str<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
     args.get(k).and_then(Value::as_str).filter(|s| !s.is_empty())
 }
 
+pub(super) fn lock_or_recover<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 impl Engine {
     pub fn new(cfg: Config, drivers: Drivers) -> Arc<Engine> {
         Self::with_skills(cfg, drivers, crate::skill::Skills::new())
@@ -717,6 +729,7 @@ impl Engine {
             dl_cursors: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
+            child_lane: Arc::new(Mutex::new(())),
             auth_grants: Mutex::new(HashMap::new()),
             upload_grants: Mutex::new(HashMap::new()),
             net_write_grants: Mutex::new(HashMap::new()),
@@ -725,6 +738,8 @@ impl Engine {
             data_dir: crate::config::data_dir(),
             watch_config: false,
             live_auth_allow: Mutex::new((None, Vec::new())),
+            live_upload_allow: Mutex::new((None, Vec::new())),
+            live_net_write_allow: Mutex::new((None, Vec::new())),
             skills,
             graph: crate::graph::UiGraph::in_memory(),
             gone: Mutex::new(std::collections::VecDeque::new()),
@@ -743,6 +758,7 @@ impl Engine {
     #[cfg(test)]
     pub fn with_data_dir(cfg: Config, drivers: Drivers, dir: std::path::PathBuf, watch_config: bool) -> Arc<Engine> {
         let mut e = Arc::try_unwrap(Self::new(cfg, drivers)).ok().expect("unique engine");
+        e.skills = crate::skill::Skills::with_dir(dir.join("skills"));
         e.data_dir = dir;
         e.watch_config = watch_config;
         Arc::new(e)
@@ -766,6 +782,7 @@ impl Engine {
             dl_cursors: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
             locks: Mutex::new(HashMap::new()),
+            child_lane: Arc::new(Mutex::new(())),
             auth_grants: Mutex::new(HashMap::new()),
             upload_grants: Mutex::new(HashMap::new()),
             net_write_grants: Mutex::new(HashMap::new()),
@@ -774,6 +791,8 @@ impl Engine {
             data_dir: crate::config::data_dir(),
             watch_config: false,
             live_auth_allow: Mutex::new((None, Vec::new())),
+            live_upload_allow: Mutex::new((None, Vec::new())),
+            live_net_write_allow: Mutex::new((None, Vec::new())),
             skills: crate::skill::Skills::new(),
             graph: crate::graph::UiGraph::in_memory(),
             gone: Mutex::new(std::collections::VecDeque::new()),
@@ -805,14 +824,14 @@ impl Engine {
     /// A note the target's driver kept for the agent, if the call names a known target.
     fn note_for(&self, args: &Value) -> Option<String> {
         let id = arg_str(args, "target_id")?.trim();
-        let info = self.reg.lock().unwrap().entries.get(id).cloned()?;
+        let info = lock_or_recover(&self.reg).entries.get(id).cloned()?;
         self.running(info.kind)?.take_note(&info.handle)
     }
 
     /// A call on a target failed: if the target no longer exists, forget it now.
     fn forget_if_gone(&self, args: &Value) {
         let Some(id) = arg_str(args, "target_id").map(str::trim) else { return };
-        let Some(info) = self.reg.lock().unwrap().entries.get(id).cloned() else { return };
+        let Some(info) = lock_or_recover(&self.reg).entries.get(id).cloned() else { return };
         if self.running(info.kind).is_some_and(|d| !d.alive(&info.handle)) {
             self.forget(id);
         }
@@ -821,7 +840,7 @@ impl Engine {
     // ---------- drivers and targets ----------
 
     fn web(&self, start: bool) -> Result<Option<Arc<dyn Driver>>, String> {
-        let mut g = self.web.lock().unwrap();
+        let mut g = lock_or_recover(&self.web);
         if g.is_none() && start {
             let f = self.drivers.web.as_ref().ok_or("browser driver is not available")?;
             *g = Some(f()?);
@@ -837,7 +856,7 @@ impl Engine {
     }
 
     fn isolated(&self, mode: Isolate, start: bool) -> Result<Option<Arc<dyn Driver>>, String> {
-        let mut g = self.iso_slot(mode).lock().unwrap();
+        let mut g = lock_or_recover(self.iso_slot(mode));
         if g.is_none() && start {
             let iso = self.drivers.isolate.as_ref().ok_or("isolation is not available here")?;
             *g = Some((iso.start)(mode)?);
@@ -846,7 +865,7 @@ impl Engine {
     }
 
     fn user_driver(&self, start: bool) -> Result<Option<Arc<dyn Driver>>, String> {
-        let mut g = self.user_drv.lock().unwrap();
+        let mut g = lock_or_recover(&self.user_drv);
         if g.is_none() && start {
             let f = self.drivers.user.as_ref().ok_or("your browser cannot be used here")?;
             *g = Some(f()?);
@@ -857,10 +876,10 @@ impl Engine {
     /// The driver of a kind if it is already running (never starts one).
     fn running(&self, kind: Kind) -> Option<Arc<dyn Driver>> {
         match kind {
-            Kind::Tab => self.web.lock().unwrap().clone(),
+            Kind::Tab => lock_or_recover(&self.web).clone(),
             Kind::Window => self.drivers.desktop.clone(),
-            Kind::Session(mode) => self.iso_slot(mode).lock().unwrap().clone(),
-            Kind::User => self.user_drv.lock().unwrap().clone(),
+            Kind::Session(mode) => lock_or_recover(self.iso_slot(mode)).clone(),
+            Kind::User => lock_or_recover(&self.user_drv).clone(),
             Kind::AppCdp => self.app_cdp.has_attached().then(|| self.app_cdp.clone() as Arc<dyn Driver>),
         }
     }
@@ -938,7 +957,7 @@ impl Engine {
         self.baselines.lock().unwrap().retain(|(_, t), _| t != id);
         self.err_cursors.lock().unwrap().retain(|(_, t), _| t != id);
         self.leases.lock().unwrap().remove(id);
-        self.locks.lock().unwrap().remove(id);
+        lock_or_recover(&self.locks).remove(id);
         crate::vision::forget(id);
         if let Some(info) = info {
             if info.kind == Kind::User
@@ -958,23 +977,28 @@ impl Engine {
     }
 
     pub fn op_lock(&self, id: &str) -> Arc<Mutex<()>> {
-        self.locks.lock().unwrap().entry(id.to_string()).or_default().clone()
+        lock_or_recover(&self.locks).entry(id.to_string()).or_default().clone()
     }
 
     pub fn lease(&self, session: u64, id: &str) -> Result<(), String> {
-        {
-            let mut g = self.leases.lock().unwrap();
-            let now = Instant::now();
-            if let Some(l) = g.get(id)
-                && l.session != session && l.until > now {
-                    return Err(format!(
-                        "target {id} is leased by another client for {}s more; use another target",
-                        (l.until - now).as_secs().max(1)
-                    ));
-                }
-            g.insert(id.to_string(), Lease { session, until: now + Duration::from_secs(self.cfg.lease_secs) });
+        let mut reg = lock_or_recover(&self.reg);
+        let mut g = lock_or_recover(&self.leases);
+        let now = Instant::now();
+        if let Some(l) = g.get(id)
+            && l.session != session && l.until > now {
+                return Err(format!(
+                    "target {id} is leased by another client for {}s more; use another target",
+                    (l.until - now).as_secs().max(1)
+                ));
+            }
+        g.insert(id.to_string(), Lease { session, until: now + Duration::from_secs(self.cfg.lease_secs) });
+        if reg.entries.contains_key(id) {
+            reg.last_used.insert(id.to_string(), now);
+            if reg.opened.contains(id) {
+                reg.reusable.remove(id);
+                reg.opened_by.insert(id.to_string(), session);
+            }
         }
-        self.touch_target(Some(session), id, true);
         Ok(())
     }
 
@@ -984,7 +1008,7 @@ impl Engine {
 
     pub fn session_closed(&self, session: u64) {
         let detached_user: Vec<String> = {
-            let mut reg = self.reg.lock().unwrap();
+            let mut reg = lock_or_recover(&self.reg);
             let owned: Vec<String> = reg
                 .opened_by
                 .iter()
@@ -1001,15 +1025,15 @@ impl Engine {
             }
             user_ids
         };
-        self.leases.lock().unwrap().retain(|_, l| l.session != session);
-        self.baselines.lock().unwrap().retain(|(s, _), _| *s != session);
-        self.err_cursors.lock().unwrap().retain(|(s, _), _| *s != session);
-        self.dl_cursors.lock().unwrap().retain(|(s, _), _| *s != session);
-        self.auth_grants.lock().unwrap().retain(|(s, _, _), _| *s != session);
-        self.upload_grants.lock().unwrap().retain(|(s, _, _), _| *s != session);
-        self.net_write_grants.lock().unwrap().retain(|(s, _, _), _| *s != session);
-        self.live_sessions.lock().unwrap().remove(&session);
-        self.captcha_sessions.lock().unwrap().remove(&session);
+        lock_or_recover(&self.leases).retain(|_, l| l.session != session);
+        lock_or_recover(&self.baselines).retain(|(s, _), _| *s != session);
+        lock_or_recover(&self.err_cursors).retain(|(s, _), _| *s != session);
+        lock_or_recover(&self.dl_cursors).retain(|(s, _), _| *s != session);
+        lock_or_recover(&self.auth_grants).retain(|(s, _, _), _| *s != session);
+        lock_or_recover(&self.upload_grants).retain(|(s, _, _), _| *s != session);
+        lock_or_recover(&self.net_write_grants).retain(|(s, _, _), _| *s != session);
+        lock_or_recover(&self.live_sessions).remove(&session);
+        lock_or_recover(&self.captcha_sessions).remove(&session);
         self.skills.session_closed(session);
         self.trim_user_tab_pool();
         // Move any surviving warm-pool tabs out of the closed session's `cua #<id>` group into idle `cua`.
@@ -1017,7 +1041,7 @@ impl Engine {
             && let Some(drv) = self.running(Kind::User)
         {
             let surviving: Vec<String> = {
-                let reg = self.reg.lock().unwrap();
+                let reg = lock_or_recover(&self.reg);
                 detached_user
                     .into_iter()
                     .filter_map(|id| reg.entries.get(&id).map(|i| i.handle.clone()))
@@ -1030,7 +1054,7 @@ impl Engine {
     }
 
     pub fn session_opened(&self, session: u64, client: String) {
-        self.live_sessions.lock().unwrap().insert(session, client);
+        lock_or_recover(&self.live_sessions).insert(session, client);
     }
 
     /// True while the user's browser has an active `DevToolsActivePort` CDP connection that would
@@ -1039,8 +1063,9 @@ impl Engine {
         self.running(Kind::User).is_some_and(|d| d.has_live_user_cdp())
     }
 
-    /// Cleanly shut down running drivers before the master process exits.
+    /// Cleanly shut down running drivers and flush persisted state before the master process exits.
     pub fn shutdown(&self) {
+        self.graph.flush();
         for d in [
             self.running(Kind::User),
             self.running(Kind::AppCdp),
@@ -1058,10 +1083,10 @@ impl Engine {
 
     fn take_errors_for(&self, session: u64, id: &str, d: &dyn Driver, handle: &str) -> Vec<String> {
         let key = (session, id.to_string());
-        let since = self.err_cursors.lock().unwrap().get(&key).copied().unwrap_or(0);
+        let since = lock_or_recover(&self.err_cursors).get(&key).copied().unwrap_or(0);
         let (next, lines) = d.errors_since(handle, since);
         if next != since {
-            self.err_cursors.lock().unwrap().insert(key, next);
+            lock_or_recover(&self.err_cursors).insert(key, next);
         }
         lines
     }
@@ -1071,22 +1096,26 @@ impl Engine {
             return Vec::new();
         }
         let key = (session, kind);
-        let since = self.dl_cursors.lock().unwrap().get(&key).copied().unwrap_or(0);
+        let since = lock_or_recover(&self.dl_cursors).get(&key).copied().unwrap_or(0);
         let (next, lines) = d.downloads_since(since);
         if next != since {
-            self.dl_cursors.lock().unwrap().insert(key, next);
+            lock_or_recover(&self.dl_cursors).insert(key, next);
         }
         lines
     }
 
     pub fn active_targets(&self) -> usize {
-        self.reg.lock().unwrap().entries.len()
+        lock_or_recover(&self.reg).entries.len()
     }
 
     /// Targets the master opened that still exist; the ones that went away are forgotten here.
+    pub fn is_game_foreground(&self) -> bool {
+        (self.foreground_blocker)(&self.cfg.games).is_some()
+    }
+
     pub fn held_targets(&self) -> usize {
         let held: Vec<(String, TargetInfo)> = {
-            let reg = self.reg.lock().unwrap();
+            let reg = lock_or_recover(&self.reg);
             reg.opened.iter().filter_map(|id| reg.entries.get(id).map(|i| (id.clone(), i.clone()))).collect()
         };
         let mut live = 0;
@@ -1103,7 +1132,7 @@ impl Engine {
     /// Live child-session targets currently tracked by the master (both launched and listed).
     pub fn held_child_targets(&self) -> usize {
         let child_entries: Vec<(String, TargetInfo)> = {
-            let reg = self.reg.lock().unwrap();
+            let reg = lock_or_recover(&self.reg);
             reg.entries
                 .iter()
                 .filter(|(_, i)| i.kind == Kind::Session(Isolate::Child))
@@ -1125,15 +1154,15 @@ impl Engine {
 
     /// Take a snapshot and store it under the target's next rev.
     pub fn snap(&self, id: &str, info: &TargetInfo, d: &dyn Driver, all: bool) -> Result<(u64, Arc<Snapshot>), String> {
-        let primed = if all { None } else { self.views.lock().unwrap().get_mut(id).and_then(|v| v.primed.take()) };
+        let primed = if all { None } else { lock_or_recover(&self.views).get_mut(id).and_then(|v| v.primed.take()) };
         let raw = match primed {
             Some(raw) => raw,
             None => d.snapshot(&info.handle, all)?,
         };
         let title = raw.title.clone();
         let loc = raw.location.clone();
-        let r = self.views.lock().unwrap().entry(id.to_string()).or_default().ingest(raw);
-        let mut reg = self.reg.lock().unwrap();
+        let r = lock_or_recover(&self.views).entry(id.to_string()).or_default().ingest(raw);
+        let mut reg = lock_or_recover(&self.reg);
         if let Some(e) = reg.entries.get_mut(id) {
             if !title.is_empty() {
                 e.title = title;
@@ -1148,26 +1177,40 @@ impl Engine {
 
     /// Render the snapshot for this session: full the first time, a delta afterwards.
     pub fn render_for(&self, session: u64, id: &str, rev: u64, snap: &Snapshot, force_full: bool) -> String {
-        let base = self.baselines.lock().unwrap().get(&(session, id.to_string())).copied();
-        let prev = if force_full { None } else { base.and_then(|b| self.views.lock().unwrap().get(id).and_then(|v| v.get(b)).map(|s| (b, s))) };
-        self.baselines.lock().unwrap().insert((session, id.to_string()), rev);
+        self.render_for_budget(session, id, rev, snap, force_full, Some(model::FULL_BUDGET_CHARS))
+    }
+
+    pub fn render_for_budget(
+        &self,
+        session: u64,
+        id: &str,
+        rev: u64,
+        snap: &Snapshot,
+        force_full: bool,
+        max_chars: Option<usize>,
+    ) -> String {
+        let base = lock_or_recover(&self.baselines).get(&(session, id.to_string())).copied();
+        let prev = if force_full {
+            None
+        } else {
+            base.and_then(|b| lock_or_recover(&self.views).get(id).and_then(|v| v.get(b)).map(|s| (b, s)))
+        };
+        lock_or_recover(&self.baselines).insert((session, id.to_string()), rev);
         match prev {
             Some((b, p)) => model::format_delta(id, b, rev, &model::diff(&p, snap), snap),
-            None => model::format_full(id, rev, snap),
+            None => model::format_full_budget(id, rev, snap, max_chars),
         }
     }
 
     pub fn key_of(&self, id: &str, element: u32) -> Result<String, String> {
-        self.views
-            .lock()
-            .unwrap()
+        lock_or_recover(&self.views)
             .get(id)
             .and_then(|v| v.ids.key_of(element).map(str::to_string))
             .ok_or_else(|| format!("element [{element}] is unknown on {id}; observe again"))
     }
 
     pub fn locator_of(&self, id: &str, element: u32) -> Option<String> {
-        if let Some(l) = self.views.lock().unwrap().get(id).and_then(|v| v.locators.get(&element).cloned()) {
+        if let Some(l) = lock_or_recover(&self.views).get(id).and_then(|v| v.locators.get(&element).cloned()) {
             return Some(l);
         }
         let key = self.key_of(id, element).ok()?;
@@ -1179,7 +1222,7 @@ impl Engine {
     pub fn id_by_locator(&self, id: &str, locator: &str) -> Result<Option<u32>, String> {
         let (info, d) = self.resolve(id)?;
         let Some(key) = d.find(&info.handle, locator)? else { return Ok(None) };
-        Ok(Some(self.views.lock().unwrap().entry(id.to_string()).or_default().ids.id_for(&key)))
+        Ok(Some(lock_or_recover(&self.views).entry(id.to_string()).or_default().ids.id_for(&key)))
     }
 
     /// Replace `{{key:...}}` element references from drivers with the ids the model knows.
@@ -1187,7 +1230,7 @@ impl Engine {
         if !msg.contains("{{key:") {
             return msg;
         }
-        let views = self.views.lock().unwrap();
+        let views = lock_or_recover(&self.views);
         let mut out = String::with_capacity(msg.len());
         let mut rest = msg.as_str();
         while let Some(i) = rest.find("{{key:") {
@@ -1211,7 +1254,7 @@ impl Engine {
     }
 
     pub fn view_get(&self, id: &str, rev: u64) -> Option<Arc<Snapshot>> {
-        self.views.lock().unwrap().get(id).and_then(|v| v.get(rev))
+        lock_or_recover(&self.views).get(id).and_then(|v| v.get(rev))
     }
 }
 

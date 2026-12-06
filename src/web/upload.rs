@@ -72,26 +72,18 @@ impl WebDriver {
 
     pub(super) fn inject_files(&self, target: &str, into: Option<&str>, files: &[String], drop: bool) -> Result<(), String> {
         use base64::Engine as _;
-        // Chrome Native Messaging caps host->extension messages at 1 MB; base64 expands ~4/3 plus JSON overhead.
-        let max_inject_bytes: usize = if matches!(self.mode, WebMode::LiveBridge) {
-            700 * 1024
-        } else {
-            25 * 1024 * 1024
-        };
+        const MAX_INJECT_BYTES: usize = 25 * 1024 * 1024;
+        // Chrome Native Messaging caps host->extension messages at 1 MB; chunk base64 payloads above
+        // 512 KB into sequential staging calls so LiveBridge supports the full 25 MB limit too.
+        const BRIDGE_SINGLE_LIMIT: usize = 512 * 1024;
+        const BRIDGE_CHUNK_B64: usize = 480 * 1024;
         let mut total = 0usize;
-        let mut payload = Vec::with_capacity(files.len());
+        let mut encoded: Vec<(String, &'static str, String)> = Vec::with_capacity(files.len());
         for path in files {
             let bytes = std::fs::read(path).map_err(|e| format!("read upload file '{path}': {e}"))?;
             total = total.saturating_add(bytes.len());
-            if total > max_inject_bytes {
-                return Err(if matches!(self.mode, WebMode::LiveBridge) {
-                    format!(
-                        "paste_file/drop_file total size exceeds {} KB limit on the Chrome extension bridge (Chrome Native Messaging 1 MB cap); use <input type=\"file\"> / file chooser or agent browser",
-                        max_inject_bytes / 1024
-                    )
-                } else {
-                    format!("paste_file/drop_file total size exceeds {} MB limit", max_inject_bytes / (1024 * 1024))
-                });
+            if total > MAX_INJECT_BYTES {
+                return Err(format!("paste_file/drop_file total size exceeds {} MB limit", MAX_INJECT_BYTES / (1024 * 1024)));
             }
             let name = Path::new(path)
                 .file_name()
@@ -100,17 +92,21 @@ impl WebDriver {
                 .to_string();
             let mime = mime_for_path(path);
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            payload.push(json!({"name": name, "mime": mime, "b64": b64}));
+            encoded.push((name, mime, b64));
         }
-        let js_fn = r#"function(files, isDrop) {
+        let js_dispatch = r#"function(files, isDrop) {
             const el = (this && this.nodeType === 1) ? this : (document.activeElement || document.body);
             if (!el) return 'no target element';
             const dt = new DataTransfer();
             for (const f of files) {
-                const bin = atob(f.b64);
-                const bytes = new Uint8Array(bin.length);
-                for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-                dt.items.add(new File([bytes], f.name, { type: f.mime, lastModified: Date.now() }));
+                const chunks = Array.isArray(f.chunks) ? f.chunks : [f.b64];
+                const parts = chunks.map((c) => {
+                    const bin = atob(c);
+                    const bytes = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                    return bytes;
+                });
+                dt.items.add(new File(parts, f.name, { type: f.mime, lastModified: Date.now() }));
             }
             if (isDrop) {
                 for (const t of ['dragenter', 'dragover', 'drop']) {
@@ -125,7 +121,7 @@ impl WebDriver {
             return 'ok';
         }"#;
         let (cdp, parent_sid, ps) = self.attach(target)?;
-        if let Some(k) = into {
+        let (target_sid, main_oid) = if let Some(k) = into {
             self.hud_key(target, k, false, if drop { "перетаскивание файла" } else { "вставка файла" });
             let (frame_id, inner_key) = match parse_frame_key(k) {
                 Some((fid, ik)) => (Some(fid), ik),
@@ -146,33 +142,119 @@ impl WebDriver {
             )?;
             let iso_oid = r["result"]["objectId"].as_str().ok_or("target element is gone")?.to_string();
             let desc = cdp.call(Some(&sid), "DOM.describeNode", json!({"objectId": iso_oid}), T_CALL);
-            let _ = cdp.call(Some(&sid), "Runtime.releaseObject", json!({"objectId": iso_oid}), Duration::from_secs(2));
+            let _ = cdp.send_pipelined(Some(&sid), "Runtime.releaseObject", json!({"objectId": iso_oid}));
             let bid = desc?["node"]["backendNodeId"].as_i64().ok_or("target element has no DOM node")?;
             let resolved = cdp.call(Some(&sid), "DOM.resolveNode", json!({"backendNodeId": bid}), T_CALL)?;
-            let main_oid = resolved["object"]["objectId"].as_str().ok_or("could not resolve target in main world")?.to_string();
-            let call_res = cdp.call(
-                Some(&sid),
-                "Runtime.callFunctionOn",
-                json!({
-                    "objectId": main_oid,
-                    "functionDeclaration": js_fn,
-                    "arguments": [{"value": payload}, {"value": drop}],
-                    "returnByValue": true
-                }),
-                T_CALL,
-            );
-            let _ = cdp.call(Some(&sid), "Runtime.releaseObject", json!({"objectId": main_oid}), Duration::from_secs(2));
-            let out = call_res?;
-            if let Some(ex) = out.get("exceptionDetails") {
-                return Err(format!("file inject failed: {}", ex["exception"]["description"].as_str().unwrap_or("?")));
+            let oid = resolved["object"]["objectId"].as_str().ok_or("could not resolve target in main world")?.to_string();
+            (sid, Some(oid))
+        } else {
+            (parent_sid.clone(), None)
+        };
+        let use_chunked = matches!(self.mode, WebMode::LiveBridge) && total > BRIDGE_SINGLE_LIMIT;
+        let out = if use_chunked {
+            // Stage chunks inside an anonymous remote array object (zero page-global footprint).
+            let buf_res = cdp.call(Some(&target_sid), "Runtime.evaluate", json!({"expression": "([])", "returnByValue": false}), T_CALL);
+            let buf_oid = match buf_res.as_ref().ok().and_then(|v| v["result"]["objectId"].as_str()) {
+                Some(id) => id.to_string(),
+                None => {
+                    if let Some(oid) = main_oid {
+                        let _ = cdp.send_pipelined(Some(&target_sid), "Runtime.releaseObject", json!({"objectId": oid}));
+                    }
+                    return Err("file inject failed: could not allocate staging buffer".into());
+                }
+            };
+            let mut stage_err: Option<String> = None;
+            'stage: for (fi, (name, mime, b64)) in encoded.iter().enumerate() {
+                if let Err(e) = cdp.call(
+                    Some(&target_sid),
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": buf_oid,
+                        "functionDeclaration": "function(n, m) { this.push({name: n, mime: m, chunks: []}); }",
+                        "arguments": [{"value": name}, {"value": mime}],
+                        "returnByValue": true
+                    }),
+                    T_CALL,
+                ) {
+                    stage_err = Some(e);
+                    break 'stage;
+                }
+                for chunk in b64.as_bytes().chunks(BRIDGE_CHUNK_B64) {
+                    let s = std::str::from_utf8(chunk).unwrap_or("");
+                    if let Err(e) = cdp.call(
+                        Some(&target_sid),
+                        "Runtime.callFunctionOn",
+                        json!({
+                            "objectId": buf_oid,
+                            "functionDeclaration": "function(i, c) { this[i].chunks.push(c); }",
+                            "arguments": [{"value": fi}, {"value": s}],
+                            "returnByValue": true
+                        }),
+                        T_CALL,
+                    ) {
+                        stage_err = Some(e);
+                        break 'stage;
+                    }
+                }
             }
-            if out["result"]["value"].as_str() != Some("ok") {
-                return Err(format!("file inject failed: {}", out["result"]["value"]));
+            let res = if let Some(e) = stage_err {
+                Err(e)
+            } else if let Some(ref oid) = main_oid {
+                cdp.call(
+                    Some(&target_sid),
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": oid,
+                        "functionDeclaration": js_dispatch,
+                        "arguments": [{"objectId": buf_oid}, {"value": drop}],
+                        "returnByValue": true
+                    }),
+                    T_CALL,
+                )
+            } else {
+                cdp.call(
+                    Some(&target_sid),
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": buf_oid,
+                        "functionDeclaration": format!("function(isDrop) {{ return ({js_dispatch}).call(null, this, isDrop); }}"),
+                        "arguments": [{"value": drop}],
+                        "returnByValue": true
+                    }),
+                    T_CALL,
+                )
+            };
+            let _ = cdp.send_pipelined(Some(&target_sid), "Runtime.releaseObject", json!({"objectId": buf_oid}));
+            if let Some(oid) = main_oid {
+                let _ = cdp.send_pipelined(Some(&target_sid), "Runtime.releaseObject", json!({"objectId": oid}));
             }
-            return Ok(());
-        }
-        let expr = format!("({js_fn}).call(null, {}, {})", Value::Array(payload), if drop { "true" } else { "false" });
-        let out = cdp.call(Some(&parent_sid), "Runtime.evaluate", json!({"expression": expr, "returnByValue": true}), T_CALL)?;
+            res?
+        } else {
+            let payload: Vec<Value> = encoded
+                .into_iter()
+                .map(|(name, mime, b64)| json!({"name": name, "mime": mime, "b64": b64}))
+                .collect();
+            let res = if let Some(ref oid) = main_oid {
+                cdp.call(
+                    Some(&target_sid),
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": oid,
+                        "functionDeclaration": js_dispatch,
+                        "arguments": [{"value": payload}, {"value": drop}],
+                        "returnByValue": true
+                    }),
+                    T_CALL,
+                )
+            } else {
+                let expr = format!("({js_dispatch}).call(null, {}, {})", Value::Array(payload), if drop { "true" } else { "false" });
+                cdp.call(Some(&target_sid), "Runtime.evaluate", json!({"expression": expr, "returnByValue": true}), T_CALL)
+            };
+            if let Some(oid) = main_oid {
+                let _ = cdp.send_pipelined(Some(&target_sid), "Runtime.releaseObject", json!({"objectId": oid}));
+            }
+            res?
+        };
         if let Some(ex) = out.get("exceptionDetails") {
             return Err(format!("file inject failed: {}", ex["exception"]["description"].as_str().unwrap_or("?")));
         }
@@ -258,15 +340,19 @@ pub(crate) fn parse_upload_paths(raw: &str) -> Result<Vec<String>, String> {
         {
             return Err("refused to upload a file inside cua-mcp's own data directory".into());
         }
-        let lower = s.strip_prefix(r"\\?\").unwrap_or(&s).to_ascii_lowercase();
+        let lower = s.strip_prefix(r"\\?\").unwrap_or(&s).replace('\\', "/").to_ascii_lowercase();
         const BLOCKED_SEGMENTS: &[&str] = &[
-            r"\.ssh\",
-            r"\.aws\",
-            r"\.gnupg\",
-            r"\.kube\",
-            r"\google\chrome\user data\",
-            r"\microsoft\edge\user data\",
-            r"\bravesoftware\brave-browser\user data\",
+            "/.ssh/",
+            "/.aws/",
+            "/.gnupg/",
+            "/.kube/",
+            "/google/chrome/user data/",
+            "/microsoft/edge/user data/",
+            "/bravesoftware/brave-browser/user data/",
+            "/mozilla/firefox/profiles/",
+            "/microsoft/credentials/",
+            "/microsoft/protect/",
+            "/microsoft/vault/",
         ];
         if BLOCKED_SEGMENTS.iter().any(|seg| lower.contains(seg)) {
             return Err(format!("refused to upload a file from a protected credential/browser-profile directory: {c}"));

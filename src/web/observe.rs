@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+use super::captcha::is_captcha_hint;
 use super::cdp::PageState;
-use super::{T_CALL, View, WebDriver, js_str};
+use super::{T_CALL, View, WebDriver, WebMode, js_str};
 use crate::engine::Frame;
 use crate::model::{Flags, RawElement, RawSnapshot, Rect, Role};
 
@@ -17,19 +18,31 @@ impl WebDriver {
     fn sync_closed_shadows(&self, target: &str, force: bool) {
         let Ok((cdp, sid, ps)) = self.attach(target) else { return };
         let epoch = {
-            let d = ps.data.lock().unwrap();
+            let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
             let ep = (d.loads, d.dom_loads, d.contexts_epoch);
-            if !force && d.shadow_synced == Some(ep) {
+            if d.shadow_synced == Some(ep)
+                && (!force || d.shadow_synced_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5)))
+            {
                 return;
             }
             ep
         };
         let Ok(ctx) = self.context(&cdp, &sid, &ps) else { return };
+        // On LiveBridge (Native Messaging 1 MB limit + multi-hop IPC), keep the DOM walk budget tight
+        // and record the epoch even on timeout so giant SPAs never stall every snapshot.
+        let doc_timeout = if matches!(self.mode, WebMode::LiveBridge) {
+            Duration::from_millis(600)
+        } else {
+            Duration::from_secs(2)
+        };
         // On only for this walk: with the whole tree sent, Chrome would stream every DOM mutation to us.
         let _ = cdp.send_pipelined(Some(&sid), "DOM.enable", json!({}));
-        let doc = cdp.call(Some(&sid), "DOM.getDocument", json!({"depth": -1, "pierce": true}), Duration::from_secs(2));
+        let doc = cdp.call(Some(&sid), "DOM.getDocument", json!({"depth": -1, "pierce": true}), doc_timeout);
         let _ = cdp.send_pipelined(Some(&sid), "DOM.disable", json!({}));
         let Ok(doc) = doc else {
+            let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+            d.shadow_synced = Some(epoch);
+            d.shadow_synced_at = Some(Instant::now());
             return;
         };
         let mut closed_ids = Vec::new();
@@ -52,10 +65,12 @@ impl WebDriver {
                     }),
                     Duration::from_secs(1),
                 );
-                let _ = cdp.call(Some(&sid), "Runtime.releaseObject", json!({"objectId": oid}), Duration::from_secs(1));
+                let _ = cdp.send_pipelined(Some(&sid), "Runtime.releaseObject", json!({"objectId": oid}));
             }
         }
-        ps.data.lock().unwrap().shadow_synced = Some(epoch);
+        let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+        d.shadow_synced = Some(epoch);
+        d.shadow_synced_at = Some(Instant::now());
     }
 
     fn dialog_snapshot(&self, ps: &PageState) -> Option<RawSnapshot> {
@@ -117,20 +132,47 @@ impl WebDriver {
         let url = v["u"].as_str().unwrap_or("").to_string();
         let mut offscreen = v["off"].as_u64().unwrap_or(0) as u32;
         let (cdp, parent_sid, _) = self.attach(handle)?;
-        self.sync_inproc_subframes(&cdp, &parent_sid, &ps);
-        let mut subframe_ids: Vec<String> = {
-            let mut d = ps.data.lock().unwrap();
+        let need_frame_sync = all || ps.data.lock().unwrap_or_else(|e| e.into_inner()).frames_dirty;
+        if need_frame_sync {
+            self.sync_inproc_subframes(&cdp, &parent_sid, &ps);
+        }
+        let now = Instant::now();
+        let mut subframes: Vec<(String, String)> = {
+            let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
             d.title = title.clone();
             d.url = url.clone();
-            d.subframes.keys().cloned().collect()
+            d.subframes
+                .iter()
+                .filter(|(_, sf)| all || sf.skip_until.is_none_or(|until| now >= until))
+                .map(|(fid, sf)| (fid.clone(), sf.url.clone()))
+                .collect()
         };
-        subframe_ids.sort();
-        for frame_id in subframe_ids {
-            let Some((ox, oy, ow, oh)) = self.subframe_box(&cdp, &parent_sid, &frame_id) else { continue };
-            if ow <= 0.0 || oh <= 0.0 {
+        subframes.sort_by(|a, b| a.0.cmp(&b.0));
+        for (frame_id, frame_url) in subframes {
+            let is_cap = is_captcha_hint(&frame_url);
+            let Some((ox, oy, ow, oh)) = self.subframe_box(&cdp, &parent_sid, &frame_id) else {
+                if !is_cap
+                    && let Some(sf) = ps.data.lock().unwrap_or_else(|e| e.into_inner()).subframes.get_mut(&frame_id)
+                {
+                    sf.skip_until = Some(Instant::now() + Duration::from_secs(3));
+                }
+                continue;
+            };
+            if ow < 4.0 || oh < 4.0 {
+                if !is_cap
+                    && let Some(sf) = ps.data.lock().unwrap_or_else(|e| e.into_inner()).subframes.get_mut(&frame_id)
+                {
+                    sf.skip_until = Some(Instant::now() + Duration::from_secs(3));
+                }
                 continue;
             }
-            let Ok(sv) = self.eval_subframe(handle, &frame_id, &format!("__cua.snap({all})"), false, Duration::from_secs(3)) else {
+            let sf_timeout = if is_cap { Duration::from_secs(3) } else { Duration::from_millis(1200) };
+            let Ok(sv) = self.eval_subframe(handle, &frame_id, &format!("__cua.snap({all})"), false, sf_timeout) else {
+                if !is_cap
+                    && let Some(sf) = ps.data.lock().unwrap_or_else(|e| e.into_inner()).subframes.get_mut(&frame_id)
+                {
+                    sf.skip_until = Some(Instant::now() + Duration::from_secs(2));
+                }
                 continue;
             };
             offscreen += sv["off"].as_u64().unwrap_or(0) as u32;
@@ -168,9 +210,23 @@ impl WebDriver {
 
     pub(super) fn text(&self, handle: &str) -> Result<String, String> {
         let mut out = self.eval(handle, "__cua.text()", false, T_CALL)?.as_str().unwrap_or("").to_string();
-        let subframe_ids: Vec<String> = self.page_state(handle).ok().map(|ps| ps.data.lock().unwrap().subframes.keys().cloned().collect()).unwrap_or_default();
+        let now = Instant::now();
+        let subframe_ids: Vec<String> = self
+            .page_state(handle)
+            .ok()
+            .map(|ps| {
+                ps.data
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .subframes
+                    .iter()
+                    .filter(|(_, sf)| sf.skip_until.is_none_or(|u| now >= u))
+                    .map(|(k, _)| k.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
         for frame_id in subframe_ids {
-            if let Ok(v) = self.eval_subframe(handle, &frame_id, "__cua.text()", false, Duration::from_secs(2))
+            if let Ok(v) = self.eval_subframe(handle, &frame_id, "__cua.text()", false, Duration::from_millis(1200))
                 && let Some(t) = v.as_str().map(str::trim).filter(|t| !t.is_empty())
             {
                 if !out.is_empty() {
@@ -184,14 +240,23 @@ impl WebDriver {
 
     pub(super) fn fingerprint(&self, handle: &str) -> Result<String, String> {
         let ps = self.page_state(handle)?;
-        if let Some(d) = ps.data.lock().unwrap().dialog.clone() {
+        if let Some(d) = ps.data.lock().unwrap_or_else(|e| e.into_inner()).dialog.clone() {
             return Ok(format!("dialog:{}", d.message));
         }
         let mut fp = self.eval(handle, "__cua.fp()", false, T_CALL)?.as_str().unwrap_or("").to_string();
-        let mut subframe_ids: Vec<String> = ps.data.lock().unwrap().subframes.keys().cloned().collect();
+        let now = Instant::now();
+        let mut subframe_ids: Vec<String> = ps
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .subframes
+            .iter()
+            .filter(|(_, sf)| sf.skip_until.is_none_or(|u| now >= u))
+            .map(|(k, _)| k.clone())
+            .collect();
         subframe_ids.sort();
         for fid in subframe_ids {
-            if let Ok(v) = self.eval_subframe(handle, &fid, "__cua.fp()", false, Duration::from_secs(1))
+            if let Ok(v) = self.eval_subframe(handle, &fid, "__cua.fp()", false, Duration::from_millis(500))
                 && let Some(s) = v.as_str()
             {
                 fp.push('|');

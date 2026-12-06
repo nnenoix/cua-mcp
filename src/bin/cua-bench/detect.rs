@@ -71,7 +71,9 @@ pub fn detect() -> i32 {
     let first = t0.elapsed();
     println!("--- first detect ({} ms) ->\n{}", first.as_millis(), t.lines().take(8).collect::<Vec<_>>().join("\n"));
     r.check("detect: the model loads and answers", !e && t.contains(" detect in "), t.lines().next().unwrap_or(""));
-    let gpu = device_now(&cua_mcp::config::Config::default().games) == Device::Gpu;
+    let gpu = cua_mcp::win::on_desktop("Default", || device_now(&cua_mcp::config::Config::default().games))
+        .unwrap_or_else(|_| device_now(&cua_mcp::config::Config::default().games))
+        == Device::Gpu;
     let want = if gpu { "on the GPU" } else { "on the CPU" };
     r.check(&format!("detect runs {want} (the GPU unless a game or a full-screen app is in front)"), t.contains(want), t.lines().next().unwrap_or(""));
     let master = status(&c)["pid"].as_u64().unwrap_or(0) as u32;

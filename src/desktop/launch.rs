@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
 use windows::Win32::System::Threading::{
-    BELOW_NORMAL_PRIORITY_CLASS, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, STARTF_USEPOSITION,
-    STARTF_USESHOWWINDOW, STARTUPINFOW,
+    BELOW_NORMAL_PRIORITY_CLASS, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+    ResumeThread, STARTF_USEPOSITION, STARTF_USESHOWWINDOW, STARTUPINFOW,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{TreeScope_Descendants, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId};
@@ -213,8 +213,16 @@ impl DesktopDriver {
         };
         let before = events::before_launch();
         let before_wins = snapshot_app_windows();
-        let pid = spawn(&exe, args, &si, BELOW_NORMAL_PRIORITY_CLASS)?;
+        let pi = spawn_process(&exe, args, &si, BELOW_NORMAL_PRIORITY_CLASS | CREATE_SUSPENDED, None)?;
+        let pid = pi.dwProcessId;
         events::guard(pid, before, LAUNCH_GUARD);
+        // Ensure the winevents thread has installed the per-PID and foreground hooks before the process runs.
+        let _ = events::flush(Duration::from_millis(500));
+        unsafe {
+            let _ = ResumeThread(pi.hThread);
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+        }
         let h = wait_window(pid, &exe, &before_wins, false)?;
         let real_pid = win::pid_of(h);
         let guard_pid = if real_pid != 0 && real_pid != pid {
@@ -270,12 +278,8 @@ fn launch_note(plan: &isolate_env::IsolatedPlan, app: &str) -> Option<String> {
 }
 
 /// Start `exe` with `args` in its own folder, as Explorer does (some apps, Qt ones among them,
-/// find their parts only from there); its process id.
-fn spawn(exe: &str, args: &str, si: &STARTUPINFOW, flags: PROCESS_CREATION_FLAGS) -> Result<u32, String> {
-    spawn_with_env(exe, args, si, flags, None)
-}
-
-fn spawn_with_env(exe: &str, args: &str, si: &STARTUPINFOW, flags: PROCESS_CREATION_FLAGS, env: Option<&[u16]>) -> Result<u32, String> {
+/// find their parts only from there); returns raw `PROCESS_INFORMATION` (caller closes handles).
+fn spawn_process(exe: &str, args: &str, si: &STARTUPINFOW, flags: PROCESS_CREATION_FLAGS, env: Option<&[u16]>) -> Result<PROCESS_INFORMATION, String> {
     let cmd = if args.is_empty() { format!("\"{exe}\"") } else { format!("\"{exe}\" {args}") };
     let mut cmdw: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
     let dir = std::path::Path::new(exe).parent().filter(|d| d.is_dir()).map(|d| HSTRING::from(d.as_os_str()));
@@ -300,6 +304,13 @@ fn spawn_with_env(exe: &str, args: &str, si: &STARTUPINFOW, flags: PROCESS_CREAT
                 format!("start {exe}: {e}")
             }
         })?;
+    }
+    Ok(pi)
+}
+
+fn spawn_with_env(exe: &str, args: &str, si: &STARTUPINFOW, flags: PROCESS_CREATION_FLAGS, env: Option<&[u16]>) -> Result<u32, String> {
+    let pi = spawn_process(exe, args, si, flags, env)?;
+    unsafe {
         let _ = CloseHandle(pi.hThread);
         let _ = CloseHandle(pi.hProcess);
     }
@@ -391,17 +402,39 @@ pub(super) fn cleanup_isolated_package_in_session(pkg_root: &str) {
     }
     let mine = win::current_session();
     let me = std::process::id();
-    for (p, _) in win::running_processes() {
+    let mut pkg_pids = Vec::new();
+    let mut frame_host_pids = Vec::new();
+    for (p, name) in win::running_processes() {
         if p == me || win::session_of(p) != Some(mine) {
+            continue;
+        }
+        if name == "applicationframehost.exe" {
+            frame_host_pids.push(p);
             continue;
         }
         let path = win::process_path(p);
         if win::uwp_package_root(&path).as_deref() == Some(pkg_root) {
-            unsafe {
-                if let Ok(hp) = OpenProcess(PROCESS_TERMINATE, false, p) {
-                    let _ = TerminateProcess(hp, 0);
-                    let _ = CloseHandle(hp);
-                }
+            pkg_pids.push(p);
+        }
+    }
+    if pkg_pids.is_empty() {
+        return;
+    }
+    // Minimized windows are omitted from `app_windows()`; do not reap a package that is still minimized.
+    let has_minimized = pkg_pids.iter().any(|&p| win::windows_of(p).into_iter().any(win::is_minimized))
+        || frame_host_pids.iter().any(|&fp| {
+            win::windows_of(fp)
+                .into_iter()
+                .any(|w| win::is_minimized(w) && pkg_pids.contains(&win::content_pid(w)))
+        });
+    if has_minimized {
+        return;
+    }
+    for p in pkg_pids {
+        unsafe {
+            if let Ok(hp) = OpenProcess(PROCESS_TERMINATE, false, p) {
+                let _ = TerminateProcess(hp, 0);
+                let _ = CloseHandle(hp);
             }
         }
     }

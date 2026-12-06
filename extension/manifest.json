@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "cua-mcp Bridge",
-  "version": "0.3.4",
+  "version": "0.3.6",
   "description": "Zero-prompt full-CDP MV3 bridge between Chrome and local cua-mcp over Native Messaging.",
   "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEArTF54EGconxfLB2exM6qSkY7vW27IJ5PYNR8YJg0EmGcKQ9/h0ziKxi7ez4scPoKzJkmoxQCMezqiziEQSqPkjHBfj+ppKBfz3TAS1wgU+RFik955xl+19lDMQL1f+E3bLFi+VOQH1i8u3DsAc41fUY+bAls52rOr7wI82vxLEC8sp0WC+ZsVSsChL4wyxfH9cvBmzGf7qLLeSrVTEvcs2gkESU+mO9ZkMgn/xAJxy0sqjpBHKkm6E9o+Qlux2xjWL8TbBFmucnYWktZn1XF9UudWlRlKkjqIzxjBWTtot9pwqURcpziRr6+ME/k116Ql0TEtXJuL7DkI6LqN4GpGQIDAQAB",
   "permissions": [
@@ -12,6 +12,7 @@
     "scripting",
     "cookies",
     "webRequest",
+    "downloads",
     "alarms",
     "storage"
   ],

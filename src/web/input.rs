@@ -5,10 +5,16 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 
 use super::cdp::Cdp;
-use super::{T_CALL, WebDriver, js_str, key_ref, keys, parse_frame_key};
+use super::{T_CALL, WebDriver, WebMode, js_str, key_ref, keys, parse_frame_key};
 use crate::engine::{DAction, Pointer};
 use crate::model::Rect;
 use crate::steps::{Button, Chord, Mods};
+
+pub(super) struct DragPlan {
+    pub moves: Vec<((f64, f64), u64)>,
+    pub end_pos: (f64, f64),
+    pub release_settle_ms: u64,
+}
 
 impl WebDriver {
     fn mouse(&self, target: &str, kind: &str, pos: (f64, f64), btn: (&str, i64, i64), mods: Mods) -> Result<(), String> {
@@ -29,6 +35,46 @@ impl WebDriver {
         )?;
         ps.data.lock().unwrap().last_mouse = Some((x, y));
         Ok(())
+    }
+
+    /// Fire-and-forget mouseMoved ahead of a discrete mousePressed/mouseReleased on live tabs so
+    /// Blink's 1 Hz background-tab BeginMainFrame throttle does not stall each move for 1000 ms.
+    fn mouse_moved_pipelined(&self, target: &str, pos: (f64, f64), btn: (&str, i64, i64), mods: Mods) -> Result<(), String> {
+        if !matches!(self.mode, WebMode::LiveCdp) {
+            return self.mouse(target, "mouseMoved", pos, btn, mods);
+        }
+        let (cdp, sid, ps) = self.attach(target)?;
+        let (x, y) = pos;
+        let (button, buttons, count) = btn;
+        let mut p = json!({"type": "mouseMoved", "x": x, "y": y, "button": button, "buttons": buttons, "clickCount": count});
+        let mask = keys::mod_mask(mods) | ps.data.lock().unwrap_or_else(|e| e.into_inner()).held_mods;
+        if mask != 0 {
+            p["modifiers"] = Value::from(mask);
+        }
+        cdp.send_pipelined(Some(&sid), "Input.dispatchMouseEvent", p)?;
+        ps.data.lock().unwrap_or_else(|e| e.into_inner()).last_mouse = Some((x, y));
+        Ok(())
+    }
+
+    fn mouse_batch(&self, target: &str, events: Vec<Value>, end_pos: (f64, f64), timeout: Duration) -> Result<bool, String> {
+        if !matches!(self.mode, WebMode::LiveBridge) {
+            return Ok(false);
+        }
+        let (cdp, sid, ps) = self.attach(target)?;
+        match cdp.call_unless(
+            Some(&sid),
+            "Cua.mouseBatch",
+            json!({"events": events}),
+            timeout,
+            || ps.data.lock().unwrap_or_else(|e| e.into_inner()).dialog.is_some(),
+        ) {
+            Ok(_) => {
+                ps.data.lock().unwrap_or_else(|e| e.into_inner()).last_mouse = Some(end_pos);
+                Ok(true)
+            }
+            Err(e) if e.contains("unsupported") || e.contains("wasn't found") => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// CSS-pixel point (and optional element bounding box) for a pointer, scrolling the element into view.
@@ -76,19 +122,8 @@ impl WebDriver {
         }
     }
 
-    /// Move the pointer to `to`; on live user tabs or stealth mode, interpolate a short curved pointer path
-    /// from the last mouse position so hover/pointer-event listeners observe a continuous trajectory.
-    fn glide_mouse(&self, target: &str, to: (f64, f64), mods: Mods) -> Result<(), String> {
-        if !self.is_live() && !self.cfg.stealth {
-            return self.mouse(target, "mouseMoved", to, ("none", 0, 0), mods);
-        }
-        let ps = self.page_state(target)?;
-        let from = ps
-            .data
-            .lock()
-            .unwrap()
-            .last_mouse
-            .unwrap_or(((to.0 - 48.0).max(4.0), (to.1 - 32.0).max(4.0)));
+    fn glide_points(from: (f64, f64), to: (f64, f64)) -> Vec<(f64, f64)> {
+        let mut pts = Vec::new();
         let dx = to.0 - from.0;
         let dy = to.1 - from.1;
         let dist = dx.hypot(dy);
@@ -101,30 +136,141 @@ impl WebDriver {
             let cx = (from.0 + to.0) * 0.5 + nx * bend * sign;
             let cy = (from.1 + to.1) * 0.5 + ny * bend * sign;
             for i in 1..steps {
-                if ps.data.lock().unwrap().dialog.is_some() {
-                    return Ok(());
-                }
                 let u = i as f64 / steps as f64;
                 let t = 1.0 - (1.0 - u) * (1.0 - u);
                 let omt = 1.0 - t;
                 let ix = omt * omt * from.0 + 2.0 * omt * t * cx + t * t * to.0;
                 let iy = omt * omt * from.1 + 2.0 * omt * t * cy + t * t * to.1;
-                self.mouse(target, "mouseMoved", (ix, iy), ("none", 0, 0), mods)?;
+                pts.push((ix, iy));
+            }
+        }
+        pts.push(to);
+        pts
+    }
+
+    /// Move the pointer to `to`; on live user tabs or stealth mode, interpolate a short curved pointer path
+    /// from the last mouse position so hover/pointer-event listeners observe a continuous trajectory.
+    fn glide_mouse(&self, target: &str, to: (f64, f64), mods: Mods) -> Result<(), String> {
+        if !self.is_live() && !self.cfg.stealth {
+            return self.mouse(target, "mouseMoved", to, ("none", 0, 0), mods);
+        }
+        let ps = self.page_state(target)?;
+        let from = ps
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_mouse
+            .unwrap_or(((to.0 - 48.0).max(4.0), (to.1 - 32.0).max(4.0)));
+        let pts = Self::glide_points(from, to);
+        if matches!(self.mode, WebMode::LiveBridge) && pts.len() > 1 {
+            let (cdp, sid, _) = self.attach(target)?;
+            let mask = keys::mod_mask(mods) | ps.data.lock().unwrap_or_else(|e| e.into_inner()).held_mods;
+            let events: Vec<Value> = pts
+                .iter()
+                .enumerate()
+                .map(|(idx, (ix, iy))| {
+                    let mut ev = json!({"type": "mouseMoved", "x": ix, "y": iy, "button": "none", "buttons": 0, "clickCount": 0});
+                    if mask != 0 {
+                        ev["modifiers"] = Value::from(mask);
+                    }
+                    if idx + 1 < pts.len() {
+                        ev["delayMs"] = Value::from(5);
+                    }
+                    ev
+                })
+                .collect();
+            match cdp.call_unless(
+                Some(&sid),
+                "Cua.mouseBatch",
+                json!({"events": events}),
+                T_CALL,
+                || ps.data.lock().unwrap_or_else(|e| e.into_inner()).dialog.is_some(),
+            ) {
+                Ok(_) => {
+                    ps.data.lock().unwrap_or_else(|e| e.into_inner()).last_mouse = Some(to);
+                    return Ok(());
+                }
+                Err(e) if e.contains("unsupported") || e.contains("wasn't found") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        for (idx, p) in pts.iter().enumerate() {
+            if ps.data.lock().unwrap_or_else(|e| e.into_inner()).dialog.is_some() {
+                return Ok(());
+            }
+            self.mouse_moved_pipelined(target, *p, ("none", 0, 0), mods)?;
+            if idx + 1 < pts.len() {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
-        self.mouse(target, "mouseMoved", to, ("none", 0, 0), mods)
+        Ok(())
     }
 
     fn click(&self, target: &str, at: &Pointer, button: Button, count: u8, mods: Mods) -> Result<(), String> {
         let (x, y, rect) = self.css_point(target, at)?;
         self.hud_at(target, x, y, true, "клик", rect);
         let (b, bs) = Self::button_cdp(button);
+        // On LiveBridge (MV3 extension), execute the curved glide + press/release sequence in ONE
+        // IPC round-trip inside the extension instead of 10-12 sequential Native Messaging hops.
+        if matches!(self.mode, WebMode::LiveBridge) {
+            let (cdp, sid, ps) = self.attach(target)?;
+            let (from, mask) = {
+                let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    d.last_mouse.unwrap_or(((x - 48.0).max(4.0), (y - 32.0).max(4.0))),
+                    keys::mod_mask(mods) | d.held_mods,
+                )
+            };
+            let pts = Self::glide_points(from, (x, y));
+            let mut events: Vec<Value> = Vec::with_capacity(pts.len() + count as usize * 2);
+            for (idx, (ix, iy)) in pts.iter().enumerate() {
+                let mut ev = json!({"type": "mouseMoved", "x": ix, "y": iy, "button": "none", "buttons": 0, "clickCount": 0});
+                if mask != 0 {
+                    ev["modifiers"] = Value::from(mask);
+                }
+                if idx + 1 < pts.len() {
+                    ev["delayMs"] = Value::from(5);
+                }
+                events.push(ev);
+            }
+            let jitter = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as u64)
+                .unwrap_or(0))
+                % 25;
+            for c in 1..=count as i64 {
+                let mut down = json!({"type": "mousePressed", "x": x, "y": y, "button": b, "buttons": bs, "clickCount": c, "delayMs": 38 + jitter});
+                let mut up = json!({"type": "mouseReleased", "x": x, "y": y, "button": b, "buttons": 0, "clickCount": c});
+                if mask != 0 {
+                    down["modifiers"] = Value::from(mask);
+                    up["modifiers"] = Value::from(mask);
+                }
+                if c < count as i64 {
+                    up["delayMs"] = Value::from(40);
+                }
+                events.push(down);
+                events.push(up);
+            }
+            match cdp.call_unless(
+                Some(&sid),
+                "Cua.mouseBatch",
+                json!({"events": events}),
+                T_CALL,
+                || ps.data.lock().unwrap_or_else(|e| e.into_inner()).dialog.is_some(),
+            ) {
+                Ok(_) => {
+                    ps.data.lock().unwrap_or_else(|e| e.into_inner()).last_mouse = Some((x, y));
+                    return Ok(());
+                }
+                Err(e) if e.contains("unsupported") || e.contains("wasn't found") => {}
+                Err(e) => return Err(e),
+            }
+        }
         self.glide_mouse(target, (x, y), mods)?;
         let ps = self.page_state(target)?;
         for c in 1..=count as i64 {
             self.mouse(target, "mousePressed", (x, y), (b, bs, c), mods)?;
-            if (self.is_live() || self.cfg.stealth) && ps.data.lock().unwrap().dialog.is_none() {
+            if (self.is_live() || self.cfg.stealth) && ps.data.lock().unwrap_or_else(|e| e.into_inner()).dialog.is_none() {
                 let jitter = (std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.subsec_nanos() as u64)
@@ -133,7 +279,7 @@ impl WebDriver {
                 std::thread::sleep(Duration::from_millis(38 + jitter));
             }
             self.mouse(target, "mouseReleased", (x, y), (b, 0, c), mods)?;
-            if ps.data.lock().unwrap().dialog.is_some() {
+            if ps.data.lock().unwrap_or_else(|e| e.into_inner()).dialog.is_some() {
                 break;
             }
             if (self.is_live() || self.cfg.stealth) && c < count as i64 {
@@ -143,33 +289,182 @@ impl WebDriver {
         Ok(())
     }
 
-    fn drag(&self, target: &str, from: &Pointer, to: &Pointer, button: Button, mods: Mods, duration_ms: Option<u64>) -> Result<(), String> {
+    /// Build drag trajectory points `(pos, delay_ms)` + final release position + pre-release settle.
+    /// `human == false`: smooth cubic S-curve landing exact on `to` with ZERO overshoot (safe for
+    /// scrollbars, file drag-to-folder, window borders, Kanban columns).
+    /// `human == true` (CAPTCHA slider/puzzle): minimum-jerk quintic S-curve, perpendicular micro-drift
+    /// (±1-3 px), 6-14% overshoot (clamped to 8-32 px and viewport bounds), slower damped pullback,
+    /// settle pause (45-85 ms), and ±1-2 px natural endpoint micro-variance.
+    pub(super) fn drag_trajectory(
+        from: (f64, f64),
+        to: (f64, f64),
+        duration_ms: Option<u64>,
+        human: bool,
+        viewport: Option<(f64, f64)>,
+        seed: u64,
+    ) -> DragPlan {
+        let clamp_vp = |(x, y): (f64, f64)| -> (f64, f64) {
+            match viewport {
+                Some((vw, vh)) if vw >= 8.0 && vh >= 8.0 => (x.clamp(1.0, vw - 1.0), y.clamp(1.0, vh - 1.0)),
+                _ => (x, y),
+            }
+        };
+        let dx = to.0 - from.0;
+        let dy = to.1 - from.1;
+        let dist = dx.hypot(dy);
+        if !human || dist < 12.0 {
+            let (steps, pause_ms) = match duration_ms {
+                Some(ms) => {
+                    let s = (ms / 12).clamp(10, 120) as usize;
+                    (s, (ms / s as u64).max(4))
+                }
+                None => (12, 6),
+            };
+            let mut pts = Vec::with_capacity(steps);
+            for i in 1..=steps {
+                let u = i as f64 / steps as f64;
+                // Smooth cubic S-curve (3u^2 - 2u^3), landing exact on `to` at u=1.
+                let s = if i == steps { 1.0 } else { u * u * (3.0 - 2.0 * u) };
+                let p = if i == steps { to } else { (from.0 + dx * s, from.1 + dy * s) };
+                pts.push((p, if i < steps { pause_ms } else { 0 }));
+            }
+            return DragPlan { moves: pts, end_pos: to, release_settle_ms: 0 };
+        }
+
+        // Deterministic xorshift64* PRNG from `seed` (wall-clock nanos in prod, fixed in tests).
+        let mut st = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut next_u01 = || -> f64 {
+            st ^= st >> 12;
+            st ^= st << 25;
+            st ^= st >> 27;
+            let v = st.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            ((v >> 11) as f64) / ((1u64 << 53) as f64)
+        };
+
+        let ux = dx / dist;
+        let uy = dy / dist;
+        let px = -uy;
+        let py = ux;
+
+        // Slight natural stopping imperfection (±1.5 px along, ±1.2 px perpendicular).
+        let err_along = (next_u01() * 2.0 - 1.0) * 1.5;
+        let err_perp = (next_u01() * 2.0 - 1.0) * 1.2;
+        let end = clamp_vp((to.0 + ux * err_along + px * err_perp, to.1 + uy * err_along + py * err_perp));
+
+        let use_overshoot = dist >= 24.0;
+        let over_frac = 0.06 + next_u01() * 0.08;
+        let over_px = if use_overshoot { (dist * over_frac).clamp(8.0, 32.0) } else { 0.0 };
+        let peak = clamp_vp((end.0 + ux * over_px, end.1 + uy * over_px));
+
+        let total_ms = duration_ms.unwrap_or_else(|| (360.0 + dist * 0.65 + next_u01() * 140.0).clamp(380.0, 720.0) as u64);
+        let fwd_steps = ((dist / 10.0).round() as usize).clamp(14, 28);
+        let back_steps = if use_overshoot { 5 + (next_u01() * 3.0) as usize } else { 0 };
+        let drift_sign = if next_u01() < 0.5 { 1.0 } else { -1.0 };
+        let drift_amp = (1.1 + next_u01() * 1.7) * drift_sign;
+        let wobble_phase = next_u01() * std::f64::consts::TAU;
+
+        let fwd_base_ms = ((total_ms as f64 * 0.62) / fwd_steps as f64).clamp(7.0, 22.0);
+        let mut pts = Vec::with_capacity(fwd_steps + back_steps);
+        for i in 1..=fwd_steps {
+            let u = i as f64 / fwd_steps as f64;
+            // Minimum-jerk quintic S-curve: slow launch, fast cruise, smooth decel.
+            let s = u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+            let arch = (std::f64::consts::PI * u).sin();
+            let perp = drift_amp * arch + (u * std::f64::consts::TAU * 1.5 + wobble_phase).sin() * 0.55 * arch;
+            let p = clamp_vp((from.0 + (peak.0 - from.0) * s + px * perp, from.1 + (peak.1 - from.1) * s + py * perp));
+            // Slightly slower near launch and deceleration peak, faster mid-flight.
+            let speed_factor = 1.35 - 0.65 * arch;
+            let delay = if i == fwd_steps && use_overshoot {
+                (35.0 + next_u01() * 30.0).round() as u64
+            } else {
+                (fwd_base_ms * speed_factor * (0.85 + next_u01() * 0.3)).round().clamp(5.0, 35.0) as u64
+            };
+            pts.push((p, delay));
+        }
+
+        if use_overshoot {
+            let back_base_ms = ((total_ms as f64 * 0.24) / back_steps as f64).clamp(12.0, 28.0);
+            for i in 1..=back_steps {
+                let u = i as f64 / back_steps as f64;
+                // Cubic ease-out pullback from overshoot peak to final target.
+                let omt = 1.0 - u;
+                let s = 1.0 - omt * omt * omt;
+                let settle_perp = (1.0 - u) * drift_amp * 0.25;
+                let p = if i == back_steps {
+                    end
+                } else {
+                    clamp_vp((peak.0 + (end.0 - peak.0) * s + px * settle_perp, peak.1 + (end.1 - peak.1) * s + py * settle_perp))
+                };
+                let delay = if i < back_steps {
+                    (back_base_ms * (0.85 + next_u01() * 0.35)).round().clamp(8.0, 38.0) as u64
+                } else {
+                    0
+                };
+                pts.push((p, delay));
+            }
+        }
+        let release_settle_ms = (45.0 + next_u01() * 40.0).round() as u64;
+        DragPlan { moves: pts, end_pos: end, release_settle_ms }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn drag(&self, target: &str, from: &Pointer, to: &Pointer, button: Button, mods: Mods, duration_ms: Option<u64>, human: bool) -> Result<(), String> {
         let (x1, y1, rect1) = self.css_point(target, from)?;
         let (x2, y2, rect2) = self.css_point(target, to)?;
         self.hud_at(target, x1, y1, true, "перетаскивание", rect1);
         let (b, bs) = Self::button_cdp(button);
         let ps = self.page_state(target)?;
-        self.mouse(target, "mouseMoved", (x1, y1), ("none", 0, 0), mods)?;
-        self.mouse(target, "mousePressed", (x1, y1), (b, bs, 1), mods)?;
-        let (steps, pause_ms) = match duration_ms {
-            Some(ms) => {
-                let s = (ms / 12).clamp(10, 120) as i32;
-                (s, (ms / s as u64).max(4))
+        let vp = self.view(target).ok().map(|v| (v.vw, v.vh));
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0xCAFE_BABE);
+        let DragPlan { moves, end_pos, release_settle_ms } = Self::drag_trajectory((x1, y1), (x2, y2), duration_ms, human, vp, seed);
+        let press_delay = if human { 28 + (seed % 24) } else { moves.first().map_or(6, |m| m.1.max(4)) };
+        if matches!(self.mode, WebMode::LiveBridge) {
+            let mask = keys::mod_mask(mods) | ps.data.lock().unwrap_or_else(|e| e.into_inner()).held_mods;
+            let mut events: Vec<Value> = Vec::with_capacity(moves.len() + 3);
+            let push_ev = |events: &mut Vec<Value>, kind: &str, x: f64, y: f64, eb: &str, ebs: i64, cc: i64, delay: u64| {
+                let mut ev = json!({"type": kind, "x": x, "y": y, "button": eb, "buttons": ebs, "clickCount": cc});
+                if mask != 0 {
+                    ev["modifiers"] = Value::from(mask);
+                }
+                if delay > 0 {
+                    ev["delayMs"] = Value::from(delay);
+                }
+                events.push(ev);
+            };
+            push_ev(&mut events, "mouseMoved", x1, y1, "none", 0, 0, 0);
+            push_ev(&mut events, "mousePressed", x1, y1, b, bs, 1, press_delay);
+            for (idx, ((ix, iy), delay)) in moves.iter().enumerate() {
+                let d = if idx + 1 == moves.len() { release_settle_ms } else { *delay };
+                push_ev(&mut events, "mouseMoved", *ix, *iy, b, bs, 0, d);
             }
-            None => (10, 6),
-        };
-        for i in 1..=steps {
-            if ps.data.lock().unwrap().dialog.is_some() {
+            push_ev(&mut events, "mouseReleased", end_pos.0, end_pos.1, b, 0, 1, 0);
+            let planned_ms: u64 = press_delay + release_settle_ms + moves.iter().map(|m| m.1).sum::<u64>();
+            let timeout = T_CALL.max(Duration::from_millis(planned_ms + 15_000));
+            if self.mouse_batch(target, events, end_pos, timeout)? {
+                self.hud_at(target, end_pos.0, end_pos.1, true, "перетаскивание", rect2);
                 return Ok(());
             }
-            let t = i as f64 / steps as f64;
-            let ix = x1 + (x2 - x1) * t;
-            let iy = y1 + (y2 - y1) * t;
-            std::thread::sleep(Duration::from_millis(pause_ms));
-            self.mouse(target, "mouseMoved", (ix, iy), (b, bs, 0), mods)?;
         }
-        self.hud_at(target, x2, y2, true, "перетаскивание", rect2);
-        self.mouse(target, "mouseReleased", (x2, y2), (b, 0, 1), mods)
+        self.mouse_moved_pipelined(target, (x1, y1), ("none", 0, 0), mods)?;
+        self.mouse(target, "mousePressed", (x1, y1), (b, bs, 1), mods)?;
+        if press_delay > 0 {
+            std::thread::sleep(Duration::from_millis(press_delay));
+        }
+        for (idx, ((ix, iy), delay)) in moves.iter().enumerate() {
+            if ps.data.lock().unwrap_or_else(|e| e.into_inner()).dialog.is_some() {
+                return Ok(());
+            }
+            self.mouse_moved_pipelined(target, (*ix, *iy), (b, bs, 0), mods)?;
+            let d = if idx + 1 == moves.len() { release_settle_ms } else { *delay };
+            if d > 0 {
+                std::thread::sleep(Duration::from_millis(d));
+            }
+        }
+        self.hud_at(target, end_pos.0, end_pos.1, true, "перетаскивание", rect2);
+        self.mouse(target, "mouseReleased", end_pos, (b, 0, 1), mods)
     }
 
     fn mouse_down(&self, target: &str, at: &Pointer, button: Button, mods: Mods) -> Result<(), String> {
@@ -177,12 +472,23 @@ impl WebDriver {
         self.hud_at(target, x, y, true, "удержание", rect);
         let (b, bs) = Self::button_cdp(button);
         let ps = self.page_state(target)?;
-        let held = {
-            let mut d = ps.data.lock().unwrap();
+        let (held, mask) = {
+            let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
             d.held_buttons |= bs;
-            d.held_buttons
+            (d.held_buttons, keys::mod_mask(mods) | d.held_mods)
         };
-        self.mouse(target, "mouseMoved", (x, y), ("none", held & !bs, 0), mods)?;
+        if matches!(self.mode, WebMode::LiveBridge) {
+            let mut m = json!({"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": held & !bs, "clickCount": 0});
+            let mut p = json!({"type": "mousePressed", "x": x, "y": y, "button": b, "buttons": held, "clickCount": 1});
+            if mask != 0 {
+                m["modifiers"] = Value::from(mask);
+                p["modifiers"] = Value::from(mask);
+            }
+            if self.mouse_batch(target, vec![m, p], (x, y), T_CALL)? {
+                return Ok(());
+            }
+        }
+        self.mouse_moved_pipelined(target, (x, y), ("none", held & !bs, 0), mods)?;
         self.mouse(target, "mousePressed", (x, y), (b, held, 1), mods)
     }
 
@@ -191,12 +497,23 @@ impl WebDriver {
         self.hud_at(target, x, y, false, "отпускание", rect);
         let (b, bs) = Self::button_cdp(button);
         let ps = self.page_state(target)?;
-        let held = {
-            let mut d = ps.data.lock().unwrap();
+        let (held, mask) = {
+            let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
             d.held_buttons &= !bs;
-            d.held_buttons
+            (d.held_buttons, keys::mod_mask(mods) | d.held_mods)
         };
-        self.mouse(target, "mouseMoved", (x, y), (b, held | bs, 0), mods)?;
+        if matches!(self.mode, WebMode::LiveBridge) {
+            let mut m = json!({"type": "mouseMoved", "x": x, "y": y, "button": b, "buttons": held | bs, "clickCount": 0});
+            let mut r = json!({"type": "mouseReleased", "x": x, "y": y, "button": b, "buttons": held, "clickCount": 1});
+            if mask != 0 {
+                m["modifiers"] = Value::from(mask);
+                r["modifiers"] = Value::from(mask);
+            }
+            if self.mouse_batch(target, vec![m, r], (x, y), T_CALL)? {
+                return Ok(());
+            }
+        }
+        self.mouse_moved_pipelined(target, (x, y), (b, held | bs, 0), mods)?;
         self.mouse(target, "mouseReleased", (x, y), (b, held, 1), mods)
     }
 
@@ -420,7 +737,7 @@ impl WebDriver {
                 };
                 self.mouse(handle, "mouseMoved", (x, y), (btn, held, 0), Mods::default())
             }
-            DAction::Drag { from, to, button, mods, duration_ms } => self.drag(handle, from, to, *button, *mods, *duration_ms),
+            DAction::Drag { from, to, button, mods, duration_ms, human } => self.drag(handle, from, to, *button, *mods, *duration_ms, *human),
             DAction::MouseDown { at, button, mods } => self.mouse_down(handle, at, *button, *mods),
             DAction::MouseUp { at, button, mods } => self.mouse_up(handle, at, *button, *mods),
             DAction::InjectFile { into, files, drop } => self.inject_files(handle, into.as_deref(), files, *drop),
@@ -579,7 +896,7 @@ impl WebDriver {
         use crate::engine::InputKind;
         let classify = |expr: &str| {
             format!(
-                "(() => {{ let e = {expr}; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; if (!e) return 'normal'; if (e.tagName === 'IFRAME') return 'iframe'; const t = (e.type || '').toLowerCase(); if (e.tagName === 'INPUT' && t === 'file') return 'file'; const ac = (e.getAttribute && e.getAttribute('autocomplete') || '').toLowerCase(); if ((e.tagName === 'INPUT' && t === 'password') || ac.includes('password')) return 'password'; return 'normal'; }})()"
+                "(() => {{ const e = {expr}; if (!e) return 'normal'; if (e.tagName === 'IFRAME') return 'iframe'; const t = (e.type || '').toLowerCase(); if (e.tagName === 'INPUT' && t === 'file') return 'file'; const ac = (e.getAttribute && e.getAttribute('autocomplete') || '').toLowerCase(); if ((e.tagName === 'INPUT' && t === 'password') || ac.includes('password')) return 'password'; return 'normal'; }})()"
             )
         };
         let parse = |v: Result<Value, String>| match v.ok().and_then(|x| x.as_str().map(str::to_string)).as_deref() {
@@ -591,13 +908,13 @@ impl WebDriver {
         match key {
             Some(k) => {
                 let res = match parse_frame_key(k) {
-                    Some((fid, ik)) => self.eval_subframe(handle, fid, &classify(&format!("__cua.el({})", js_str(ik))), false, Duration::from_secs(2)),
-                    None => self.eval(handle, &classify(&format!("__cua.el({})", js_str(k))), false, Duration::from_secs(2)),
+                    Some((fid, ik)) => self.eval_subframe(handle, fid, &classify(&format!("__cua.deepActive(__cua.el({}))", js_str(ik))), false, Duration::from_secs(2)),
+                    None => self.eval(handle, &classify(&format!("__cua.deepActive(__cua.el({}))", js_str(k))), false, Duration::from_secs(2)),
                 };
                 parse(res).0
             }
             None => {
-                let (kind, is_iframe) = parse(self.eval(handle, &classify("document.activeElement"), false, Duration::from_secs(2)));
+                let (kind, is_iframe) = parse(self.eval(handle, &classify("__cua.deepActive()"), false, Duration::from_secs(2)));
                 if kind != InputKind::Normal || !is_iframe {
                     return kind;
                 }
@@ -607,7 +924,7 @@ impl WebDriver {
                     .map(|ps| ps.data.lock().unwrap().subframes.keys().cloned().collect())
                     .unwrap_or_default();
                 for fid in fids {
-                    let (sk, _) = parse(self.eval_subframe(handle, &fid, &classify("document.activeElement"), false, Duration::from_secs(1)));
+                    let (sk, _) = parse(self.eval_subframe(handle, &fid, &classify("__cua.deepActive()"), false, Duration::from_secs(1)));
                     if sk != InputKind::Normal {
                         return sk;
                     }

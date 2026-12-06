@@ -4,9 +4,9 @@ resolver = "2"
 
 [package]
 name = "cua-mcp"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
-description = "Single-binary background computer-use and stealth browser-use MCP server for Windows 11"
+description = "Single-binary background computer-use and stealth browser-use MCP server for Windows 11 and Linux (Beta)"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/nnenoix/cua-mcp"
@@ -21,10 +21,19 @@ tungstenite = "0.30"
 base64 = "0.22"
 image-webp = "0.2"
 png = "0.18"
+jpeg-encoder = "0.6"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+getrandom = "0.3"
+chacha20poly1305 = "0.10"
+x11rb = { version = "0.13", features = ["allow-unsafe-code", "xtest", "composite", "shm", "shape", "randr"] }
+
+[target.'cfg(windows)'.dependencies]
 # The COM `interface` macro expands to windows_core paths.
 windows-core = "0.62"
 
-[dependencies.windows]
+[target.'cfg(windows)'.dependencies.windows]
 version = "0.62"
 features = [
   "Win32_Foundation",

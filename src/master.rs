@@ -10,19 +10,26 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+#[cfg(windows)]
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, EOAC_NONE,
     RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
+#[cfg(windows)]
 use windows::Win32::System::JobObjects::IsProcessInJob;
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT,
     CreateEventW, CreateProcessW, DETACHED_PROCESS, GetCurrentProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
     STARTUPINFOW, SetEvent, SetPriorityClass, WaitForSingleObject,
 };
+#[cfg(windows)]
 use windows::Win32::System::Variant::VARIANT;
+#[cfg(windows)]
 use windows::Win32::System::Wmi::{IWbemClassObject, IWbemContext, IWbemLocator, WBEM_FLAG_RETURN_WBEM_COMPLETE, WbemLocator};
+#[cfg(windows)]
 use windows::core::{BSTR, HSTRING, Interface, PWSTR, w};
 
 use crate::config::Config;
@@ -54,6 +61,7 @@ impl Instance {
         format!(r"\\.\pipe\{}-bridge", self.name)
     }
 
+    #[cfg(windows)]
     fn ready_event(&self) -> String {
         let sid = crate::security::user_sid().unwrap_or_default();
         format!(r"Local\{}-ready-{sid}", self.name)
@@ -350,11 +358,21 @@ pub fn restart_master(inst: &Instance) -> Result<u32, String> {
         p.close_now();
         drop(p);
         if let Some(pid) = old_pid {
-            use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
-            if let Ok(h) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
-                unsafe {
-                    let _ = WaitForSingleObject(h, 5_000);
-                    let _ = CloseHandle(h);
+            #[cfg(windows)]
+            {
+                use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+                if let Ok(h) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
+                    unsafe {
+                        let _ = WaitForSingleObject(h, 5_000);
+                        let _ = CloseHandle(h);
+                    }
+                }
+            }
+            #[cfg(unix)]
+            {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline && crate::win::process_alive(pid) {
+                    std::thread::sleep(Duration::from_millis(30));
                 }
             }
         } else {
@@ -362,14 +380,23 @@ pub fn restart_master(inst: &Instance) -> Result<u32, String> {
         }
         std::thread::sleep(Duration::from_millis(120));
     }
-    let ready = ReadyEvent::create(inst)?;
-    if !ready.wait(Duration::ZERO) {
-        spawn_master(inst)?;
-        if !ready.wait(Duration::from_secs(15)) {
-            return Err("fresh master did not become ready in 15s; see %LOCALAPPDATA%\\cua-mcp\\logs\\master.log".into());
+    #[cfg(windows)]
+    {
+        let ready = ReadyEvent::create(inst)?;
+        if !ready.wait(Duration::ZERO) {
+            spawn_master(inst)?;
+            if !ready.wait(Duration::from_secs(15)) {
+                return Err("fresh master did not become ready in 15s; see %LOCALAPPDATA%\\cua-mcp\\logs\\master.log".into());
+            }
         }
     }
-    let pipe = connect_retry(&name, Duration::from_secs(5))?;
+    #[cfg(unix)]
+    {
+        if Pipe::connect(&name, Duration::from_millis(100)).is_err() {
+            spawn_master(inst)?;
+        }
+    }
+    let pipe = connect_retry(&name, Duration::from_secs(15))?;
     verify_server(&pipe)?;
     let _ = pipe.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"cua/status\",\"params\":{}}\n");
     let mut br = BufReader::new(&pipe);
@@ -384,14 +411,22 @@ pub fn connect_or_spawn(inst: &Instance) -> Result<Pipe, String> {
     let pipe = match Pipe::connect(&name, Duration::from_secs(5)) {
         Ok(p) => p,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let ready = ReadyEvent::create(inst)?;
-            if !ready.wait(Duration::ZERO) {
-                spawn_master(inst)?;
-                if !ready.wait(Duration::from_secs(15)) {
-                    return Err("master did not become ready in 15s; see %LOCALAPPDATA%\\cua-mcp\\logs\\master.log".into());
+            #[cfg(windows)]
+            {
+                let ready = ReadyEvent::create(inst)?;
+                if !ready.wait(Duration::ZERO) {
+                    spawn_master(inst)?;
+                    if !ready.wait(Duration::from_secs(15)) {
+                        return Err("master did not become ready in 15s; see %LOCALAPPDATA%\\cua-mcp\\logs\\master.log".into());
+                    }
                 }
+                connect_retry(&name, Duration::from_secs(5))?
             }
-            connect_retry(&name, Duration::from_secs(5))?
+            #[cfg(unix)]
+            {
+                spawn_master(inst)?;
+                connect_retry(&name, Duration::from_secs(15))?
+            }
         }
         Err(e) => return Err(format!("connect {name}: {e}")),
     };
@@ -431,7 +466,14 @@ pub fn same_install_binary(a: &str, b: &str) -> bool {
     let strip = |p: &std::path::Path| -> Option<String> {
         let name = p.file_name()?.to_string_lossy().to_ascii_lowercase();
         let base = match name.split_once(".old") {
-            Some((b, rest)) if rest.is_empty() || (rest.starts_with('.') && rest[1..].bytes().all(|c| c.is_ascii_digit())) => b,
+            Some((b, rest))
+                if rest.is_empty()
+                    || ((rest.starts_with('.') || rest.starts_with('-'))
+                        && rest.len() > 1
+                        && rest[1..].bytes().all(|c| c.is_ascii_digit())) =>
+            {
+                b
+            }
             _ => &name,
         };
         Some(base.to_string())
@@ -453,8 +495,10 @@ pub fn verify_server(p: &Pipe) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 struct ReadyEvent(HANDLE);
 
+#[cfg(windows)]
 impl ReadyEvent {
     fn create(inst: &Instance) -> Result<ReadyEvent, String> {
         let sec = UserOnly::new()?;
@@ -474,6 +518,7 @@ impl ReadyEvent {
     }
 }
 
+#[cfg(windows)]
 impl Drop for ReadyEvent {
     fn drop(&mut self) {
         unsafe {
@@ -482,6 +527,7 @@ impl Drop for ReadyEvent {
     }
 }
 
+#[cfg(windows)]
 fn in_job() -> bool {
     let mut b = windows::core::BOOL(0);
     unsafe { IsProcessInJob(GetCurrentProcess(), None, &mut b) }.is_ok() && b.as_bool()
@@ -504,6 +550,7 @@ pub fn decode_env(s: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+#[cfg(windows)]
 pub fn spawn_master(inst: &Instance) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = format!("\"{}\" master --instance {}", exe.display(), inst.name);
@@ -535,6 +582,37 @@ pub fn spawn_master(inst: &Instance) -> Result<(), String> {
     }
 }
 
+#[cfg(unix)]
+pub fn spawn_master(inst: &Instance) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let dir = crate::config::data_dir();
+    let mut cmd = Command::new(&exe);
+    cmd.args(["master", "--instance", &inst.name])
+        .current_dir(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let vars = std::env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .filter(|(k, _)| k.starts_with("CUA_") && k != "CUA_INSTANCE");
+    if let Some(e) = encode_env(vars) {
+        cmd.args(["--env", &e]);
+    }
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+            Ok(())
+        });
+    }
+    let child = cmd.spawn().map_err(|e| format!("start master: {e}"))?;
+    crate::log!("spawned detached master pid {}", child.id());
+    Ok(())
+}
+
+#[cfg(windows)]
 fn create_process(cmd: &str, dir: &str, flags: PROCESS_CREATION_FLAGS) -> Result<u32, String> {
     let mut cmdw: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
     let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
@@ -559,6 +637,7 @@ fn create_process(cmd: &str, dir: &str, flags: PROCESS_CREATION_FLAGS) -> Result
     Ok(pi.dwProcessId)
 }
 
+#[cfg(windows)]
 /// Start a process through WMI: its parent is WmiPrvSE, so the caller's job cannot hold it.
 pub fn wmi_create(cmd: &str, dir: &str) -> Result<u32, String> {
     unsafe {
@@ -657,11 +736,16 @@ fn child_idle_due(session_up: bool, child_targets: usize, calls: usize, quiet: D
 pub fn run_master(inst: &Instance, build: impl FnOnce(Config) -> Arc<Engine>) -> i32 {
     crate::log::init("master");
     cleanup_old_binaries();
+    #[cfg(windows)]
     unsafe {
         let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(
             windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
         );
+    }
+    #[cfg(unix)]
+    unsafe {
+        let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
     }
     let sec = match UserOnly::new() {
         Ok(s) => s,
@@ -682,6 +766,7 @@ pub fn run_master(inst: &Instance, build: impl FnOnce(Config) -> Arc<Engine>) ->
             return 0;
         }
     };
+    #[cfg(windows)]
     let ready = match ReadyEvent::create(inst) {
         Ok(r) => r,
         Err(e) => {
@@ -690,6 +775,8 @@ pub fn run_master(inst: &Instance, build: impl FnOnce(Config) -> Arc<Engine>) ->
         }
     };
     let cfg = Config::load();
+    crate::workers::POOL.set_base_limit(cfg.workers_limit);
+    crate::workers::POOL.set_game_cap(crate::hud::foreground_blocker(&cfg.games).is_some());
     let idle_exit = cfg.idle_exit_secs;
     let child_idle = cfg.child_idle_secs;
     let http_port = cfg.http_port;
@@ -698,6 +785,7 @@ pub fn run_master(inst: &Instance, build: impl FnOnce(Config) -> Arc<Engine>) ->
     let http = if http_port != 0 { crate::transport::http::start(engine.clone(), state.clone(), http_port) } else { None };
     crate::agent::start_listener(inst.clone());
     crate::web::bridge::start_listener(inst.clone());
+    #[cfg(windows)]
     ready.set();
     crate::log!("master ready on {name} (pid {})", std::process::id());
     {
@@ -749,14 +837,14 @@ fn serve_client(conn: Arc<Pipe>, engine: Arc<Engine>, state: Arc<MasterState>) {
         match reader.read_line(&mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
-                *state.last_activity.lock().unwrap() = Instant::now();
+                *state.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
                 sess.handle_text(&line);
             }
         }
     }
     sess.close();
     state.clients.fetch_sub(1, Ordering::SeqCst);
-    *state.last_activity.lock().unwrap() = Instant::now();
+    *state.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
     crate::log!("session {} closed", sess.id);
 }
 
@@ -776,9 +864,25 @@ fn idle_watch(
     if let Some(cl) = child_limit {
         tick = tick.min(cl);
     }
+    let fast_tick = tick.min(Duration::from_secs(2));
+    let mut last_full = Instant::now();
     let mut child_last_used = Instant::now();
+    let cfg_path = crate::config::data_dir_path().join("config.json");
+    let mut last_cfg_mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
     loop {
-        std::thread::sleep(tick);
+        std::thread::sleep(fast_tick);
+        crate::workers::POOL.set_game_cap(engine.is_game_foreground());
+        let cur_mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+        if cur_mtime != last_cfg_mtime {
+            last_cfg_mtime = cur_mtime;
+            let new_lim = crate::config::effective_workers_limit_from_disk(&crate::config::data_dir_path());
+            crate::workers::POOL.set_base_limit(new_lim);
+            crate::log!("reloaded workers_limit={new_lim} from config.json");
+        }
+        if last_full.elapsed() < tick {
+            continue;
+        }
+        last_full = Instant::now();
         let (http_requests, http_sessions) = http.as_ref().map_or((0, 0), |h| h.load(Instant::now()));
         let w = crate::workers::POOL.stats();
         let calls = w.active + w.queued;
@@ -789,7 +893,7 @@ fn idle_watch(
             } else if let Some(cl) = child_limit
                 && child_idle_due(true, child_targets, calls, child_last_used.elapsed(), cl)
             {
-                let _life = crate::child::LIFECYCLE.lock().unwrap();
+                let _life = crate::child::LIFECYCLE.lock().unwrap_or_else(|e| e.into_inner());
                 let w2 = crate::workers::POOL.stats();
                 let calls2 = w2.active + w2.queued;
                 if crate::child::session_id().is_some()
@@ -814,10 +918,10 @@ fn idle_watch(
             user_cdp: engine.has_live_user_cdp(),
         };
         if busy != Busy::default() {
-            *state.last_activity.lock().unwrap() = Instant::now();
+            *state.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
             continue;
         }
-        let quiet = state.last_activity.lock().unwrap().elapsed();
+        let quiet = state.last_activity.lock().unwrap_or_else(|e| e.into_inner()).elapsed();
         if let Some(limit) = limit
             && idle_exit_due(busy, quiet, limit)
         {
@@ -890,6 +994,7 @@ mod tests {
         assert!(same_install_binary(r"C:\app\cua-mcp.exe.old", r"C:\app\cua-mcp.exe"));
         assert!(same_install_binary(r"C:\app\cua-mcp.exe", r"C:\app\CUA-MCP.EXE.OLD"));
         assert!(same_install_binary(r"C:\app\cua-mcp.exe.old.224919", r"C:\app\cua-mcp.exe"));
+        assert!(same_install_binary(r"C:\app\cua-mcp.exe.old-20261205213251", r"C:\app\cua-mcp.exe"));
         assert!(!same_install_binary(r"C:\other\cua-mcp.exe.old", r"C:\app\cua-mcp.exe"));
         assert!(!same_install_binary(r"C:\app\evil.exe", r"C:\app\cua-mcp.exe"));
     }

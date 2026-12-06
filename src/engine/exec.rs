@@ -11,7 +11,8 @@ use super::auth::elicit_unlocked;
 use super::menu_chain::{self, MenuChains, Poll};
 use super::{
     AuthScope, BatchItem, Content, DAction, DCond, DEFAULT_EXPECT_MS, DEFAULT_WAIT_MS, Driver, Engine, InputKind, Kind, NAME_WAIT_MS,
-    NEW_TEXT_MAX, Pointer, READ_STEP_MAX, SETTLE_MS, TRANSITION_MS, TargetInfo, ToolOutput, app_wait, arg_str, compact_read_text, names,
+    NEW_TEXT_MAX, Pointer, READ_STEP_MAX, SETTLE_MS, TRANSITION_MS, TargetInfo, ToolOutput, app_wait, arg_str, compact_read_text, lock_or_recover,
+    names,
 };
 use crate::config::Isolate;
 use crate::model::{self, Delta, Snapshot};
@@ -165,6 +166,43 @@ pub fn new_text(before: &str, after: &str, snap: &Snapshot) -> Option<String> {
     (!lines.is_empty()).then(|| model::clip(&lines.join(" | "), NEW_TEXT_MAX))
 }
 
+struct StepLocks<'a, 'b> {
+    // Field drop order is top-to-bottom: `lock_guard` drops before `child_guard`.
+    lock_guard: Option<std::sync::MutexGuard<'a, ()>>,
+    child_guard: Option<std::sync::MutexGuard<'b, ()>>,
+    op_lock: &'a Mutex<()>,
+    child_lane: &'b Mutex<()>,
+}
+
+impl<'a, 'b> StepLocks<'a, 'b> {
+    fn new(op_lock: &'a Mutex<()>, child_lane: &'b Mutex<()>, is_child: bool) -> Self {
+        // Strict lock order: child_lane -> op_lock.
+        let child_guard = is_child.then(|| lock_or_recover(child_lane));
+        let lock_guard = Some(lock_or_recover(op_lock));
+        Self { lock_guard, child_guard, op_lock, child_lane }
+    }
+
+    fn ensure_child(&mut self) {
+        if self.child_guard.is_none() {
+            let _ = self.lock_guard.take();
+            self.child_guard = Some(lock_or_recover(self.child_lane));
+            self.lock_guard = Some(lock_or_recover(self.op_lock));
+        }
+    }
+
+    fn without_locks_and_slot<R>(&mut self, f: impl FnOnce() -> R) -> R {
+        let had_child = self.child_guard.is_some();
+        let _ = self.lock_guard.take();
+        let _ = self.child_guard.take();
+        let r = crate::workers::without_slot(f);
+        if had_child {
+            self.child_guard = Some(lock_or_recover(self.child_lane));
+        }
+        self.lock_guard = Some(lock_or_recover(self.op_lock));
+        r
+    }
+}
+
 impl Engine {
     // ---------- act ----------
 
@@ -174,15 +212,150 @@ impl Engine {
     }
 
     pub(super) fn tool_act_sess(&self, session: u64, elicit: Option<&Session>, args: &Value) -> Result<ToolOutput, String> {
-        let id = arg_str(args, "target_id").ok_or("act needs target_id")?;
+        let default_id = arg_str(args, "target_id");
         let steps = steps::parse_steps(args.get("steps").unwrap_or(&Value::Null))?;
         let rev = args.get("rev").and_then(Value::as_u64);
-        let out = self.run_steps(session, elicit, id, rev, &steps, true)?;
-        let mut content = vec![Content::Text(out.text)];
-        for (data, mime) in out.images {
-            content.push(Content::Image { data, mime });
+        let parallel = args.get("parallel").and_then(Value::as_bool).unwrap_or(false);
+
+        let mut step_targets: Vec<String> = Vec::with_capacity(steps.len());
+        for (i, s) in steps.iter().enumerate() {
+            let tid = s
+                .target_id
+                .as_deref()
+                .or(default_id)
+                .ok_or_else(|| format!("step {}: act needs target_id (top-level or on each step)", i + 1))?;
+            step_targets.push(tid.to_string());
         }
-        Ok(ToolOutput { content, is_error: out.failed.is_some() })
+        let first_id = &step_targets[0];
+        if step_targets.iter().all(|t| t == first_id) {
+            let out = self.run_steps(session, elicit, first_id, rev, &steps, true)?;
+            let mut content = vec![Content::Text(out.text)];
+            for (data, mime) in out.images {
+                content.push(Content::Image { data, mime });
+            }
+            return Ok(ToolOutput { content, is_error: out.failed.is_some() });
+        }
+
+        if parallel {
+            // Group steps by distinct target_id (preserving order within each target) and run all
+            // target lanes concurrently; child_lane automatically serializes isolate:child targets.
+            let mut groups: Vec<(String, Vec<Step>)> = Vec::new();
+            for (step, tid) in steps.into_iter().zip(step_targets) {
+                if let Some((_, list)) = groups.iter_mut().find(|(t, _)| t == &tid) {
+                    list.push(step);
+                } else {
+                    groups.push((tid, vec![step]));
+                }
+            }
+            if groups.len() > 12 {
+                return Err("parallel act accepts at most 12 distinct targets".into());
+            }
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let out_slots: Mutex<Vec<Option<Result<RunOutcome, String>>>> =
+                Mutex::new((0..groups.len()).map(|_| None).collect());
+            let workers = groups.len().min(crate::workers::POOL.effective_limit().max(2));
+            crate::workers::without_slot(|| {
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        let next = &next;
+                        let out_slots = &out_slots;
+                        let groups = &groups;
+                        s.spawn(move || loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if idx >= groups.len() {
+                                break;
+                            }
+                            let (tid, grp_steps) = &groups[idx];
+                            let grp_rev = if default_id == Some(tid.as_str()) { rev } else { None };
+                            let res = self.run_steps(session, elicit, tid, grp_rev, grp_steps, true);
+                            lock_or_recover(out_slots)[idx] = Some(res);
+                        });
+                    }
+                });
+            });
+            let results: Vec<Result<RunOutcome, String>> = out_slots
+                .into_inner()
+                .unwrap_or_else(|e| e.into_inner())
+                .into_iter()
+                .map(|r| r.unwrap_or_else(|| Err("act worker panicked".into())))
+                .collect();
+            let mut combined = String::new();
+            let mut images = Vec::new();
+            let mut any_error = false;
+            for (i, ((tid, _), res)) in groups.into_iter().zip(results).enumerate() {
+                if i > 0 {
+                    combined.push_str("\n---\n");
+                }
+                match res {
+                    Ok(o) => {
+                        if o.failed.is_some() {
+                            any_error = true;
+                        }
+                        let _ = writeln!(combined, "[{tid}]");
+                        combined.push_str(o.text.trim_end());
+                        for (data, mime) in o.images {
+                            images.push(Content::Image { data, mime });
+                        }
+                    }
+                    Err(e) => {
+                        any_error = true;
+                        let _ = write!(combined, "[{tid}]\nerror: {e}");
+                    }
+                }
+            }
+            let mut content = vec![Content::Text(combined)];
+            content.extend(images);
+            return Ok(ToolOutput { content, is_error: any_error });
+        }
+
+        // Sequential multi-target run: split into contiguous same-target runs in exact step order.
+        let mut runs: Vec<(String, Vec<Step>)> = Vec::new();
+        for (step, tid) in steps.into_iter().zip(step_targets) {
+            if let Some((last_tid, list)) = runs.last_mut()
+                && last_tid == &tid
+            {
+                list.push(step);
+            } else {
+                runs.push((tid, vec![step]));
+            }
+        }
+        let mut combined = String::new();
+        let mut images = Vec::new();
+        let mut any_error = false;
+        let mut used_rev = false;
+        for (i, (tid, run_steps)) in runs.into_iter().enumerate() {
+            if i > 0 {
+                combined.push_str("\n---\n");
+            }
+            let run_rev = if !used_rev && default_id == Some(tid.as_str()) {
+                used_rev = true;
+                rev
+            } else {
+                None
+            };
+            match self.run_steps(session, elicit, &tid, run_rev, &run_steps, true) {
+                Ok(o) => {
+                    let failed = o.failed.is_some();
+                    let _ = writeln!(combined, "[{tid}]");
+                    combined.push_str(o.text.trim_end());
+                    for (data, mime) in o.images {
+                        images.push(Content::Image { data, mime });
+                    }
+                    if failed {
+                        any_error = true;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    any_error = true;
+                    let _ = write!(combined, "[{tid}]\nerror: {e}");
+                    break;
+                }
+            }
+        }
+        let mut content = vec![Content::Text(combined)];
+        content.extend(images);
+        Ok(ToolOutput { content, is_error: any_error })
     }
 
     /// Navigate to a learned screen using the shortest BFS click/select path in `self.graph`.
@@ -194,11 +367,20 @@ impl Engine {
         if edges.is_empty() {
             return Ok(ToolOutput::text(format!("already on '{}'", dest.title)));
         }
-        let steps = crate::graph::edges_to_steps(&edges);
+        let mut steps = crate::graph::edges_to_steps(&edges);
+        for s in steps.iter_mut().skip(1) {
+            if s.timeout_ms.is_none() {
+                s.timeout_ms = Some(5_000);
+            }
+        }
         let out = self.run_steps(session, elicit, id, None, &steps, false)?;
         let mut text = format!("goto '{}' ({} hops)\n{}", dest.title, steps.len(), out.text);
-        // A hop whose element is no longer there would fail every later goto the same way.
-        if let Some(e) = out.failed.as_deref().filter(|f| element_missing(f)).and(edges.get(out.done))
+        // Only forget an edge when the page actually rendered a different UI (never on an empty/loading slow page).
+        let page_loaded = self
+            .latest(id)
+            .is_none_or(|snap| !snap.elements.is_empty() && !looks_like_transition(&cur, &snap));
+        if page_loaded
+            && let Some(e) = out.failed.as_deref().filter(|f| element_missing(f)).and(edges.get(out.done))
             && steps.len() == edges.len()
             && self.graph.prune_edge(&app_key, &e.from, &e.to, &e.op, e.name.as_deref())
         {
@@ -214,8 +396,9 @@ impl Engine {
     /// Execute steps on a target. Shared by `act` and skill replay.
     pub fn run_steps(&self, session: u64, elicit: Option<&Session>, id: &str, rev: Option<u64>, steps: &[Step], record: bool) -> Result<RunOutcome, String> {
         let (mut info, mut d) = self.resolve(id)?;
+        let child_lane = self.child_lane.clone();
         let lock = self.op_lock(id);
-        let mut lock_guard = Some(lock.lock().unwrap());
+        let mut locks = StepLocks::new(&lock, &child_lane, info.kind == Kind::Session(Isolate::Child));
         self.lease(session, id)?;
         let (now_rev, now) = self.snap(id, &info, d.as_ref(), false)?;
         if let Some(r) = rev.filter(|r| *r != now_rev) {
@@ -244,8 +427,12 @@ impl Engine {
         let mut menus = MenuChains::plan(info.kind, recording, steps, &now);
         let mut i = 0usize;
         while let Some(step) = steps.get(i) {
+            if crate::workers::is_cancelled() {
+                failed = Some(format!("step {}/{} {} cancelled by client", i + 1, steps.len(), step.op.name()));
+                break;
+            }
             if i >= batch_from
-                && let Some(b) = self.run_batched(id, &info, d.as_ref(), steps, i, recording, !held_keys.is_empty())
+                && let Some(b) = self.run_batched(id, &info, d.as_ref(), steps, i, recording, !held_keys.is_empty(), &menus)
             {
                 done += b.done;
                 batch_from = i + b.done + 1;
@@ -259,7 +446,7 @@ impl Engine {
             // or non-mutating hover/scroll/key); keep adaptive settle before clicks/selects after search/sort.
             let skip_settle = settle_skippable(step, steps.get(i + 1));
             let (poll, leads_on) = (menus.poll(i), menus.leads_on(i));
-            let mut attempt = |cur_info: &TargetInfo, cur_d: &dyn Driver| {
+            let mut attempt = |cur_info: &TargetInfo, cur_d: &dyn Driver, locks: &mut StepLocks<'_, '_>| {
                 let resolved = match step.name_ref() {
                     Some(name) => self.resolve_name(id, cur_info, cur_d, name, step.select_option(), NameWait::of(step, poll)).map(|e| {
                         // The item found shows whether the click before it opened a menu (a split button may not).
@@ -282,44 +469,53 @@ impl Engine {
                     };
                     // The chain's next step looks into the menu this click opens instead of waiting for quiet.
                     let opening = if leads_on { self.latest(id).and_then(|snap| menu_chain::opening(&s, &snap)) } else { None };
-                    self.run_step(elicit, id, cur_info, cur_d, &s, &lock, &mut lock_guard, skip_settle || opening.is_some()).map(|res| (res, s, locs, opening))
+                    self.run_step(
+                        session,
+                        elicit,
+                        id,
+                        cur_info,
+                        cur_d,
+                        &s,
+                        locks,
+                        skip_settle || opening.is_some(),
+                        recording,
+                        &mut held_keys,
+                    )
+                    .map(|res| (res, s, locs, opening))
                 })
             };
             let mut outcome = match carried.take() {
                 Some(e) => Err(e),
-                None => attempt(&info, d.as_ref()),
+                None => attempt(&info, d.as_ref(), &mut locks),
             };
             // Auto-promote a freshly launched hidden-desktop target (0 prior mutations) to child
             // session if the very first mutating action needs real keyboard/pointer/clipboard.
             if let Err(ref e) = outcome
+                && !e.starts_with(AFTER_PERFORM_PREFIX)
                 && Self::is_desktop_capability_refusal(e)
                 && self.can_auto_promote_to_child(id, info.kind)
                 && let Ok((new_info, new_drv)) = self.promote_in_place(id, Isolate::Child)
             {
                 info = new_info;
                 d = new_drv;
+                if info.kind == Kind::Session(Isolate::Child) {
+                    locks.ensure_child();
+                }
                 let _ = self.snap(id, &info, d.as_ref(), false);
                 notes.push(format!("auto-promoted {id} to child session for real input"));
-                outcome = attempt(&info, d.as_ref());
+                outcome = attempt(&info, d.as_ref(), &mut locks);
             }
             // The page rendered the element again between finding it and acting (nothing was done):
             // a fresh look finds it again, by name, or for an id as the same role and name.
-            if matches!(&outcome, Err(e) if e.contains("element is gone")) && self.snap(id, &info, d.as_ref(), false).is_ok() {
-                outcome = attempt(&info, d.as_ref());
+            if matches!(&outcome, Err(e) if !e.starts_with(AFTER_PERFORM_PREFIX) && e.contains("element is gone"))
+                && self.snap(id, &info, d.as_ref(), false).is_ok()
+            {
+                outcome = attempt(&info, d.as_ref(), &mut locks);
             }
             match outcome {
                 Ok((res, step, locs, opening)) => {
                     done += 1;
                     menus.ran(i, opening);
-                    match &step.action {
-                        Action::KeyDown { chord } if !held_keys.iter().any(|k| k.key.eq_ignore_ascii_case(&chord.key)) => {
-                            held_keys.push(chord.clone());
-                        }
-                        Action::KeyUp { chord } => {
-                            held_keys.retain(|k| !k.key.eq_ignore_ascii_case(&chord.key));
-                        }
-                        _ => {}
-                    }
                     if !matches!(step.action, Action::WaitFor { .. } | Action::Assert { .. } | Action::Read { .. }) {
                         self.reg.lock().unwrap().mutated.insert(id.to_string());
                     }
@@ -332,7 +528,7 @@ impl Engine {
                     if let Some(n) = res.note {
                         notes.push(format!("step {}: {n}", i + 1));
                     }
-                    if recording {
+                    if recording && !res.sensitive_input {
                         self.skills.record_step(session, id, &info, &step, &|e| locs.get(&e).cloned());
                     }
                 }
@@ -375,7 +571,7 @@ impl Engine {
         if failed.is_none() && steps.len() == 1 {
             let step = &steps[0];
             let elem_name = step
-                .all_ids()
+                .ids()
                 .first()
                 .and_then(|eid| now.elements.iter().find(|e| e.id == *eid))
                 .map(|e| e.name.as_str());
@@ -421,7 +617,7 @@ impl Engine {
             let _ = writeln!(text, "downloads: {}", dls.join(" | "));
         }
         if web {
-            if let Some((summary, b64, mime)) = self.captcha_crop(&info, d.as_ref(), &snap2) {
+            if let Some((summary, b64, mime)) = self.captcha_crop(&info, d.as_ref(), &snap2, had_captcha_action) {
                 let _ = writeln!(text, "{summary}");
                 images.push((b64, mime));
             } else if had_captcha_action && failed.is_none() {
@@ -443,12 +639,22 @@ impl Engine {
     /// Run the batchable steps from `i` on in one agent round trip; None when fewer than two
     /// qualify. When no step follows, the batch's look stands in for the next snapshot.
     #[allow(clippy::too_many_arguments)]
-    fn run_batched(&self, id: &str, info: &TargetInfo, d: &dyn Driver, steps: &[Step], i: usize, recording: bool, keys_held: bool) -> Option<Batched> {
+    fn run_batched(
+        &self,
+        id: &str,
+        info: &TargetInfo,
+        d: &dyn Driver,
+        steps: &[Step],
+        i: usize,
+        recording: bool,
+        keys_held: bool,
+        menus: &MenuChains,
+    ) -> Option<Batched> {
         let mut items = Vec::new();
         // How many items are queued once each step's actions are in.
         let mut ends = Vec::new();
         for (j, step) in steps.iter().enumerate().skip(i) {
-            if !batchable(info.kind, step, recording) {
+            if !batchable(info.kind, step, recording) || menus.leads_on(j) {
                 break;
             }
             // An unknown id ends the batch; one by one, that step reports it.
@@ -462,10 +668,15 @@ impl Engine {
         let look = i + ends.len() == steps.len() && !keys_held;
         let out = d.perform_batch(&info.handle, &items, look);
         let done = ends.iter().take_while(|e| **e <= out.done).count();
-        if done > 0 {
+        if out.done > 0 {
             self.reg.lock().unwrap().mutated.insert(id.to_string());
         }
-        let failed = out.failed.or_else(|| (out.done < items.len()).then(|| format!("the agent stopped after {} of {} actions", out.done, items.len())));
+        let step_start = if done == 0 { 0 } else { ends[done - 1] };
+        let partial = out.done > step_start;
+        let failed = out
+            .failed
+            .or_else(|| (out.done < items.len()).then(|| format!("the agent stopped after {} of {} actions", out.done, items.len())))
+            .map(|e| if partial && !e.starts_with(AFTER_PERFORM_PREFIX) { format!("{AFTER_PERFORM_PREFIX}{e}") } else { e });
         match (&failed, out.snapshot) {
             // After a failure the step-by-step path may look again, or promote the target first.
             (None, Some(raw)) if look => self.views.lock().unwrap().entry(id.to_string()).or_default().primed = Some(raw),
@@ -493,6 +704,7 @@ impl Engine {
                 button: *button,
                 mods: *mods,
                 duration_ms: *duration_ms,
+                human: false,
             }],
             Action::MouseDown { at, button, mods } => vec![DAction::MouseDown { at: self.resolve_point(id, at)?, button: *button, mods: *mods }],
             Action::MouseUp { at, button, mods } => vec![DAction::MouseUp { at: self.resolve_point(id, at)?, button: *button, mods: *mods }],
@@ -576,6 +788,9 @@ impl Engine {
         let start = Instant::now();
         let (deadline, choice_from) = (start + wait.timeout, start + wait.timeout.min(CHOICE_GRACE));
         loop {
+            if crate::workers::is_cancelled() {
+                return Err("request cancelled".into());
+            }
             let (_, snap) = self.snap(id, info, d, false)?;
             if let Some(found) = named(&snap, name)? {
                 return Ok(found);
@@ -638,6 +853,9 @@ impl Engine {
     fn wait_pixel_changed(d: &dyn Driver, handle: &str, region: Option<crate::vision::Region>, base: u64, timeout: Duration) -> Result<bool, String> {
         let deadline = Instant::now() + timeout;
         loop {
+            if crate::workers::is_cancelled() {
+                return Err("request cancelled".into());
+            }
             if d.region_hash(handle, region)? != base {
                 return Ok(true);
             }
@@ -649,25 +867,83 @@ impl Engine {
         }
     }
 
+    fn wait_timeout_diagnostic(&self, id: &str, info: &TargetInfo, d: &dyn Driver, cond: &Expect, t: u64) -> String {
+        let snap = self.snap(id, info, d, false).ok().map(|(_, s)| s);
+        match (cond, snap.as_ref()) {
+            (Expect::Url(want), Some(s)) => {
+                format!("url did not match '{}' within {t}ms (current: '{}')", model::clip(want, 60), model::clip(&s.location, 100))
+            }
+            (Expect::Title(want), Some(s)) => {
+                format!("title did not match '{}' within {t}ms (current: '{}')", model::clip(want, 60), model::clip(&s.title, 80))
+            }
+            (Expect::Text(want), Some(s)) => {
+                format!("text '{}' did not appear within {t}ms (page: '{}')", model::clip(want, 60), model::clip(&s.title, 60))
+            }
+            (Expect::NoText(want), Some(s)) => {
+                format!("text '{}' still present after {t}ms (page: '{}')", model::clip(want, 60), model::clip(&s.title, 60))
+            }
+            (Expect::Gone(eid), Some(s)) => match s.get(*eid) {
+                Some(el) => format!("element [{eid}] {} \"{}\" still visible after {t}ms", el.role.code(), model::clip(&el.name, 50)),
+                None => format!("not met within {t}ms"),
+            },
+            (Expect::Exists(eid), Some(_)) => format!("element [{eid}] not visible within {t}ms"),
+            (Expect::Value(eid, want), Some(s)) => match s.get(*eid) {
+                Some(el) => format!(
+                    "element [{eid}] value did not equal '{}' within {t}ms (current: '{}')",
+                    model::clip(want, 40),
+                    model::clip(el.value.as_deref().unwrap_or(""), 40)
+                ),
+                None => format!("element [{eid}] value did not equal '{}' within {t}ms (element not visible)", model::clip(want, 40)),
+            },
+            _ => format!("not met within {t}ms"),
+        }
+    }
+
+    fn reverify_after_elicit(&self, session: u64, id: &str, d: &dyn Driver, h: &str, approved_host: &str) -> Result<(), String> {
+        if !self.reg.lock().unwrap().entries.contains_key(id) {
+            return Err(format!("aborted: target '{id}' was closed during user confirmation"));
+        }
+        self.lease(session, id)?;
+        let cur_host = d.page_host(h).unwrap_or_default();
+        if !cur_host.trim().eq_ignore_ascii_case(approved_host.trim()) {
+            return Err(format!(
+                "aborted: page host changed during user confirmation (approved '{approved_host}', now '{cur_host}')"
+            ));
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn run_step<'a>(
+    fn run_step(
         &self,
+        session: u64,
         elicit: Option<&Session>,
         id: &str,
         info: &TargetInfo,
         d: &dyn Driver,
         step: &Step,
-        op_lock: &'a Mutex<()>,
-        lock_guard: &mut Option<std::sync::MutexGuard<'a, ()>>,
+        locks: &mut StepLocks<'_, '_>,
         skip_settle: bool,
+        recording: bool,
+        held_keys: &mut Vec<Chord>,
     ) -> Result<StepResult, String> {
         let h = info.handle.as_str();
+        let is_browser = matches!(info.kind, Kind::Tab | Kind::User | Kind::AppCdp);
         let mut step_note: Option<String> = None;
-        let action = match &step.action {
+        let mut pw_granted_host: Option<String> = None;
+        let mut sensitive_input = false;
+        let mut action = match &step.action {
             Action::WaitFor { cond: Expect::PixelChanged(region) } => {
                 let base = d.region_hash(h, *region)?;
                 let t = step.timeout_ms.unwrap_or(DEFAULT_WAIT_MS);
-                return if app_wait(|| Self::wait_pixel_changed(d, h, *region, base, Duration::from_millis(t)))? {
+                let ok = if t >= 200 {
+                    locks.without_locks_and_slot(|| {
+                        app_wait(|| Self::wait_pixel_changed(d, h, *region, base, Duration::from_millis(t)))
+                    })?
+                } else {
+                    app_wait(|| Self::wait_pixel_changed(d, h, *region, base, Duration::from_millis(t)))?
+                };
+                return if ok {
                     Ok(StepResult::default())
                 } else {
                     Err(format!("pixels did not change within {t}ms"))
@@ -676,10 +952,15 @@ impl Engine {
             Action::WaitFor { cond } => {
                 let c = self.resolve_cond(id, cond, d, h)?;
                 let t = step.timeout_ms.unwrap_or(DEFAULT_WAIT_MS);
-                return if app_wait(|| d.wait(h, &c, Duration::from_millis(t)))? {
+                let ok = if t >= 200 {
+                    locks.without_locks_and_slot(|| app_wait(|| d.wait(h, &c, Duration::from_millis(t))))?
+                } else {
+                    app_wait(|| d.wait(h, &c, Duration::from_millis(t)))?
+                };
+                return if ok {
                     Ok(StepResult::default())
                 } else {
-                    Err(format!("not met within {t}ms"))
+                    Err(self.wait_timeout_diagnostic(id, info, d, cond, t))
                 };
             }
             Action::Assert { cond: Expect::PixelChanged(_) } => {
@@ -719,7 +1000,7 @@ impl Engine {
                 return Ok(StepResult { note: Some(format!("read [{tag}]\n{body}")), captured: Some((var, body)), ..StepResult::default() });
             }
             Action::Clipboard { text: None, .. } => {
-                let val = if matches!(info.kind, Kind::Tab | Kind::User | Kind::AppCdp) {
+                let val = if is_browser {
                     d.selection_text(h)?
                 } else {
                     d.clipboard_get()?
@@ -728,7 +1009,7 @@ impl Engine {
                 return Ok(StepResult { note: Some(format!("clipboard: {clipped}")), captured: Some(("clipboard".into(), val)), ..StepResult::default() });
             }
             Action::Clipboard { text: Some(t), paste } => {
-                if matches!(info.kind, Kind::Tab | Kind::User | Kind::AppCdp) {
+                if is_browser {
                     if *paste {
                         DAction::Type { into: None, text: t.clone(), keystrokes: false }
                     } else {
@@ -753,6 +1034,7 @@ impl Engine {
                 button: *button,
                 mods: *mods,
                 duration_ms: *duration_ms,
+                human: false,
             },
             Action::MouseDown { at, button, mods } => {
                 DAction::MouseDown { at: self.resolve_point(id, at)?, button: *button, mods: *mods }
@@ -761,7 +1043,7 @@ impl Engine {
                 DAction::MouseUp { at: self.resolve_point(id, at)?, button: *button, mods: *mods }
             }
             Action::Type { into, text, mode: TypeMode::PasteFile | TypeMode::DropFile, .. } => {
-                if !matches!(info.kind, Kind::Tab | Kind::User | Kind::AppCdp) {
+                if !is_browser {
                     return Err("paste_file/drop_file works on browser tabs only".into());
                 }
                 let files = crate::web::parse_upload_paths(text)?;
@@ -773,14 +1055,17 @@ impl Engine {
                 }
             }
             Action::Type { into, text, mode: TypeMode::GenPassword | TypeMode::SavedPassword, .. } => {
-                if !matches!(info.kind, Kind::Tab | Kind::User | Kind::AppCdp) {
+                if !is_browser {
                     return Err("gen_password/saved_password works on browser tabs only".into());
                 }
                 let host = d.page_host(h).unwrap_or_default();
                 if host.trim().is_empty() {
                     return Err("gen_password/saved_password requires a page with a host".into());
                 }
-                self.require_auth_grant(elicit, &host, AuthScope::Password, Some((op_lock, lock_guard)))?;
+                if self.require_auth_grant(elicit, &host, AuthScope::Password, Some((locks.op_lock, &mut locks.lock_guard)))? {
+                    self.reverify_after_elicit(session, id, d, h, &host)?;
+                }
+                pw_granted_host = Some(host.trim().to_ascii_lowercase());
                 let into_key = into.as_ref().map(|r| self.resolve_ref(id, r)).transpose()?;
                 let pw = if matches!(&step.action, Action::Type { mode: TypeMode::GenPassword, .. }) {
                     let login = (!text.trim().is_empty()).then_some(text.as_str());
@@ -837,16 +1122,24 @@ impl Engine {
         // Single-roundtrip classification for file uploads and password inputs (including `into: None`
         // activeElement), plus CAPTCHA confirmation.
         let mut captcha_action = false;
-        if matches!(info.kind, Kind::Tab | Kind::User | Kind::AppCdp) {
+        if is_browser {
             let host = d.page_host(h).unwrap_or_default();
+            let host_norm = host.trim().to_ascii_lowercase();
+            if let Some(ref approved) = pw_granted_host
+                && *approved != host_norm
+            {
+                return Err(format!(
+                    "aborted: page host changed before password entry (approved '{approved}', now '{host}')"
+                ));
+            }
             let mut upload_files: Option<Vec<String>> = None;
             let mut is_pw = false;
             match &action {
                 DAction::InjectFile { files, .. } => upload_files = Some(files.clone()),
                 DAction::Type { into, text, .. } => {
-                    if d.has_file_chooser(h) {
+                    if into.is_none() && d.has_file_chooser(h) {
                         upload_files = Some(crate::web::parse_upload_paths(text)?);
-                    } else if into.is_some() || !self.password_already_allowed(elicit, &host) {
+                    } else if into.is_some() || recording || !self.password_already_allowed(elicit, &host) {
                         match d.input_kind(h, into.as_deref()) {
                             InputKind::File => upload_files = Some(crate::web::parse_upload_paths(text)?),
                             InputKind::Password => is_pw = true,
@@ -855,53 +1148,69 @@ impl Engine {
                     }
                 }
                 DAction::Key { .. } | DAction::KeyDown { .. }
-                    if !self.password_already_allowed(elicit, &host) && d.input_kind(h, None) == InputKind::Password =>
+                    if (recording || !self.password_already_allowed(elicit, &host)) && d.input_kind(h, None) == InputKind::Password =>
                 {
                     is_pw = true;
                 }
                 _ => {}
             }
+            if is_pw
+                && !super::auth::is_local_host(&host)
+                && !matches!(&step.action, Action::Type { mode: TypeMode::GenPassword | TypeMode::SavedPassword, .. })
+            {
+                sensitive_input = true;
+            }
             if let Some(files) = upload_files {
                 let host_label = if host.trim().is_empty() { info.app.clone() } else { host.clone() };
                 let host_key = host_label.trim().to_ascii_lowercase();
-                let Some(sess) = elicit else {
-                    return Err(format!("file upload blocked: no active session to confirm upload to {host_label}"));
-                };
-                let dirs: Vec<String> = files
-                    .iter()
-                    .map(|f| {
-                        std::path::Path::new(f)
-                            .parent()
-                            .map(|p| p.to_string_lossy().to_ascii_lowercase())
-                            .unwrap_or_default()
-                    })
-                    .collect();
-                let now = Instant::now();
-                let all_granted = {
-                    let mut g = self.upload_grants.lock().unwrap();
-                    g.retain(|_, exp| *exp > now);
-                    !dirs.is_empty() && dirs.iter().all(|dir| g.get(&(sess.id, host_key.clone(), dir.clone())).is_some_and(|exp| *exp > now))
-                };
-                if !all_granted {
-                    let msg = format!("Allow uploading {} to {host_label}?", files.join(", "));
-                    match elicit_unlocked(sess, &msg, Duration::from_secs(120), Some((op_lock, lock_guard))) {
-                        Ok(true) => {
-                            let ttl = self.cfg.auth_grant_secs;
-                            if ttl > 0 {
-                                let exp = Instant::now() + Duration::from_secs(ttl);
-                                let mut g = self.upload_grants.lock().unwrap();
-                                for dir in dirs {
-                                    g.insert((sess.id, host_key.clone(), dir), exp);
+                if !self.upload_files_allowed(&files) {
+                    let dir_hint = std::path::Path::new(&files[0])
+                        .parent()
+                        .map(|p| format!(" (or allow this directory via: cua-mcp upload allow \"{}\")", p.display()))
+                        .unwrap_or_default();
+                    let Some(sess) = elicit else {
+                        return Err(format!("file upload blocked: no active session to confirm upload to {host_label}{dir_hint}"));
+                    };
+                    let dirs: Vec<String> = files
+                        .iter()
+                        .map(|f| {
+                            std::path::Path::new(f)
+                                .parent()
+                                .map(|p| p.to_string_lossy().to_ascii_lowercase())
+                                .unwrap_or_default()
+                        })
+                        .collect();
+                    let now = Instant::now();
+                    let all_granted = {
+                        let mut g = lock_or_recover(&self.upload_grants);
+                        g.retain(|_, exp| *exp > now);
+                        !dirs.is_empty() && dirs.iter().all(|dir| g.get(&(sess.id, host_key.clone(), dir.clone())).is_some_and(|exp| *exp > now))
+                    };
+                    if !all_granted {
+                        let msg = format!("Allow uploading {} to {host_label}?", files.join(", "));
+                        match elicit_unlocked(sess, &msg, Duration::from_secs(120), Some((locks.op_lock, &mut locks.lock_guard))) {
+                            Ok(true) => {
+                                let ttl = self.cfg.auth_grant_secs;
+                                if ttl > 0 {
+                                    let exp = Instant::now() + Duration::from_secs(ttl);
+                                    let mut g = lock_or_recover(&self.upload_grants);
+                                    for dir in dirs {
+                                        g.insert((sess.id, host_key.clone(), dir), exp);
+                                    }
                                 }
+                                self.reverify_after_elicit(session, id, d, h, &host)?;
                             }
+                            Ok(false) => return Err(format!("the user declined uploading to {host_label}{dir_hint}")),
+                            Err(e) => return Err(format!("file upload blocked: {e}{dir_hint}")),
                         }
-                        Ok(false) => return Err(format!("the user declined uploading to {host_label}")),
-                        Err(e) => return Err(format!("file upload blocked: {e}")),
                     }
                 }
             }
-            if is_pw {
-                self.require_auth_grant(elicit, &host, AuthScope::Password, Some((op_lock, lock_guard)))?;
+            if is_pw && pw_granted_host.as_deref() != Some(host_norm.as_str()) {
+                if self.require_auth_grant(elicit, &host, AuthScope::Password, Some((locks.op_lock, &mut locks.lock_guard)))? {
+                    self.reverify_after_elicit(session, id, d, h, &host)?;
+                }
+                pw_granted_host = Some(host_norm);
             }
             let captcha_at = match &action {
                 DAction::Click { at, .. } | DAction::MouseDown { at, .. } | DAction::Drag { from: at, .. } => Some(at),
@@ -910,8 +1219,13 @@ impl Engine {
             if let Some(at) = captcha_at
                 && d.is_captcha_target(h, at)
             {
-                self.require_auth_grant(elicit, &host, AuthScope::Captcha, Some((op_lock, lock_guard)))?;
+                if self.require_auth_grant(elicit, &host, AuthScope::Captcha, Some((locks.op_lock, &mut locks.lock_guard)))? {
+                    self.reverify_after_elicit(session, id, d, h, &host)?;
+                }
                 captcha_action = true;
+                if let DAction::Drag { human, .. } = &mut action {
+                    *human = true;
+                }
             }
         }
         // Resolve `changed` or `pixel_changed` before acting so the baseline is the pre-action UI.
@@ -932,8 +1246,28 @@ impl Engine {
         let settle = step_settle(step, skip_settle);
         match &step.action {
             Action::Key { chords } => {
-                for chord in chords {
-                    d.perform(h, &DAction::Key { chord: chord.clone() })?;
+                for (idx, chord) in chords.iter().enumerate() {
+                    if idx > 0 && is_browser {
+                        let cur_host = d.page_host(h).unwrap_or_default();
+                        let cur_norm = cur_host.trim().to_ascii_lowercase();
+                        let already_allowed = self.password_already_allowed(elicit, &cur_host)
+                            || pw_granted_host.as_deref() == Some(cur_norm.as_str());
+                        if (recording || !already_allowed) && d.input_kind(h, None) == InputKind::Password {
+                            sensitive_input = true;
+                            if !already_allowed {
+                                let elicited = self
+                                    .require_auth_grant(elicit, &cur_host, AuthScope::Password, Some((locks.op_lock, &mut locks.lock_guard)))
+                                    .map_err(|e| format!("{AFTER_PERFORM_PREFIX}{e}"))?;
+                                if elicited {
+                                    self.reverify_after_elicit(session, id, d, h, &cur_host)
+                                        .map_err(|e| format!("{AFTER_PERFORM_PREFIX}{e}"))?;
+                                }
+                                pw_granted_host = Some(cur_norm);
+                            }
+                        }
+                    }
+                    d.perform(h, &DAction::Key { chord: chord.clone() })
+                        .map_err(|e| if idx > 0 { format!("{AFTER_PERFORM_PREFIX}{e}") } else { e })?;
                 }
             }
             Action::Type {
@@ -951,27 +1285,36 @@ impl Engine {
                 }
                 d.perform(h, &action)?;
                 if let Some(chord) = submit {
-                    d.perform(h, &DAction::Key { chord: chord.clone() })?;
+                    d.perform(h, &DAction::Key { chord: chord.clone() })
+                        .map_err(|e| format!("{AFTER_PERFORM_PREFIX}{e}"))?;
                 }
             }
             // One action and nothing to wait for: an agent performs and settles in one round trip.
             _ if cond.is_none() && pixel_wait.is_none() => {
                 d.perform_and_settle(h, &action, settle)?;
-                return Ok(StepResult { note: step_note, captured: None, captcha_action });
+                track_held_key(&action, held_keys);
+                return Ok(StepResult { note: step_note, captured: None, captcha_action, sensitive_input });
             }
-            _ => d.perform(h, &action)?,
+            _ => {
+                d.perform(h, &action)?;
+                track_held_key(&action, held_keys);
+            }
         }
         if let Some((region, base)) = pixel_wait {
             let t = step.timeout_ms.unwrap_or(DEFAULT_EXPECT_MS);
-            if !app_wait(|| Self::wait_pixel_changed(d, h, region, base, Duration::from_millis(t)))? {
+            let met = app_wait(|| Self::wait_pixel_changed(d, h, region, base, Duration::from_millis(t)))
+                .map_err(|e| format!("{AFTER_PERFORM_PREFIX}{e}"))?;
+            if !met {
                 return Err(format!("{AFTER_PERFORM_PREFIX}pixels did not change within {t}ms"));
             }
-            return Ok(StepResult { note: step_note, captured: None, captcha_action });
+            return Ok(StepResult { note: step_note, captured: None, captcha_action, sensitive_input });
         }
         match cond {
             Some(c) => {
                 let t = step.timeout_ms.unwrap_or(DEFAULT_EXPECT_MS);
-                if !app_wait(|| d.wait(h, &c, Duration::from_millis(t)))? {
+                let met = app_wait(|| d.wait(h, &c, Duration::from_millis(t)))
+                    .map_err(|e| format!("{AFTER_PERFORM_PREFIX}{e}"))?;
+                if !met {
                     return Err(format!("{AFTER_PERFORM_PREFIX}expect not met within {t}ms"));
                 }
             }
@@ -981,7 +1324,19 @@ impl Engine {
                 }
             }
         }
-        Ok(StepResult { note: step_note, captured: None, captcha_action })
+        Ok(StepResult { note: step_note, captured: None, captcha_action, sensitive_input })
+    }
+}
+
+fn track_held_key(action: &DAction, held_keys: &mut Vec<Chord>) {
+    match action {
+        DAction::KeyDown { chord } if !held_keys.iter().any(|k| k.key.eq_ignore_ascii_case(&chord.key)) => {
+            held_keys.push(chord.clone());
+        }
+        DAction::KeyUp { chord } => {
+            held_keys.retain(|k| !k.key.eq_ignore_ascii_case(&chord.key));
+        }
+        _ => {}
     }
 }
 
@@ -990,6 +1345,7 @@ struct StepResult {
     note: Option<String>,
     captured: Option<(String, String)>,
     captcha_action: bool,
+    sensitive_input: bool,
 }
 
 pub struct RunOutcome {

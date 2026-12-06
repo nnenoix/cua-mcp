@@ -30,7 +30,7 @@ pub const NATIVE_HOST_NAME: &str = "com.cua_mcp.bridge";
 /// Deterministic Chrome extension ID derived from the RSA public key embedded in `extension/manifest.json`.
 pub const EXTENSION_ID: &str = "ekoeaagpafmimjjofkiolidmomcekiaj";
 /// Version shipped in `extension/manifest.json` and `extension/background.js`.
-pub const EXTENSION_VERSION: &str = "0.3.4";
+pub const EXTENSION_VERSION: &str = "0.3.6";
 
 const EXT_MANIFEST: &str = include_str!("../../extension/manifest.json");
 const EXT_BACKGROUND: &str = include_str!("../../extension/background.js");
@@ -68,14 +68,20 @@ pub fn write_native_frame(w: &mut impl Write, payload: &[u8]) -> std::io::Result
 
 // ---------------- master side ----------------
 
+struct PendingState {
+    alive: bool,
+    hello_seen: bool,
+    calls: HashMap<u64, Sender<Result<Value, String>>>,
+}
+
 pub struct BridgeLink {
     pipe: Arc<Pipe>,
     write: Mutex<()>,
-    pending: Mutex<HashMap<u64, Sender<Result<Value, String>>>>,
+    pending: Mutex<PendingState>,
+    hello_cv: Condvar,
     cdp_sink: Mutex<Option<Sender<Value>>>,
     cdp_capable: AtomicBool,
     next: AtomicU64,
-    alive: AtomicBool,
     pub pid: u32,
     pub browser: Mutex<String>,
     pub extension_version: Mutex<String>,
@@ -86,11 +92,11 @@ impl BridgeLink {
         BridgeLink {
             pipe,
             write: Mutex::new(()),
-            pending: Mutex::new(HashMap::new()),
+            pending: Mutex::new(PendingState { alive: true, hello_seen: false, calls: HashMap::new() }),
+            hello_cv: Condvar::new(),
             cdp_sink: Mutex::new(None),
             cdp_capable: AtomicBool::new(false),
             next: AtomicU64::new(1),
-            alive: AtomicBool::new(true),
             pid,
             browser: Mutex::new(browser),
             extension_version: Mutex::new(String::new()),
@@ -98,22 +104,47 @@ impl BridgeLink {
     }
 
     pub fn alive(&self) -> bool {
-        self.alive.load(Ordering::SeqCst)
+        self.pending.lock().unwrap().alive
     }
 
     pub fn supports_cdp(&self) -> bool {
         self.cdp_capable.load(Ordering::SeqCst)
     }
 
+    fn mark_disconnected(&self) {
+        let calls: Vec<_> = {
+            let mut p = self.pending.lock().unwrap();
+            p.alive = false;
+            self.cdp_sink.lock().unwrap().take();
+            p.calls.drain().collect()
+        };
+        self.hello_cv.notify_all();
+        for (_, tx) in calls {
+            let _ = tx.send(Err("the browser bridge disconnected".into()));
+        }
+    }
+
+    fn wait_hello(&self, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        let mut p = self.pending.lock().unwrap();
+        while p.alive && !p.hello_seen {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            p = self.hello_cv.wait_timeout(p, left).unwrap().0;
+        }
+    }
+
     pub fn close(&self) {
-        self.alive.store(false, Ordering::SeqCst);
-        self.cdp_sink.lock().unwrap().take();
+        self.mark_disconnected();
         self.pipe.close_now();
     }
 
     /// Subscribe to CDP replies (`cdp_reply`) and pushed events (`cdp_event`) over this bridge link.
     pub fn attach_cdp(&self) -> Result<mpsc::Receiver<Value>, String> {
-        if !self.alive() {
+        let p = self.pending.lock().unwrap();
+        if !p.alive {
             return Err("the browser bridge disconnected".into());
         }
         let (tx, rx) = mpsc::channel();
@@ -132,33 +163,35 @@ impl BridgeLink {
             self.pipe.write_all(line.as_bytes())
         };
         if let Err(e) = send {
-            self.alive.store(false, Ordering::SeqCst);
+            self.close();
             return Err(format!("browser bridge write: {e}"));
         }
         Ok(())
     }
 
     pub fn call(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
-        if !self.alive() {
-            return Err("the browser bridge disconnected".into());
-        }
         let id = self.next.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
-        self.pending.lock().unwrap().insert(id, tx);
+        {
+            let mut p = self.pending.lock().unwrap();
+            if !p.alive {
+                return Err("the browser bridge disconnected".into());
+            }
+            p.calls.insert(id, tx);
+        }
         let line = format!("{}\n", json!({"id": id, "m": method, "p": params}));
         let send = {
             let _g = self.write.lock().unwrap();
             self.pipe.write_all(line.as_bytes())
         };
         if let Err(e) = send {
-            self.pending.lock().unwrap().remove(&id);
-            self.alive.store(false, Ordering::SeqCst);
+            self.close();
             return Err(format!("browser bridge write: {e}"));
         }
         match rx.recv_timeout(timeout) {
             Ok(r) => r,
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
+                self.pending.lock().unwrap().calls.remove(&id);
                 Err(format!("browser bridge timed out on {method}"))
             }
         }
@@ -189,6 +222,8 @@ impl BridgeLink {
                         if v["hello"]["cdp"].as_bool() == Some(true) {
                             self.cdp_capable.store(true, Ordering::SeqCst);
                         }
+                        self.pending.lock().unwrap().hello_seen = true;
+                        self.hello_cv.notify_all();
                         continue;
                     }
                     if let Some(ev) = v.get("cdp_event") {
@@ -204,7 +239,7 @@ impl BridgeLink {
                         continue;
                     }
                     let Some(id) = v["id"].as_u64() else { continue };
-                    if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
+                    if let Some(tx) = self.pending.lock().unwrap().calls.remove(&id) {
                         let res = match v.get("err").and_then(Value::as_str) {
                             Some(e) => Err(e.to_string()),
                             None => Ok(v.get("ok").cloned().unwrap_or(Value::Null)),
@@ -214,11 +249,7 @@ impl BridgeLink {
                 }
             }
         }
-        self.alive.store(false, Ordering::SeqCst);
-        self.cdp_sink.lock().unwrap().take();
-        for (_, tx) in self.pending.lock().unwrap().drain() {
-            let _ = tx.send(Err("the browser bridge disconnected".into()));
-        }
+        self.mark_disconnected();
         BRIDGE.on_disconnect(self.pid);
         crate::log!("bridge pid {} disconnected", self.pid);
     }
@@ -391,7 +422,10 @@ fn greet(p: Arc<Pipe>) {
     crate::log!("browser bridge pid {pid} connected");
     let reader = link.clone();
     let _ = std::thread::Builder::new().name("bridge-replies".into()).spawn(move || reader.read_replies());
-    BRIDGE.admit(link);
+    link.wait_hello(Duration::from_millis(500));
+    if link.alive() {
+        BRIDGE.admit(link);
+    }
 }
 
 // ---------------- Native Messaging host process ----------------
@@ -494,6 +528,20 @@ pub fn run_native_host(inst: &Instance) -> i32 {
         drop(pipe);
         let _ = reader.join();
         if !stdin_closed.load(Ordering::SeqCst) {
+            {
+                let mut stdout = std::io::stdout().lock();
+                let _ = write_native_frame(&mut stdout, br#"{"m":"master_disconnected"}"#);
+            }
+            // If our binary was hot-swapped (renamed to *.old*), exit cleanly so Chrome's MV3
+            // extension immediately respawns the new binary from disk.
+            if let Some(n) = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()))
+                && n.contains(".old")
+            {
+                crate::log!("native-host: binary was hot-swapped ({n}); exiting so Chrome spawns the new build");
+                break;
+            }
             if connected_at.elapsed() > Duration::from_secs(10) {
                 backoff_ms = 500;
             } else {
@@ -588,7 +636,7 @@ impl Driver for BridgeDriver {
     }
 
     fn open_url_in_group(&self, url: &str, group: Option<&str>) -> Result<TargetInfo, String> {
-        let url = super::normalize_url(url);
+        let url = super::validate_nav_url(url)?;
         let mut params = json!({"url": url});
         if let Some(g) = group {
             params["group"] = Value::from(g);
@@ -767,7 +815,7 @@ impl Driver for BridgeDriver {
                 let target_url = if matches!(cmd.as_str(), "back" | "forward" | "reload") {
                     cmd
                 } else {
-                    super::normalize_url(url)
+                    super::validate_nav_url(url)?
                 };
                 let _ = self.link()?.call("navigate", json!({"h": handle, "url": target_url}), Duration::from_secs(25))?;
                 Ok(())
@@ -845,29 +893,11 @@ impl Driver for BridgeDriver {
     }
 
     fn net_fetch(&self, handle: &str, url: &str, method: &str, headers: &str, body: &str) -> Result<(String, String), String> {
-        let hdrs: Value = if headers.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(headers).map_err(|e| format!("headers must be a JSON object string: {e}"))?
-        };
+        let hdrs = super::parse_fetch_headers(headers)?;
         let v = self
             .link()?
             .call("net_fetch", json!({"h": handle, "url": url, "method": method, "headers": hdrs, "body": body}), Duration::from_secs(60))?;
-        if let Some(err) = v.get("__cua_err").and_then(Value::as_str) {
-            return Err(err.to_string());
-        }
-        let status = v["status"].as_u64().ok_or("fetch failed without an HTTP status")?;
-        let final_url = v["url"].as_str().filter(|u| !u.is_empty()).unwrap_or(url).to_string();
-        let shown = format!(
-            "{} {} -> {} {}\n{}{}",
-            method,
-            final_url,
-            status,
-            v["type"].as_str().unwrap_or(""),
-            v["body"].as_str().unwrap_or(""),
-            if v["len"].as_u64().unwrap_or(0) > 20_000 { "\n(body clipped at 20000 chars)" } else { "" }
-        );
-        Ok((final_url, shown))
+        super::format_net_fetch_result(method, &v)
     }
 
     fn page_host(&self, handle: &str) -> Option<String> {
@@ -972,6 +1002,7 @@ pub fn write_extension_files(data_dir: &Path, exe: &Path, extra_ids: &[String]) 
     Ok((ext_dir, manifest_path))
 }
 
+#[cfg(windows)]
 fn write_hkcu_default(subkey: &str, value: &str) -> Result<(), String> {
     use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW, RegSetValueExW};
     use windows::core::HSTRING;
@@ -988,19 +1019,45 @@ fn write_hkcu_default(subkey: &str, value: &str) -> Result<(), String> {
     }
 }
 
-/// Install the MV3 extension files and register the Native Messaging host for Chrome (and Edge).
+/// Install the MV3 extension files and register the Native Messaging host for Chrome/Chromium/Edge.
 pub fn install_extension(extra_ids: &[String]) -> Result<InstallReport, String> {
     let data_dir = crate::config::data_dir();
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
     let (extension_dir, manifest_path) = write_extension_files(&data_dir, &exe, extra_ids)?;
-    let path_str = manifest_path.to_string_lossy().into_owned();
     let mut registered_browsers = Vec::new();
-    for (label, key) in [
-        ("Chrome", format!(r"Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_NAME}")),
-        ("Edge", format!(r"Software\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_NAME}")),
-    ] {
-        write_hkcu_default(&key, &path_str)?;
-        registered_browsers.push(label);
+    #[cfg(windows)]
+    {
+        let path_str = manifest_path.to_string_lossy().into_owned();
+        for (label, key) in [
+            ("Chrome", format!(r"Software\Google\Chrome\NativeMessagingHosts\{NATIVE_HOST_NAME}")),
+            ("Edge", format!(r"Software\Microsoft\Edge\NativeMessagingHosts\{NATIVE_HOST_NAME}")),
+        ] {
+            write_hkcu_default(&key, &path_str)?;
+            registered_browsers.push(label);
+        }
+    }
+    #[cfg(unix)]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or("HOME is not set")?;
+        let cfg_dir = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        let manifest_bytes = std::fs::read(&manifest_path).map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
+        for (label, rel) in [
+            ("Chrome", "google-chrome/NativeMessagingHosts"),
+            ("Chromium", "chromium/NativeMessagingHosts"),
+            ("Edge", "microsoft-edge/NativeMessagingHosts"),
+            ("Brave", "BraveSoftware/Brave-Browser/NativeMessagingHosts"),
+        ] {
+            let dir = cfg_dir.join(rel);
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let dst = dir.join(format!("{NATIVE_HOST_NAME}.json"));
+                if std::fs::write(&dst, &manifest_bytes).is_ok() {
+                    registered_browsers.push(label);
+                }
+            }
+        }
     }
     Ok(InstallReport { extension_dir, manifest_path, extension_id: EXTENSION_ID.into(), registered_browsers })
 }
@@ -1161,6 +1218,43 @@ mod tests {
         link.close();
         drop(cdp);
         drop(link);
+        let _ = client.join();
+    }
+
+    #[test]
+    fn bridge_driver_blocks_disallowed_schemes_and_non_object_headers() {
+        let drv = BridgeDriver::global();
+        for bad in ["file:///C:/Windows/win.ini", "javascript:alert(1)", "chrome://settings", "https://a.test/\n"] {
+            assert!(drv.open_url_in_group(bad, None).unwrap_err().contains("blocked URL"), "{bad}");
+            assert!(drv.perform("1", &DAction::Navigate { url: bad.into() }).unwrap_err().contains("blocked URL"), "{bad}");
+        }
+        for bad_hdr in ["[]", "123", "\"str\"", "true"] {
+            assert!(drv.net_fetch("1", "https://a.test", "GET", bad_hdr, "").unwrap_err().contains("JSON object"), "{bad_hdr}");
+        }
+    }
+
+    #[test]
+    fn bridge_link_wait_hello_wakes_on_hello_and_closed_call_fails_immediately() {
+        let name = format!(r"\\.\pipe\cua-bridge-hello-test-{}", std::process::id());
+        let sec = UserOnly::new().unwrap();
+        let server = Pipe::server(&name, &sec, true).unwrap();
+        let client_name = name.clone();
+        let client = std::thread::spawn(move || {
+            let p = Pipe::connect(&client_name, Duration::from_secs(5)).unwrap();
+            let _ = p.write_all(b"{\"hello\":{\"version\":\"0.3.4\",\"browser\":\"Chrome\",\"cdp\":true}}\n");
+            let mut buf = [0u8; 64];
+            let _ = p.read(&mut buf);
+        });
+        server.accept().unwrap();
+        let link = Arc::new(BridgeLink::new(Arc::new(server), std::process::id(), String::new()));
+        let reader = link.clone();
+        std::thread::spawn(move || reader.read_replies());
+        link.wait_hello(Duration::from_secs(2));
+        assert!(link.supports_cdp());
+        link.close();
+        let t0 = Instant::now();
+        assert!(link.call("ping", json!({}), Duration::from_secs(5)).is_err());
+        assert!(t0.elapsed() < Duration::from_millis(500));
         let _ = client.join();
     }
 }

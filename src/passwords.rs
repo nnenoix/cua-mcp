@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -11,7 +13,11 @@ use windows::Win32::Foundation::{HLOCAL, LocalFree};
 use windows::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom, CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
-use windows::core::PCWSTR;
+use windows::Win32::Storage::FileSystem::{MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW};
+use windows::core::{HSTRING, PCWSTR};
+
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_PASSWORD_LEN: usize = 20;
 const DPAPI_PREFIX: &str = "CUA_DPAPI_V1:";
@@ -131,20 +137,29 @@ fn load_entries_checked(dir: &Path) -> Result<BTreeMap<String, Entry>, String> {
 }
 
 pub fn list_entries(dir: &Path) -> BTreeMap<String, Entry> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     load_entries_checked(dir).unwrap_or_default()
 }
 
 fn save_entries(dir: &Path, entries: &BTreeMap<String, Entry>) -> Result<PathBuf, String> {
     let _ = std::fs::create_dir_all(dir);
     let path = file_path(dir);
-    let tmp = dir.join(format!("passwords.json.tmp.{}", std::process::id()));
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!("passwords.json.tmp.{}.{seq}", std::process::id()));
     let json = serde_json::to_string_pretty(entries).map_err(|e| format!("serialize passwords: {e}"))?;
     let cipher = dpapi_protect(json.as_bytes())?;
     let encoded = format!("{DPAPI_PREFIX}{}\n", base64::engine::general_purpose::STANDARD.encode(cipher));
     std::fs::write(&tmp, encoded).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-    if std::fs::rename(&tmp, &path).is_err() {
-        std::fs::copy(&tmp, &path).map_err(|e| format!("save {}: {e}", path.display()))?;
+    let r = unsafe {
+        MoveFileExW(
+            &HSTRING::from(tmp.as_os_str()),
+            &HSTRING::from(path.as_os_str()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if let Err(e) = r {
         let _ = std::fs::remove_file(&tmp);
+        return Err(format!("save {}: {e}", path.display()));
     }
     Ok(path)
 }
@@ -156,6 +171,7 @@ pub fn generate_and_save(dir: &Path, host: &str, url: Option<&str>, login: Optio
         return Err("cannot generate password: page has no host".into());
     }
     let password = generate_password(DEFAULT_PASSWORD_LEN)?;
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut entries = load_entries_checked(dir)?;
     let (prev_login, mut previous_passwords) = match entries.get(&host) {
         Some(prev) => {
@@ -186,7 +202,8 @@ pub fn load_saved(dir: &Path, host: &str) -> Result<String, String> {
     if host.is_empty() {
         return Err("cannot fill saved password: page has no host".into());
     }
-    let entries = list_entries(dir);
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let entries = load_entries_checked(dir)?;
     entries
         .get(&host)
         .map(|e| e.password.clone())
@@ -232,10 +249,31 @@ mod tests {
         let entries = list_entries(&dir);
         assert_eq!(entries["arena.ai"].password, pw1_new);
         assert_eq!(entries["arena.ai"].previous_passwords, vec![pw1]);
-        // Corrupt/unreadable file must fail instead of being silently wiped on next generate.
+        // Corrupt/unreadable file must fail instead of being silently wiped on next generate or misreported as missing.
         std::fs::write(&path, "CUA_DPAPI_V1:not-valid-base64!!!").unwrap();
         assert!(generate_and_save(&dir, "new.example", None, None).is_err());
+        let load_err = load_saved(&dir, "arena.ai").unwrap_err();
+        assert!(load_err.contains("decode"), "expected decode error, got: {load_err}");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "CUA_DPAPI_V1:not-valid-base64!!!");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_generate_and_save_preserves_all_hosts() {
+        let dir = std::env::temp_dir().join(format!("cua-pw-conc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let d = dir.clone();
+                s.spawn(move || {
+                    let host = format!("site{i}.example");
+                    let (pw, _) = generate_and_save(&d, &host, None, None).unwrap();
+                    assert_eq!(load_saved(&d, &host).unwrap(), pw);
+                });
+            }
+        });
+        let entries = list_entries(&dir);
+        assert_eq!(entries.len(), 8, "all 8 concurrent hosts must survive");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

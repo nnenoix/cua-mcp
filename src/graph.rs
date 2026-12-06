@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
@@ -16,6 +16,7 @@ use crate::steps::{Action, Button, ElemRef, Mods, Op, Point, Step};
 const MAX_APPS: usize = 64;
 const MAX_EDGES_PER_APP: usize = 128;
 const MAX_BFS_DEPTH: usize = 8;
+const SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenNode {
@@ -49,10 +50,16 @@ struct Store {
     apps: BTreeMap<String, AppGraph>,
 }
 
+struct PersistState {
+    dirty: bool,
+    last_saved: Option<Instant>,
+}
+
 pub struct UiGraph {
     path: PathBuf,
     persist: bool,
     store: Mutex<Store>,
+    save: Mutex<PersistState>,
 }
 
 impl UiGraph {
@@ -62,11 +69,55 @@ impl UiGraph {
             .ok()
             .and_then(|s| serde_json::from_str::<Store>(&s).ok())
             .unwrap_or_default();
-        UiGraph { path, persist: true, store: Mutex::new(store) }
+        UiGraph {
+            path,
+            persist: true,
+            store: Mutex::new(store),
+            save: Mutex::new(PersistState { dirty: false, last_saved: None }),
+        }
     }
 
     pub fn in_memory() -> UiGraph {
-        UiGraph { path: PathBuf::new(), persist: false, store: Mutex::new(Store::default()) }
+        UiGraph {
+            path: PathBuf::new(),
+            persist: false,
+            store: Mutex::new(Store::default()),
+            save: Mutex::new(PersistState { dirty: false, last_saved: None }),
+        }
+    }
+
+    /// Flush any debounced graph mutations to disk (called on master shutdown and Drop).
+    pub fn flush(&self) {
+        if !self.persist {
+            return;
+        }
+        let mut ps = self.save.lock().unwrap_or_else(|e| e.into_inner());
+        if !ps.dirty {
+            return;
+        }
+        let st = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        if save_store(&self.path, &st).is_ok() {
+            ps.dirty = false;
+            ps.last_saved = Some(Instant::now());
+        }
+    }
+
+    fn maybe_persist(&self, st: &Store, force: bool) {
+        if !self.persist {
+            return;
+        }
+        let mut ps = self.save.lock().unwrap_or_else(|e| e.into_inner());
+        let due = force || ps.last_saved.is_none_or(|t| t.elapsed() >= SAVE_DEBOUNCE);
+        if due {
+            if save_store(&self.path, st).is_ok() {
+                ps.dirty = false;
+                ps.last_saved = Some(Instant::now());
+            } else {
+                ps.dirty = true;
+            }
+        } else {
+            ps.dirty = true;
+        }
     }
 
     /// Record a verified UI transition when a click/select step changes the screen.
@@ -121,22 +172,20 @@ impl UiGraph {
                 st.apps.remove(&k);
             }
         }
-        if self.persist {
-            let _ = save_store(&self.path, &st);
-        }
+        self.maybe_persist(&st, false);
     }
 
     /// Drop a learned edge whose element no longer exists; true when one was removed.
     pub fn prune_edge(&self, app_key: &str, from: &str, to: &str, op: &str, name: Option<&str>) -> bool {
-        let mut st = self.store.lock().unwrap();
+        let mut st = self.store.lock().unwrap_or_else(|e| e.into_inner());
         let Some(app) = st.apps.get_mut(&app_key.to_ascii_lowercase()) else {
             return false;
         };
         let before = app.edges.len();
         app.edges.retain(|e| !(e.from == from && e.to == to && e.op == op && e.name.as_deref() == name));
         let pruned = app.edges.len() < before;
-        if pruned && self.persist {
-            let _ = save_store(&self.path, &st);
+        if pruned {
+            self.maybe_persist(&st, true);
         }
         pruned
     }
@@ -145,7 +194,7 @@ impl UiGraph {
     /// title or location matches `target_query` (case-insensitive). Skips commit-like buttons
     /// unless `allow_commit` is true.
     pub fn find_path(&self, app_key: &str, current: &Snapshot, target_query: &str, allow_commit: bool) -> Result<(Vec<Edge>, ScreenNode), String> {
-        let q = target_query.trim().to_ascii_lowercase();
+        let q = target_query.trim().to_lowercase();
         if q.is_empty() {
             return Err("goto needs a non-empty screen name or path".into());
         }
@@ -157,7 +206,7 @@ impl UiGraph {
         let goals: HashSet<&str> = app
             .nodes
             .values()
-            .filter(|n| n.title.to_ascii_lowercase().contains(&q) || n.location.to_ascii_lowercase().contains(&q))
+            .filter(|n| n.title.to_lowercase().contains(&q) || n.location.to_lowercase().contains(&q))
             .map(|n| n.sig.as_str())
             .collect();
         if goals.is_empty() {
@@ -212,6 +261,12 @@ impl UiGraph {
     }
 }
 
+impl Drop for UiGraph {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 pub fn edges_to_steps(edges: &[Edge]) -> Vec<Step> {
     edges
         .iter()
@@ -221,12 +276,14 @@ pub fn edges_to_steps(edges: &[Edge]) -> Vec<Step> {
                 action: Action::Click { at: Point::Named(n.clone()), button: Button::Left, count: 1, mods: Mods::default() },
                 expect: None,
                 timeout_ms: None,
+                target_id: None,
             }),
             "select" => e.name.as_ref().map(|n| Step {
                 op: Op::Select,
                 action: Action::Select { at: ElemRef::Name(n.clone()), option: e.text.clone().unwrap_or_default() },
                 expect: None,
                 timeout_ms: None,
+                target_id: None,
             }),
             _ => None,
         })
@@ -243,14 +300,14 @@ pub fn app_key_of(location: &str, app: &str) -> String {
 pub fn screen_of(s: &Snapshot) -> ScreenNode {
     let title = s.title.trim().to_string();
     let location = strip_query_and_fragment(s.location.trim());
-    let mut sig = format!("{}|{}", title.to_ascii_lowercase(), location.to_ascii_lowercase());
+    let mut sig = format!("{}|{}", title.to_lowercase(), location.to_lowercase());
     if title.is_empty() && location.is_empty() {
         let top: Vec<String> = s
             .elements
             .iter()
             .filter(|e| !e.name.is_empty())
             .take(4)
-            .map(|e| format!("{}:{}", e.role.code(), e.name.to_ascii_lowercase()))
+            .map(|e| format!("{}:{}", e.role.code(), e.name.to_lowercase()))
             .collect();
         sig = top.join(",");
     }
@@ -325,6 +382,7 @@ mod tests {
             action: Action::Click { at: Point::Named(name.into()), button: Button::Left, count: 1, mods: Mods::default() },
             expect: None,
             timeout_ms: None,
+            target_id: None,
         }
     }
 
@@ -408,5 +466,35 @@ mod tests {
         let g2 = UiGraph::load(&dir);
         assert!(g2.find_path("mail.test", &a, "Settings", false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cyrillic_titles_and_signatures_match_case_insensitively() {
+        let g = UiGraph::in_memory();
+        let home = snap("Магазин · Главная", "https://shop.test/");
+        let cart = snap("Магазин · КОРЗИНА", "https://shop.test/cart");
+        g.record("shop.test", &home, &cart, &click_step("Корзина"), None);
+
+        let home_lower = snap("магазин · главная", "https://shop.test/");
+        assert_eq!(screen_of(&home).sig, screen_of(&home_lower).sig);
+        let (edges, dest) = g.find_path("shop.test", &home_lower, "корзина", false).unwrap();
+        assert_eq!(edges.len(), 1);
+        assert_eq!(dest.title, "Магазин · КОРЗИНА");
+
+        let empty_upper = Snapshot {
+            title: String::new(),
+            location: String::new(),
+            elements: vec![Element {
+                id: 1,
+                role: Role::Button,
+                name: "Профиль".into(),
+                value: None,
+                flags: Flags::default(),
+                rect: crate::model::Rect::default(),
+                locator: None,
+            }],
+            offscreen: 0,
+        };
+        assert_eq!(screen_of(&empty_upper).sig, "btn:профиль");
     }
 }

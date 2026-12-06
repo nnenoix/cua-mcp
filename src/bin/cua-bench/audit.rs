@@ -170,9 +170,17 @@ fn kill_agent_chrome(ti: &TestInstance) -> Result<(), String> {
 }
 
 fn fx_win32() -> Option<(u32, windows::Win32::Foundation::HWND)> {
-    let pid = cua_mcp::win::running_processes().into_iter().find(|(_, n)| n == "fx-win32.exe")?.0;
-    let h = cua_mcp::win::windows_of(pid).into_iter().find(|h| cua_mcp::win::title(*h) == "FX Win32 Test")?;
-    Some((pid, h))
+    let find_here = || {
+        cua_mcp::win::running_processes().into_iter().find_map(|(pid, n)| {
+            if n != "fx-win32.exe" {
+                return None;
+            }
+            let h = cua_mcp::win::windows_of(pid).into_iter().find(|h| cua_mcp::win::title(*h) == "FX Win32 Test")?;
+            Some((pid, h.0 as isize))
+        })
+    };
+    let found = find_here().or_else(|| cua_mcp::win::on_desktop("Default", find_here).ok().flatten())?;
+    Some((found.0, windows::Win32::Foundation::HWND(found.1 as *mut std::ffi::c_void)))
 }
 
 fn open_shop(a: &Client, url: &str) -> Result<String, String> {
@@ -417,7 +425,17 @@ pub fn audit() -> i32 {
                 kill_pid(pid);
                 Ok(())
             } else {
-                unsafe { PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map_err(|e| e.to_string())
+                let raw = h.0 as isize;
+                let post = move || unsafe {
+                    PostMessageW(
+                        Some(windows::Win32::Foundation::HWND(raw as *mut std::ffi::c_void)),
+                        WM_CLOSE,
+                        WPARAM(0),
+                        LPARAM(0),
+                    )
+                    .map_err(|e| e.to_string())
+                };
+                post().or_else(|_| cua_mcp::win::on_desktop("Default", post)?)
             }
         };
         let (act, after) = crash_mid_act(&b, win, close);

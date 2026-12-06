@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use super::{
     DAction, Driver, Engine, Kind, Lease, ResizeSpec, SETTLE_MS, TargetInfo, ToolOutput, app_wait, arg_str, compact_read_text, is_app_id,
-    parse_resize_spec,
+    lock_or_recover, parse_resize_spec,
 };
 use crate::config::Isolate;
 use crate::model;
@@ -99,14 +99,38 @@ impl Engine {
         Some((chosen, info))
     }
 
-    fn close_pooled_targets(&self, ids: Vec<(String, TargetInfo)>) {
+    pub(super) fn close_pooled_targets(&self, ids: Vec<(String, TargetInfo)>, min_idle: Option<Duration>) {
         if ids.is_empty() {
             return;
         }
         let Some(d) = self.running(Kind::User) else { return };
         for (id, info) in ids {
             let lock = self.op_lock(&id);
-            let Ok(_g) = lock.try_lock() else { continue };
+            let _g = match lock.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+            };
+            let still_pooled = {
+                let now = Instant::now();
+                let reg = self.reg.lock().unwrap();
+                let leases = self.leases.lock().unwrap();
+                let same_entry = reg.opened.contains(&id)
+                    && reg
+                        .entries
+                        .get(&id)
+                        .is_some_and(|cur| cur.kind == Kind::User && cur.handle == info.handle);
+                let unleased_or_reusable = reg.reusable.contains(&id) || leases.get(&id).is_none_or(|l| l.until <= now);
+                let idle_ok = min_idle.is_none_or(|ttl| {
+                    reg.last_used
+                        .get(&id)
+                        .is_some_and(|last| now.saturating_duration_since(*last) >= ttl)
+                });
+                same_entry && unleased_or_reusable && idle_ok
+            };
+            if !still_pooled {
+                continue;
+            }
             let _ = d.close(&info.handle);
             drop(_g);
             self.forget(&id);
@@ -141,7 +165,7 @@ impl Engine {
             let drop_n = idle.len() - self.cfg.user_tab_pool;
             idle.into_iter().take(drop_n).map(|(_, id, info)| (id, info)).collect()
         };
-        self.close_pooled_targets(excess);
+        self.close_pooled_targets(excess, None);
     }
 
     /// Reap idle agent-opened user Chrome tabs whose `last_used` exceeded `cfg.user_tab_ttl_secs`,
@@ -175,7 +199,7 @@ impl Engine {
             }
             out
         };
-        self.close_pooled_targets(expired);
+        self.close_pooled_targets(expired, Some(ttl));
     }
 
     // ---------- target ----------
@@ -228,28 +252,30 @@ impl Engine {
                 }
                 let next = std::sync::atomic::AtomicUsize::new(0);
                 let out_slots: Mutex<Vec<Option<Result<String, String>>>> = Mutex::new(vec![None; urls.len()]);
-                let workers = urls.len().min(2);
-                std::thread::scope(|s| {
-                    for _ in 0..workers {
-                        let d = d.clone();
-                        let next = &next;
-                        let out_slots = &out_slots;
-                        let urls = &urls;
-                        s.spawn(move || loop {
-                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx >= urls.len() {
-                                break;
-                            }
-                            let res = self
-                                .open_or_reuse_url(sess.id, kind, &urls[idx], read, d.clone(), false)
-                                .map(|o| o.first_text().to_string());
-                            out_slots.lock().unwrap()[idx] = Some(res);
-                        });
-                    }
+                let workers = urls.len().min(crate::workers::POOL.effective_limit().max(2));
+                crate::workers::without_slot(|| {
+                    std::thread::scope(|s| {
+                        for _ in 0..workers {
+                            let d = d.clone();
+                            let next = &next;
+                            let out_slots = &out_slots;
+                            let urls = &urls;
+                            s.spawn(move || loop {
+                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if idx >= urls.len() {
+                                    break;
+                                }
+                                let res = self
+                                    .open_or_reuse_url(sess.id, kind, &urls[idx], read, d.clone(), false)
+                                    .map(|o| o.first_text().to_string());
+                                lock_or_recover(out_slots)[idx] = Some(res);
+                            });
+                        }
+                    });
                 });
                 let results: Vec<Result<String, String>> = out_slots
                     .into_inner()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .into_iter()
                     .map(|r| r.unwrap_or_else(|| Err("open_url worker panicked".into())))
                     .collect();
@@ -280,6 +306,7 @@ impl Engine {
             "launch" | "isolate" => {
                 if action == "isolate"
                     && arg_str(args, "app").is_none()
+                    && args.get("apps").is_none()
                     && let Some(tid) = arg_str(args, "target_id")
                 {
                     let mode = match arg_str(args, "isolate") {
@@ -288,13 +315,77 @@ impl Engine {
                     };
                     return self.promote_target_tool(sess.id, tid, mode);
                 }
-                let app = arg_str(args, "app").ok_or_else(|| format!("{action} needs app"))?;
+                let apps = arg_str_list(args, "apps", "app", action)?;
+                if apps.len() > 8 {
+                    return Err(format!("{action} accepts at most 8 apps in one batch"));
+                }
                 let launch_args = arg_str(args, "args").unwrap_or("");
-                let kind = self.launch_kind(action, args, app)?;
-                let d = self.driver(kind)?;
-                let info = d.launch(app, launch_args)?;
-                let out = self.opened_launched(sess.id, info, d, Some((app.to_string(), launch_args.to_string())))?;
-                Ok(out)
+                if apps.len() == 1 {
+                    let app = &apps[0];
+                    let kind = self.launch_kind(action, args, app)?;
+                    let d = self.driver(kind)?;
+                    // Yield worker slot when launching out-of-process isolated apps (master thread only waits on pipe I/O).
+                    let info = if matches!(kind, Kind::Session(_)) {
+                        crate::workers::without_slot(|| d.launch(app, launch_args))?
+                    } else {
+                        d.launch(app, launch_args)?
+                    };
+                    let out = self.opened_launched(sess.id, info, d, Some((app.clone(), launch_args.to_string())))?;
+                    return Ok(out);
+                }
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let out_slots: Mutex<Vec<Option<Result<String, String>>>> = Mutex::new(vec![None; apps.len()]);
+                let workers = apps.len().min(crate::workers::POOL.effective_limit().max(2));
+                crate::workers::without_slot(|| {
+                    std::thread::scope(|s| {
+                        for _ in 0..workers {
+                            let next = &next;
+                            let out_slots = &out_slots;
+                            let apps = &apps;
+                            s.spawn(move || loop {
+                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if idx >= apps.len() {
+                                    break;
+                                }
+                                let app = &apps[idx];
+                                let res = (|| -> Result<String, String> {
+                                    let kind = self.launch_kind(action, args, app)?;
+                                    let d = self.driver(kind)?;
+                                    let info = d.launch(app, launch_args)?;
+                                    let out = self.opened_launched(sess.id, info, d, Some((app.clone(), launch_args.to_string())))?;
+                                    Ok(out.first_text().to_string())
+                                })();
+                                lock_or_recover(out_slots)[idx] = Some(res);
+                            });
+                        }
+                    });
+                });
+                let results: Vec<Result<String, String>> = out_slots
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .into_iter()
+                    .map(|r| r.unwrap_or_else(|| Err("launch worker panicked".into())))
+                    .collect();
+                let mut out = String::new();
+                let mut ok_count = 0usize;
+                for (i, r) in results.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push_str("\n---\n");
+                    }
+                    match r {
+                        Ok(txt) => {
+                            ok_count += 1;
+                            out.push_str(txt.trim_end());
+                        }
+                        Err(e) => {
+                            let _ = write!(out, "error launching {}: {e}", apps[i]);
+                        }
+                    }
+                }
+                if ok_count == 0 {
+                    return Err(out);
+                }
+                Ok(ToolOutput::text(out))
             }
             "close" => {
                 let ids = arg_str_list(args, "target_ids", "target_id", "close")?;
@@ -303,41 +394,43 @@ impl Engine {
                     let (info, d) = self.resolve(id)?;
                     self.lease(sess.id, id)?;
                     let lock = self.op_lock(id);
-                    let _g = lock.lock().unwrap();
+                    let _g = lock_or_recover(&lock);
                     d.close(&info.handle)?;
                     self.forget(id);
                     return Ok(ToolOutput::text(format!("closed {id}")));
                 }
                 let next = std::sync::atomic::AtomicUsize::new(0);
                 let out_slots = Mutex::new(vec![None; ids.len()]);
-                let workers = ids.len().min(2);
-                std::thread::scope(|s| {
-                    for _ in 0..workers {
-                        let next = &next;
-                        let out_slots = &out_slots;
-                        let ids = &ids;
-                        s.spawn(move || loop {
-                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if idx >= ids.len() {
-                                break;
-                            }
-                            let id = &ids[idx];
-                            let res = (|| -> Result<(), String> {
-                                let (info, d) = self.resolve(id)?;
-                                self.lease(sess.id, id)?;
-                                let lock = self.op_lock(id);
-                                let _g = lock.lock().unwrap();
-                                d.close(&info.handle)?;
-                                self.forget(id);
-                                Ok(())
-                            })();
-                            out_slots.lock().unwrap()[idx] = Some((id.clone(), res));
-                        });
-                    }
+                let workers = ids.len().min(crate::workers::POOL.effective_limit().max(2));
+                crate::workers::without_slot(|| {
+                    std::thread::scope(|s| {
+                        for _ in 0..workers {
+                            let next = &next;
+                            let out_slots = &out_slots;
+                            let ids = &ids;
+                            s.spawn(move || loop {
+                                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if idx >= ids.len() {
+                                    break;
+                                }
+                                let id = &ids[idx];
+                                let res = (|| -> Result<(), String> {
+                                    let (info, d) = self.resolve(id)?;
+                                    self.lease(sess.id, id)?;
+                                    let lock = self.op_lock(id);
+                                    let _g = lock_or_recover(&lock);
+                                    d.close(&info.handle)?;
+                                    self.forget(id);
+                                    Ok(())
+                                })();
+                                lock_or_recover(out_slots)[idx] = Some((id.clone(), res));
+                            });
+                        }
+                    });
                 });
                 let results: Vec<(String, Result<(), String>)> = out_slots
                     .into_inner()
-                    .unwrap()
+                    .unwrap_or_else(|e| e.into_inner())
                     .into_iter()
                     .map(|r| r.unwrap_or_else(|| ("?".into(), Err("close worker panicked".into()))))
                     .collect();
@@ -365,7 +458,7 @@ impl Engine {
                 let (info, d) = self.resolve(id)?;
                 self.lease(sess.id, id)?;
                 let lock = self.op_lock(id);
-                let _g = lock.lock().unwrap();
+                let _g = lock_or_recover(&lock);
                 d.resize(&info.handle, &spec)?;
                 crate::vision::forget(id);
                 let desc = match spec {
@@ -384,7 +477,7 @@ impl Engine {
                 }
                 self.lease(sess.id, id)?;
                 let lock = self.op_lock(id);
-                let _g = lock.lock().unwrap();
+                let _g = lock_or_recover(&lock);
                 d.attach_vfocus(&info.handle, &self.cfg.games)?;
                 Ok(ToolOutput::text(format!("vfocus attached to {id} ({})", info.app)))
             }
@@ -393,7 +486,7 @@ impl Engine {
                 let (info, d) = self.resolve(id)?;
                 self.lease(sess.id, id)?;
                 let lock = self.op_lock(id);
-                let _g = lock.lock().unwrap();
+                let _g = lock_or_recover(&lock);
                 d.detach_vfocus(&info.handle)?;
                 Ok(ToolOutput::text(format!("vfocus detached from {id}")))
             }
@@ -481,7 +574,7 @@ impl Engine {
     fn promote_target_tool(&self, session: u64, id: &str, mode: Isolate) -> Result<ToolOutput, String> {
         self.lease(session, id)?;
         let lock = self.op_lock(id);
-        let _g = lock.lock().unwrap();
+        let _g = lock_or_recover(&lock);
         let (info, d) = self.promote_in_place(id, mode)?;
         let (rev, snap) = self.snap(id, &info, d.as_ref(), false)?;
         let mut out = ToolOutput::text(self.render_for(session, id, rev, &snap, true));
@@ -538,7 +631,7 @@ impl Engine {
     fn opened_with_read(&self, session: u64, info: TargetInfo, d: Arc<dyn Driver>, read: bool) -> Result<ToolOutput, String> {
         let id = self.register_opened_by(info.clone(), session);
         let lock = self.op_lock(&id);
-        let _g = lock.lock().unwrap();
+        let _g = lock_or_recover(&lock);
         self.render_opened_locked(session, &id, &info, d.as_ref(), read)
     }
 
@@ -558,7 +651,7 @@ impl Engine {
             self.reap_idle_user_tabs();
             while let Some((id, info)) = self.claim_reusable_user_tab(session, url) {
                 let lock = self.op_lock(&id);
-                let g = lock.lock().unwrap();
+                let g = lock_or_recover(&lock);
                 if !d.alive(&info.handle) {
                     drop(g);
                     self.forget(&id);
@@ -594,7 +687,7 @@ impl Engine {
         let id = self.register_opened_by(info.clone(), session);
         let _ = self.lease(session, &id);
         let lock = self.op_lock(&id);
-        let g = lock.lock().unwrap();
+        let g = lock_or_recover(&lock);
         let out = self.render_opened_locked(session, &id, &info, d.as_ref(), read);
         drop(g);
         if kind == Kind::User && read {
@@ -608,11 +701,26 @@ impl Engine {
 
     pub(super) fn target_list(&self, filter: Option<&str>) -> Result<ToolOutput, String> {
         self.reap_idle_user_tabs();
+        let pre_existing: Vec<(String, Kind, String)> = if filter.is_none() {
+            self.reg
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .map(|(id, i)| (id.clone(), i.kind, i.handle.clone()))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut found: Vec<TargetInfo> = Vec::new();
+        let mut listed_kinds: std::collections::HashSet<Kind> = std::collections::HashSet::new();
         let mut notes = Vec::new();
         if let Some(w) = self.web(false)? {
             match w.list(filter) {
-                Ok(v) => found.extend(v),
+                Ok(v) => {
+                    listed_kinds.insert(Kind::Tab);
+                    found.extend(v);
+                }
                 Err(e) => notes.push(format!("browser: {e}")),
             }
         } else {
@@ -620,21 +728,30 @@ impl Engine {
         }
         if let Some(d) = &self.drivers.desktop {
             match d.list(filter) {
-                Ok(v) => found.extend(v),
+                Ok(v) => {
+                    listed_kinds.insert(Kind::Window);
+                    found.extend(v);
+                }
                 Err(e) => notes.push(format!("desktop: {e}")),
             }
         }
         for mode in Isolate::ALL {
             if let Some(s) = self.running(Kind::Session(mode)) {
                 match s.list(filter) {
-                    Ok(v) => found.extend(v),
+                    Ok(v) => {
+                        listed_kinds.insert(Kind::Session(mode));
+                        found.extend(v);
+                    }
                     Err(e) => notes.push(format!("isolated ({}): {e}", mode.name())),
                 }
             }
         }
         match self.user_driver(false)? {
             Some(u) => match u.list(filter) {
-                Ok(v) => found.extend(v),
+                Ok(v) => {
+                    listed_kinds.insert(Kind::User);
+                    found.extend(v);
+                }
                 Err(e) => notes.push(format!("your browser: {e}")),
             },
             None if self.drivers.user.is_some() && self.cfg.user_chrome_dir.is_none() && crate::web::bridge::connected() => {
@@ -647,19 +764,26 @@ impl Engine {
         }
         if self.app_cdp.has_attached() {
             match self.app_cdp.list(filter) {
-                Ok(v) => found.extend(v),
+                Ok(v) => {
+                    listed_kinds.insert(Kind::AppCdp);
+                    found.extend(v);
+                }
                 Err(e) => notes.push(format!("app cdp: {e}")),
             }
         }
         let mut out = String::new();
         let stale: Vec<String> = {
             let mut reg = self.reg.lock().unwrap();
-            let live: Vec<(Kind, String)> = found.iter().map(|i| (i.kind, i.handle.clone())).collect();
+            let live: std::collections::HashSet<(Kind, String)> = found.iter().map(|i| (i.kind, i.handle.clone())).collect();
             let stale = if filter.is_none() {
-                reg.entries
-                    .iter()
-                    .filter(|(_, i)| !live.contains(&(i.kind, i.handle.clone())) && self.running(i.kind).is_some())
-                    .map(|(id, _)| id.clone())
+                pre_existing
+                    .into_iter()
+                    .filter(|(id, kind, handle)| {
+                        listed_kinds.contains(kind)
+                            && !live.contains(&(*kind, handle.clone()))
+                            && reg.entries.get(id).is_some_and(|cur| cur.kind == *kind && cur.handle == *handle)
+                    })
+                    .map(|(id, _, _)| id)
                     .collect()
             } else {
                 Vec::new()
@@ -690,7 +814,7 @@ impl Engine {
 }
 
 /// Extract a non-empty string list from `array_key` (falling back to single `single_key`).
-fn arg_str_list(args: &Value, array_key: &str, single_key: &str, action: &str) -> Result<Vec<String>, String> {
+pub(super) fn arg_str_list(args: &Value, array_key: &str, single_key: &str, action: &str) -> Result<Vec<String>, String> {
     if let Some(arr) = args.get(array_key) {
         let items = arr.as_array().ok_or_else(|| format!("{action} {array_key} must be an array of strings"))?;
         let mut out = Vec::with_capacity(items.len());

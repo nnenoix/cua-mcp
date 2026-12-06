@@ -6,10 +6,23 @@ use serde::Deserialize;
 
 /// Path to the cua-mcp data directory without creating it (safe for read-only probes).
 pub fn data_dir_path() -> PathBuf {
-    std::env::var_os("CUA_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("cua-mcp")))
-        .unwrap_or_else(|| std::env::temp_dir().join("cua-mcp"))
+    if let Some(p) = std::env::var_os("CUA_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|p| PathBuf::from(p).join("cua-mcp"))
+            .unwrap_or_else(|| std::env::temp_dir().join("cua-mcp"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(|p| PathBuf::from(p).join("cua-mcp"))
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share").join("cua-mcp")))
+            .unwrap_or_else(|| std::env::temp_dir().join("cua-mcp"))
+    }
 }
 
 pub fn data_dir() -> PathBuf {
@@ -76,6 +89,8 @@ pub struct Config {
     pub hud_style: String,
     /// Draw HUD marks over off-screen (parked) targets too; for tests.
     pub hud_offscreen: bool,
+    /// Inject in-page `[data-cua-overlay]` DOM badge/cursor on live user tabs (off by default for stealth).
+    pub page_overlay: bool,
     /// Processes whose foreground window hides the HUD (any full-screen app hides it too).
     pub games: Vec<String>,
     pub isolate: Isolate,
@@ -95,10 +110,17 @@ pub struct Config {
     pub auth_grant_secs: u64,
     /// User-approved domains where password entry/generation is allowed without interactive elicitation.
     pub auth_allowlist: Vec<String>,
+    /// User-approved local directories where file uploads are allowed without interactive elicitation.
+    pub upload_allowlist: Vec<String>,
+    /// User-approved domains where non-GET `net fetch` is allowed without interactive elicitation.
+    pub net_write_allowlist: Vec<String>,
     /// Max idle agent-opened user Chrome tabs kept warm for reuse (excess idle tabs close automatically; 0 = close immediately).
     pub user_tab_pool: usize,
     /// Idle TTL (seconds) before unused agent-opened user Chrome tabs auto-close (0 = never).
     pub user_tab_ttl_secs: u64,
+    /// Max concurrent worker slots when no game or full-screen app owns the foreground (1..=12, default 2;
+    /// automatically capped to 2 whenever a game/full-screen app is active).
+    pub workers_limit: usize,
 }
 
 impl Default for Config {
@@ -115,6 +137,7 @@ impl Default for Config {
             hud: true,
             hud_style: crate::hud::paint::DEFAULT_STYLE.into(),
             hud_offscreen: false,
+            page_overlay: false,
             games: vec!["dota2.exe".into(), "cs2.exe".into()],
             isolate: Isolate::Desktop,
             launch_isolated: true,
@@ -132,8 +155,11 @@ impl Default for Config {
             bridge_detach_secs: 60,
             auth_grant_secs: 600,
             auth_allowlist: Vec::new(),
+            upload_allowlist: Vec::new(),
+            net_write_allowlist: Vec::new(),
             user_tab_pool: 2,
             user_tab_ttl_secs: 180,
+            workers_limit: crate::workers::LIMIT,
         }
     }
 }
@@ -172,6 +198,9 @@ impl Config {
         }
         if let Ok(v) = std::env::var("CUA_HUD_OFFSCREEN") {
             cfg.hud_offscreen = v == "1";
+        }
+        if let Ok(v) = std::env::var("CUA_PAGE_OVERLAY") {
+            cfg.page_overlay = v == "1" || v.eq_ignore_ascii_case("true");
         }
         if let Ok(v) = std::env::var("CUA_GAMES") {
             cfg.games = v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
@@ -212,6 +241,12 @@ impl Config {
         if let Ok(v) = std::env::var("CUA_AUTH_ALLOW") {
             cfg.auth_allowlist.extend(v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
         }
+        if let Ok(v) = std::env::var("CUA_UPLOAD_ALLOW") {
+            cfg.upload_allowlist.extend(v.split(';').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+        }
+        if let Ok(v) = std::env::var("CUA_NET_WRITE_ALLOW") {
+            cfg.net_write_allowlist.extend(v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
+        }
         if let Ok(v) = std::env::var("CUA_USER_TAB_POOL")
             && let Ok(n) = v.parse()
         {
@@ -222,6 +257,12 @@ impl Config {
         {
             cfg.user_tab_ttl_secs = s;
         }
+        if let Ok(v) = std::env::var("CUA_WORKERS_LIMIT")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            cfg.workers_limit = n;
+        }
+        cfg.workers_limit = cfg.workers_limit.clamp(1, 12);
         cfg
     }
 
@@ -255,6 +296,17 @@ impl Config {
         let host = normalize_host(host);
         host_matches_list(&host, &self.auth_allowlist, true)
     }
+
+    /// Strict user-managed allowlist for non-GET `net fetch` without interactive elicitation.
+    pub fn net_write_allowed(&self, host: &str) -> bool {
+        let host = normalize_host(host);
+        host_matches_list(&host, &self.net_write_allowlist, true)
+    }
+
+    /// Strict user-managed directory allowlist for local file uploads without interactive elicitation.
+    pub fn upload_path_allowed(&self, file_path: &str) -> bool {
+        path_in_allowlist(file_path, &self.upload_allowlist)
+    }
 }
 
 /// Check whether `host` matches any entry in `list` (`example.com`, `*.example.com`, or `*`).
@@ -263,19 +315,93 @@ pub fn host_in_allowlist(host: &str, list: &[String]) -> bool {
     host_matches_list(&host, list, true)
 }
 
-/// Read only `auth_allowlist` from `<dir>/config.json` (used for live hot-reload without master restart).
-pub fn read_auth_allowlist(dir: &std::path::Path) -> Vec<String> {
+/// Check whether canonicalized `file_path` lives inside any directory listed in `dirs`.
+pub fn path_in_allowlist(file_path: &str, dirs: &[String]) -> bool {
+    if dirs.is_empty() {
+        return false;
+    }
+    let Ok(canon_file) = std::fs::canonicalize(file_path) else { return false };
+    let file_norm = norm_canon_path(&canon_file);
+    dirs.iter().any(|d| {
+        let trimmed = d.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Ok(canon_dir) = std::fs::canonicalize(trimmed) else { return false };
+        if !canon_dir.is_dir() {
+            return false;
+        }
+        let mut dir_norm = norm_canon_path(&canon_dir);
+        if !dir_norm.ends_with('/') {
+            dir_norm.push('/');
+        }
+        file_norm.starts_with(&dir_norm)
+    })
+}
+
+fn norm_canon_path(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy();
+    let stripped = s.strip_prefix(r"\\?\").unwrap_or(&s);
+    let slash = stripped.replace('\\', "/");
+    if cfg!(windows) { slash.to_ascii_lowercase() } else { slash }
+}
+
+/// Read a string array key from `<dir>/config.json` (used for live hot-reload without master restart).
+pub fn read_string_list(dir: &std::path::Path, key: &str) -> Vec<String> {
     let path = dir.join("config.json");
     std::fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("auth_allowlist")?.as_array().cloned())
+        .and_then(|v| v.get(key)?.as_array().cloned())
         .map(|arr| arr.into_iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
         .unwrap_or_default()
 }
 
-/// Add or remove a domain from `auth_allowlist` in `<dir>/config.json`, preserving other keys.
-pub fn update_auth_allowlist(dir: &std::path::Path, domain: &str, add: bool) -> Result<Vec<String>, String> {
+/// Read only `auth_allowlist` from `<dir>/config.json` (used for live hot-reload without master restart).
+pub fn read_auth_allowlist(dir: &std::path::Path) -> Vec<String> {
+    read_string_list(dir, "auth_allowlist")
+}
+
+/// Read `workers_limit` from `<dir>/config.json`, clamped to `1..=12` (None if unset/invalid).
+pub fn read_workers_limit(dir: &std::path::Path) -> Option<usize> {
+    let path = dir.join("config.json");
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("workers_limit")?.as_u64())
+        .map(|n| (n as usize).clamp(1, 12))
+}
+
+/// Effective configured `workers_limit` (env `CUA_WORKERS_LIMIT` overrides `<dir>/config.json`, default 2).
+pub fn effective_workers_limit_from_disk(dir: &std::path::Path) -> usize {
+    if let Ok(v) = std::env::var("CUA_WORKERS_LIMIT")
+        && let Ok(n) = v.parse::<usize>()
+    {
+        return n.clamp(1, 12);
+    }
+    read_workers_limit(dir).unwrap_or(crate::workers::LIMIT)
+}
+
+/// Persist `workers_limit` (`1..=12`) in `<dir>/config.json`, preserving all other keys.
+pub fn update_workers_limit(dir: &std::path::Path, n: usize) -> Result<usize, String> {
+    if !(1..=12).contains(&n) {
+        return Err(format!("workers_limit must be between 1 and 12 (got {n})"));
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let path = dir.join("config.json");
+    let mut root: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    root.insert("workers_limit".into(), serde_json::json!(n));
+    let out = serde_json::to_string_pretty(&serde_json::Value::Object(root)).map_err(|e| format!("serialize config: {e}"))?;
+    std::fs::write(&path, format!("{out}\n")).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(n)
+}
+
+/// Add or remove a domain from a domain allowlist key in `<dir>/config.json`, preserving other keys.
+pub fn update_host_allowlist(dir: &std::path::Path, key: &str, domain: &str, add: bool) -> Result<Vec<String>, String> {
     let clean = normalize_host(domain);
     if clean.is_empty() || clean.contains('/') || clean.contains(' ') {
         return Err(format!("invalid domain '{domain}' (pass a hostname like arena.ai)"));
@@ -288,7 +414,7 @@ pub fn update_auth_allowlist(dir: &std::path::Path, domain: &str, add: bool) -> 
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
     let mut list: Vec<String> = root
-        .get("auth_allowlist")
+        .get(key)
         .and_then(|v| v.as_array())
         .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
@@ -299,7 +425,64 @@ pub fn update_auth_allowlist(dir: &std::path::Path, domain: &str, add: bool) -> 
     } else {
         list.retain(|d| normalize_host(d) != clean);
     }
-    root.insert("auth_allowlist".into(), serde_json::json!(list));
+    root.insert(key.into(), serde_json::json!(list));
+    let out = serde_json::to_string_pretty(&serde_json::Value::Object(root)).map_err(|e| format!("serialize config: {e}"))?;
+    std::fs::write(&path, format!("{out}\n")).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(list)
+}
+
+/// Add or remove a domain from `auth_allowlist` in `<dir>/config.json`, preserving other keys.
+pub fn update_auth_allowlist(dir: &std::path::Path, domain: &str, add: bool) -> Result<Vec<String>, String> {
+    update_host_allowlist(dir, "auth_allowlist", domain, add)
+}
+
+/// Add or remove a local directory from `upload_allowlist` in `<dir>/config.json`.
+pub fn update_upload_allowlist(dir: &std::path::Path, folder: &str, add: bool) -> Result<Vec<String>, String> {
+    let trimmed = folder.trim();
+    if trimmed.is_empty() || trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err(format!("invalid local directory '{folder}'"));
+    }
+    let clean = if add {
+        let p = std::path::Path::new(trimmed);
+        if !p.is_absolute() || !p.is_dir() {
+            return Err(format!("upload allowlist path must be an existing absolute local directory: {folder}"));
+        }
+        let canon = std::fs::canonicalize(p).map_err(|e| format!("canonicalize '{folder}': {e}"))?;
+        let s = canon.to_string_lossy();
+        if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\?\unc\") {
+            return Err(format!("UNC/network directories cannot be added: {folder}"));
+        }
+        s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+    } else {
+        std::fs::canonicalize(trimmed)
+            .ok()
+            .map(|c| {
+                let s = c.to_string_lossy();
+                s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+            })
+            .unwrap_or_else(|| trimmed.to_string())
+    };
+    let clean_low = clean.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
+    let _ = std::fs::create_dir_all(dir);
+    let path = dir.join("config.json");
+    let mut root: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let mut list: Vec<String> = root
+        .get("upload_allowlist")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    if add {
+        if !list.iter().any(|d| d.replace('/', "\\").trim_end_matches('\\').eq_ignore_ascii_case(&clean_low)) {
+            list.push(clean);
+        }
+    } else {
+        list.retain(|d| !d.replace('/', "\\").trim_end_matches('\\').eq_ignore_ascii_case(&clean_low));
+    }
+    root.insert("upload_allowlist".into(), serde_json::json!(list));
     let out = serde_json::to_string_pretty(&serde_json::Value::Object(root)).map_err(|e| format!("serialize config: {e}"))?;
     std::fs::write(&path, format!("{out}\n")).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(list)
@@ -391,6 +574,49 @@ mod tests {
 
         let after = update_auth_allowlist(&dir, "arena.ai", false).unwrap();
         assert!(after.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_and_net_write_allowlists_update_and_match_safely() {
+        let dir = std::env::temp_dir().join(format!("cua-up-net-cfg-{}", std::process::id()));
+        let allowed_dir = dir.join("uploads");
+        let other_dir = dir.join("uploads-evil");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&allowed_dir);
+        let _ = std::fs::create_dir_all(&other_dir);
+        let ok_file = allowed_dir.join("pic.png");
+        let bad_file = other_dir.join("pic.png");
+        std::fs::write(&ok_file, b"png").unwrap();
+        std::fs::write(&bad_file, b"png").unwrap();
+
+        let ulist = update_upload_allowlist(&dir, &allowed_dir.to_string_lossy(), true).unwrap();
+        assert_eq!(ulist.len(), 1);
+        assert!(path_in_allowlist(&ok_file.to_string_lossy(), &ulist));
+        assert!(!path_in_allowlist(&bad_file.to_string_lossy(), &ulist), "prefix collision must not match sibling dir");
+        assert!(update_upload_allowlist(&dir, r"\\server\share", true).is_err());
+
+        let nlist = update_host_allowlist(&dir, "net_write_allowlist", "api.example.com", true).unwrap();
+        assert!(host_in_allowlist("api.example.com", &nlist));
+        assert!(!host_in_allowlist("other.example.com", &nlist));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workers_limit_persists_clamped_without_clobbering_other_config() {
+        let dir = std::env::temp_dir().join(format!("cua-workers-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("config.json"), r#"{"hud": false}"#).unwrap();
+
+        assert_eq!(read_workers_limit(&dir), None);
+        assert!(update_workers_limit(&dir, 0).is_err());
+        assert!(update_workers_limit(&dir, 13).is_err());
+        assert_eq!(update_workers_limit(&dir, 8).unwrap(), 8);
+        assert_eq!(read_workers_limit(&dir), Some(8));
+        let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
+        assert_eq!(raw["hud"], false);
+        assert_eq!(raw["workers_limit"], 8);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -217,13 +217,22 @@ impl Chord {
         if s.is_empty() {
             return Err("key is empty".into());
         }
-        // "+" alone or "Ctrl++" means the plus key.
-        let mut parts: Vec<&str> = if s == "+" { vec!["+"] } else { s.split('+').collect() };
-        if s.ends_with("++") {
-            parts.pop();
-            parts.pop();
-            parts.push("+");
-        }
+        // "+" alone, "Ctrl++", "Num+", or "Ctrl+Num+" end with a literal '+'.
+        let mut parts: Vec<&str> = if s == "+" || s.eq_ignore_ascii_case("num+") {
+            vec![s]
+        } else if s.len() >= 5 && s.as_bytes()[s.len() - 5..].eq_ignore_ascii_case(b"+num+") {
+            let mut p: Vec<&str> = s[..s.len() - 5].split('+').collect();
+            p.push(&s[s.len() - 4..]);
+            p
+        } else {
+            let mut p: Vec<&str> = s.split('+').collect();
+            if s.ends_with("++") {
+                p.pop();
+                p.pop();
+                p.push("+");
+            }
+            p
+        };
         let key_part = parts.pop().unwrap_or_default();
         let mut mods = Mods::default();
         for m in parts {
@@ -403,6 +412,8 @@ pub struct Step {
     pub action: Action,
     pub timeout_ms: Option<u64>,
     pub expect: Option<Expect>,
+    /// Optional per-step target override for multi-target `act` batches.
+    pub target_id: Option<String>,
 }
 
 impl Step {
@@ -715,6 +726,7 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
     let op = Op::parse(&op_s).ok_or_else(|| format!("unknown op '{op_s}' (ops: {})", Op::ALL.join(", ")))?;
     let text = get_str(v, "text");
     let key = get_str(v, "key");
+    let target_id = get_str(v, "target_id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
     let timeout_ms = v.get("timeout_ms").and_then(Value::as_u64).map(|t| t.min(MAX_TIMEOUT_MS));
     let expect = match get_str(v, "expect") {
         Some(e) if !e.trim().is_empty() => Some(Expect::parse(&e)?),
@@ -814,16 +826,18 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
                 e.clone()
             } else if let Some(id) = get_id(v)? {
                 Expect::Exists(id)
-            } else if let Some(t) = &text {
+            } else if let Some(t) = text.as_ref().filter(|s| !s.trim().is_empty()) {
                 Expect::Text(t.clone())
+            } else if let Some(n) = get_str(v, "name").filter(|s| !s.trim().is_empty()) {
+                Expect::Text(n)
             } else {
-                return Err("wait_for needs text, id or expect".into());
+                return Err("wait_for needs text, name, id or expect".into());
             };
-            return Ok(Step { op, action: Action::WaitFor { cond }, timeout_ms, expect: None });
+            return Ok(Step { op, action: Action::WaitFor { cond }, timeout_ms, expect: None, target_id });
         }
         Op::Assert => {
             let cond = expect.clone().ok_or("assert needs expect")?;
-            return Ok(Step { op, action: Action::Assert { cond }, timeout_ms, expect: None });
+            return Ok(Step { op, action: Action::Assert { cond }, timeout_ms, expect: None, target_id });
         }
         Op::Read => Action::Read { label: text.filter(|s| !s.trim().is_empty()) },
         Op::Clipboard => Action::Clipboard {
@@ -831,7 +845,7 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
             paste: key.as_deref().is_some_and(|k| k.trim().eq_ignore_ascii_case("paste")),
         },
     };
-    Ok(Step { op, action, timeout_ms, expect })
+    Ok(Step { op, action, timeout_ms, expect, target_id })
 }
 
 pub fn parse_steps(v: &Value) -> Result<Vec<Step>, String> {
@@ -971,6 +985,18 @@ mod tests {
         assert_eq!(Chord::parse("RCtrl").unwrap().key, "ControlRight");
         assert_eq!(Chord::parse("VolUp").unwrap().key, "AudioVolumeUp");
         assert_eq!(Chord::parse("Ctrl++").unwrap(), Chord { mods: Mods { ctrl: true, ..Mods::default() }, key: "+".into() });
+        assert_eq!(Chord::parse("Num+").unwrap(), Chord { mods: Mods::default(), key: "NumpadAdd".into() });
+        assert_eq!(Chord::parse("num+").unwrap(), Chord { mods: Mods::default(), key: "NumpadAdd".into() });
+        assert_eq!(
+            Chord::parse("Ctrl+Num+").unwrap(),
+            Chord { mods: Mods { ctrl: true, ..Mods::default() }, key: "NumpadAdd".into() }
+        );
+        assert_eq!(
+            Chord::parse("Ctrl+Shift+NUM+").unwrap(),
+            Chord { mods: Mods { ctrl: true, shift: true, ..Mods::default() }, key: "NumpadAdd".into() }
+        );
+        assert!(Chord::parse("+Num+").is_err());
+        assert_eq!(Chord::parse_sequence("Ctrl+Num+*2").unwrap().len(), 2);
         assert_eq!(Chord::parse("*").unwrap().key, "*");
         let seq = Chord::parse_sequence("Ctrl+a Backspace*3 Enter").unwrap();
         assert_eq!(seq.len(), 5);
@@ -999,6 +1025,8 @@ mod tests {
         assert_eq!(s.timeout_ms, Some(MAX_TIMEOUT_MS));
         let s = parse_step(&json!({"op":"wait_for","id":4})).unwrap();
         assert_eq!(s.action, Action::WaitFor { cond: Expect::Exists(4) });
+        let s = parse_step(&json!({"op":"wait_for","name":"Get cookies"})).unwrap();
+        assert_eq!(s.action, Action::WaitFor { cond: Expect::Text("Get cookies".into()) });
     }
 
     #[test]

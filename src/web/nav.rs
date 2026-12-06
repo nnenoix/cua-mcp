@@ -12,7 +12,8 @@ use crate::engine::{DCond, Kind, TargetInfo};
 
 pub(super) fn normalize_url(u: &str) -> String {
     let u = u.trim();
-    if u.contains("://") || u.starts_with("about:") || u.starts_with("data:") || u.starts_with("file:") {
+    let low = u.to_ascii_lowercase();
+    if u.contains("://") || low.starts_with("about:") || low.starts_with("data:") || low.starts_with("file:") {
         u.to_string()
     } else {
         format!("https://{u}")
@@ -20,7 +21,13 @@ pub(super) fn normalize_url(u: &str) -> String {
 }
 
 pub(super) fn validate_nav_url(u: &str) -> Result<String, String> {
+    if u.chars().any(char::is_control) {
+        return Err("blocked URL: contains control characters".into());
+    }
     let raw = u.trim();
+    if raw.is_empty() {
+        return Err("blocked URL: empty navigation URL".into());
+    }
     let raw_low = raw.to_ascii_lowercase();
     if let Some((scheme, rest)) = raw_low.split_once(':') {
         let is_port = !rest.starts_with("//") && rest.chars().next().is_some_and(|c| c.is_ascii_digit());
@@ -53,8 +60,8 @@ impl WebDriver {
         let expr = format!("__cua.waitQuiet(80, {}, 30, {})", left.as_millis(), self.is_live());
         let params = json!({"expression": expr, "contextId": ctx, "returnByValue": true, "awaitPromise": true});
         let r = cdp.call_unless(Some(&sid), "Runtime.evaluate", params, left + Duration::from_millis(100), || {
-            let d = ps.data.lock().unwrap();
-            d.closed || d.dialog.is_some()
+            let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+            d.closed || d.dialog.is_some() || crate::workers::is_cancelled()
         });
         quiet_settled(&r)
     }
@@ -150,7 +157,7 @@ impl WebDriver {
     }
 
     pub(super) fn open_url_in_group(&self, url: &str, group: Option<&str>) -> Result<TargetInfo, String> {
-        let _ = validate_nav_url(url)?;
+        let validated_url = validate_nav_url(url)?;
         let cdp = self.cdp()?;
         struct TargetGuard<'a> {
             driver: &'a WebDriver,
@@ -181,7 +188,7 @@ impl WebDriver {
             let mut guard = TargetGuard { driver: self, cdp: &cdp, tid: Some(tid.clone()) };
             self.opened.lock().unwrap().insert(tid.clone());
             self.attach(&tid)?;
-            self.navigate(&tid, url)?;
+            self.navigate(&tid, &validated_url)?;
             let ps = self.page_state(&tid)?;
             let d = ps.data.lock().unwrap();
             let info = TargetInfo { kind: Kind::User, handle: tid, title: d.title.clone(), app: d.url.clone() };
@@ -202,7 +209,7 @@ impl WebDriver {
             park_browser_windows(pid);
         }
         self.attach(&tid)?;
-        self.navigate(&tid, url)?;
+        self.navigate(&tid, &validated_url)?;
         let ps = self.page_state(&tid)?;
         let d = ps.data.lock().unwrap();
         let info = TargetInfo { kind: Kind::Tab, handle: tid, title: d.title.clone(), app: d.url.clone() };
@@ -281,19 +288,23 @@ impl WebDriver {
         };
         let c = self.cond_js(cond);
         loop {
+            if crate::workers::is_cancelled() {
+                return Err("request cancelled".into());
+            }
             match cond {
                 DCond::Text(needle) if subframe_has_text(&needle.to_lowercase()) => return Ok(true),
                 DCond::Changed(fp) if self.fingerprint(handle).is_ok_and(|cur| cur != *fp) => return Ok(true),
                 _ => {}
             }
             let left = deadline.saturating_duration_since(Instant::now());
-            let has_subframes = !ps.data.lock().unwrap().subframes.is_empty();
+            let has_subframes = !ps.data.lock().unwrap_or_else(|e| e.into_inner()).subframes.is_empty();
             let slice = match cond {
                 // Always slice Text (a dynamically mounted OOPIF can appear mid-wait).
                 DCond::Text(_) => left.min(Duration::from_millis(250)),
                 DCond::Changed(fp) if has_subframes || fp.contains('|') => left.min(Duration::from_millis(250)),
                 DCond::NoText(_) if has_subframes => left.min(Duration::from_millis(250)),
-                _ => left,
+                // Cap single JS wait slice at 500 ms so notifications/cancelled aborts promptly.
+                _ => left.min(Duration::from_millis(500)),
             };
             let expr = if slice.is_zero() { format!("__cua.check({c})") } else { format!("__cua.wait({c}, {})", slice.as_millis()) };
             match self.eval(handle, &expr, !slice.is_zero(), slice + Duration::from_secs(1)) {
@@ -326,16 +337,22 @@ impl WebDriver {
 
     pub(super) fn settle(&self, handle: &str, timeout: Duration) {
         let Ok(ps) = self.page_state(handle) else { return };
+        if crate::workers::is_cancelled() {
+            return;
+        }
         let deadline = Instant::now() + timeout;
         // Wait for DOMContentLoaded or full load (never stall on slow ads/images once DOM is ready).
         let nav_deadline = deadline.min(Instant::now() + Duration::from_millis(800));
-        ps.wait_until(nav_deadline, |d| !d.loading || d.dom_loads > 0 || d.closed || d.dialog.is_some());
+        ps.wait_until(nav_deadline, |d| !d.loading || d.dom_loads > 0 || d.closed || d.dialog.is_some() || crate::workers::is_cancelled());
         // XHR/fetch quiet: wait briefly for fresh API requests, capping so long-polls never stall clicks.
         let xhr_deadline = deadline.min(Instant::now() + Duration::from_millis(450));
         ps.wait_until(xhr_deadline, |d| {
-            d.closed || d.dialog.is_some() || d.inflight.values().all(|t| t.elapsed() > Duration::from_millis(1200))
+            d.closed
+                || d.dialog.is_some()
+                || crate::workers::is_cancelled()
+                || d.inflight.values().all(|t| t.elapsed() > Duration::from_millis(1200))
         });
-        if self.wait_quiet(handle, deadline) {
+        if crate::workers::is_cancelled() || self.wait_quiet(handle, deadline) {
             return;
         }
         // Poll DOM mutation fingerprint from Rust rather than JS setTimeout: Chrome throttles
@@ -344,8 +361,11 @@ impl WebDriver {
         let mut last_change = Instant::now();
         let mut saw_mutation = false;
         loop {
+            if crate::workers::is_cancelled() {
+                return;
+            }
             {
-                let d = ps.data.lock().unwrap();
+                let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
                 if d.closed || d.dialog.is_some() {
                     return;
                 }

@@ -70,14 +70,68 @@ pub fn is_chromium_app(exe_name: &str) -> bool {
     CHROMIUM_APPS.contains(&lower.as_str())
 }
 
-/// Chromium on Windows also takes `-` and `/` switch prefixes, so the bare names are matched.
+/// Split `args` into tokens respecting double quotes and stopping before an unquoted `--` separator.
+fn flag_tokens(args: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut open = false;
+    let mut has_quote = false;
+    for c in args.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                open = true;
+                has_quote = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if open {
+                    if !has_quote && cur == "--" {
+                        return out;
+                    }
+                    out.push(std::mem::take(&mut cur));
+                    open = false;
+                    has_quote = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                open = true;
+            }
+        }
+    }
+    if open && (has_quote || cur != "--") {
+        out.push(cur);
+    }
+    out
+}
+
+/// Switch name without `--`, `-`, or `/` prefix and without any `=value` suffix.
+fn switch_name(tok: &str) -> Option<&str> {
+    let bare = tok.strip_prefix("--").or_else(|| tok.strip_prefix(['-', '/']))?;
+    Some(bare.split_once('=').map_or(bare, |(k, _)| k))
+}
+
+/// Chromium on Windows also takes `-` and `/` switch prefixes.
 fn has_profile_flag(args: &str) -> bool {
-    let lower = args.to_ascii_lowercase();
-    lower.contains("user-data-dir") || lower.contains("-workdir")
+    flag_tokens(args).iter().any(|t| {
+        if switch_name(t).is_some_and(|name| name.eq_ignore_ascii_case("user-data-dir")) {
+            return true;
+        }
+        let bare = t.strip_prefix("--").or_else(|| t.strip_prefix('-'));
+        bare.is_some_and(|b| b.split_once('=').map_or(b, |(k, _)| k).eq_ignore_ascii_case("workdir"))
+    })
 }
 
 fn has_debugging_flag(args: &str) -> bool {
-    args.to_ascii_lowercase().contains("remote-debugging-")
+    flag_tokens(args)
+        .iter()
+        .filter_map(|t| switch_name(t))
+        .any(|name| name.to_ascii_lowercase().starts_with("remote-debugging-"))
+}
+
+fn has_new_window_flag(args: &str) -> bool {
+    flag_tokens(args).iter().any(|t| t.eq_ignore_ascii_case("--new-window"))
 }
 
 fn slug_of(exe_name: &str) -> String {
@@ -113,7 +167,7 @@ pub fn plan(exe: &str, args: &str, another_instance_running: bool, data_dir: &Pa
         let user_data = root.join("user-data");
         dirs.push(user_data.clone());
         let mut extra = format!("--user-data-dir={}", quote_path(&user_data));
-        if VSCODE_FAMILY.contains(&lower.as_str()) && !args.to_ascii_lowercase().contains("--new-window") {
+        if VSCODE_FAMILY.contains(&lower.as_str()) && !has_new_window_flag(args) {
             extra.push_str(" --new-window");
         }
         // Port 0: Chromium binds a free loopback port and writes it to DevToolsActivePort in this profile.
@@ -169,39 +223,73 @@ pub fn plan(exe: &str, args: &str, another_instance_running: bool, data_dir: &Pa
     IsolatedPlan { args: out_args, env, browser_profile, dirs, note, devtools_port_file }
 }
 
-/// True when any process with the same executable name is already running outside `own_pids` and
-/// their descendant trees (so Chromium/Electron helper child processes we spawned are not treated
-/// as a conflicting external user instance). Also prunes dead entries from `own_pids`.
-pub fn another_instance_running(exe: &str, own_pids: &mut HashSet<u32>) -> bool {
-    let want = win::exe_name(exe).to_ascii_lowercase();
-    let procs = win::running_processes();
+fn check_other_instance(want: &str, procs: &[(u32, String)], links: &[(u32, u32)], own_pids: &mut HashSet<u32>) -> bool {
     let live_pids: HashSet<u32> = procs.iter().map(|(p, _)| *p).collect();
-    own_pids.retain(|p| live_pids.contains(p));
 
-    // Expand `own_pids` to include all live descendants via parent links.
+    // Expand `own_pids` BEFORE pruning dead roots so live descendants of an exited launcher stay ours.
     let mut own_tree: HashSet<u32> = own_pids.clone();
     if !own_tree.is_empty() {
-        let links = win::processes_with_parents();
         let mut changed = true;
         while changed {
             changed = false;
-            for &(pid, ppid) in &links {
-                if own_tree.contains(&ppid) && own_tree.insert(pid) {
+            for &(pid, ppid) in links {
+                if pid != 0 && own_tree.contains(&ppid) && own_tree.insert(pid) {
                     changed = true;
                 }
             }
         }
     }
-    procs.into_iter().any(|(pid, name)| name == want && !own_tree.contains(&pid))
+
+    // Retain own PIDs that are live themselves or still anchor at least one live descendant.
+    let mut keep_roots = HashSet::new();
+    for &root in own_pids.iter() {
+        if live_pids.contains(&root) {
+            keep_roots.insert(root);
+            continue;
+        }
+        let mut sub = HashSet::from([root]);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &(pid, ppid) in links {
+                if pid != 0 && sub.contains(&ppid) && sub.insert(pid) {
+                    changed = true;
+                }
+            }
+        }
+        if sub.iter().any(|p| *p != root && live_pids.contains(p)) {
+            keep_roots.insert(root);
+        }
+    }
+    *own_pids = keep_roots;
+
+    procs.iter().any(|(pid, name)| name == want && !own_tree.contains(pid))
 }
 
-/// Prepare directories (and Chrome's blank-password Local State when launching a browser).
+/// True when any process with the same executable name is already running outside `own_pids` and
+/// their descendant trees (so Chromium/Electron helper child processes we spawned are not treated
+/// as a conflicting external user instance). Also prunes dead entries with no live descendants.
+pub fn another_instance_running(exe: &str, own_pids: &mut HashSet<u32>) -> bool {
+    let want = win::exe_name(exe).to_ascii_lowercase();
+    let procs = win::running_processes();
+    let links = if own_pids.is_empty() { Vec::new() } else { win::processes_with_parents() };
+    check_other_instance(&want, &procs, &links, own_pids)
+}
+
+/// Prepare directories (and Chrome's blank-password Local State when launching a browser),
+/// removing any stale `DevToolsActivePort` whose endpoint is no longer alive.
 pub fn prepare(plan: &IsolatedPlan) {
     for d in &plan.dirs {
         let _ = std::fs::create_dir_all(d);
     }
     if let Some(p) = &plan.browser_profile {
         let _ = crate::web::chrome::prepare_profile(p);
+    }
+    if let Some(port_file) = &plan.devtools_port_file
+        && port_file.exists()
+        && crate::web::app_cdp::endpoint_from_port_file(port_file, "").is_none()
+    {
+        let _ = std::fs::remove_file(port_file);
     }
 }
 
@@ -308,7 +396,10 @@ mod tests {
         let p = plan(code, "-- file.txt", false, dir);
         let flag = p.args.find("--remote-debugging-port=0").unwrap_or_else(|| panic!("flag injected: {}", p.args));
         assert!(flag < p.args.find("-- file.txt").unwrap(), "flags must precede `--`: {}", p.args);
-        assert_eq!(p.devtools_port_file, Some(dir.join(r"iso-profiles\code\user-data\DevToolsActivePort")));
+        assert_eq!(
+            p.devtools_port_file,
+            Some(dir.join("iso-profiles").join("code").join("user-data").join("DevToolsActivePort"))
+        );
 
         for own in ["--remote-debugging-port=9333", "--remote-debugging-pipe"] {
             let p = plan(code, own, false, dir);
@@ -354,5 +445,62 @@ mod tests {
             .collect();
         assert_eq!(entries, vec!["APPDATA=C:\\Iso\\Roaming", "Path=C:\\Win", "TEMP=C:\\Iso\\Temp", "Zeta=1"]);
         assert_eq!(build_env_block(Vec::new(), &[]), vec![0, 0]);
+    }
+
+    #[test]
+    fn flag_detection_respects_quotes_and_stops_at_double_dash() {
+        let dir = Path::new(r"C:\data\cua");
+        let code = r"C:\Users\x\Code.exe";
+        // Positional paths or tokens after `--` must not suppress isolation or CDP injection.
+        for args in [
+            r#""C:\proj\user-data-dir\notes.md""#,
+            r#""C:\proj\remote-debugging-guide.md""#,
+            r#""C:\proj\--new-window.txt""#,
+            r"-- --user-data-dir=D:\x --remote-debugging-port=9222 --new-window",
+        ] {
+            let p = plan(code, args, false, dir);
+            assert!(p.args.contains("--user-data-dir="), "{args} -> {}", p.args);
+            assert!(p.args.contains("--remote-debugging-port=0"), "{args} -> {}", p.args);
+            assert!(p.args.contains("--new-window"), "{args} -> {}", p.args);
+            assert!(p.devtools_port_file.is_some(), "{args}");
+        }
+        // Quoted path with embedded `-workdir` must not suppress Telegram workdir isolation.
+        let tg = plan(r"C:\Tools\Telegram.exe", r#""C:\my -workdir\file.txt""#, false, dir);
+        assert!(tg.args.contains("-workdir "), "{}", tg.args);
+
+        // Actual `--new-window` before `--` is not duplicated.
+        let nw = plan(code, "--new-window -- file.txt", false, dir);
+        assert_eq!(nw.args.matches("--new-window").count(), 1, "{}", nw.args);
+    }
+
+    #[test]
+    fn check_other_instance_expands_exited_launcher_before_pruning() {
+        // Launcher 100 exited, leaving live child 200 and grandchild 300; dead root 999 has no children.
+        let procs = vec![(200, "code.exe".to_string()), (300, "code.exe".to_string())];
+        let links = vec![(200, 100), (300, 200)];
+        let mut own = HashSet::from([100, 999]);
+        assert!(!check_other_instance("code.exe", &procs, &links, &mut own));
+        assert!(own.contains(&100), "dead root with live descendants stays retained");
+        assert!(!own.contains(&999), "dead root with no live descendants is pruned");
+
+        // An unrelated external instance is still detected as a conflict.
+        let mut procs_ext = procs;
+        procs_ext.push((400, "code.exe".to_string()));
+        assert!(check_other_instance("code.exe", &procs_ext, &links, &mut own));
+    }
+
+    #[test]
+    fn prepare_deletes_stale_devtools_active_port() {
+        let dir = std::env::temp_dir().join(format!("cua-iso-stale-port-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let p = plan(r"C:\Users\x\Code.exe", "", false, &dir);
+        let port_file = p.devtools_port_file.clone().expect("port file");
+        std::fs::create_dir_all(port_file.parent().unwrap()).unwrap();
+        // Port 1 is closed/refused, so endpoint_from_port_file returns None and prepare must remove it.
+        std::fs::write(&port_file, "1\n/devtools/browser/stale\n").unwrap();
+        assert!(port_file.exists());
+        prepare(&p);
+        assert!(!port_file.exists(), "stale DevToolsActivePort must be removed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

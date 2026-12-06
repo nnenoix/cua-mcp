@@ -4,7 +4,6 @@
 //! too, so a look can read only those again.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -70,6 +69,12 @@ impl Changes {
             None => Dirty::Full,
             Some(d) => d.into(),
         }
+    }
+
+    /// Atomically read `root`'s generation and take what changed since the last look.
+    fn take_dirty_with_generation(&mut self, root: isize) -> (u64, Dirty) {
+        let generation = self.gens.get(&root).copied().unwrap_or(0);
+        (generation, self.take_dirty(root))
     }
 }
 
@@ -199,7 +204,8 @@ struct Tracker {
     /// Last flush request the hook thread got to, and how waiters hear of it.
     flushed: Mutex<u64>,
     caught_up: Condvar,
-    flush_seq: AtomicU64,
+    /// Serializes flush sequence assignment with `PostThreadMessageW(WM_FLUSH)` so sequences arrive in order.
+    flush_send: Mutex<u64>,
 }
 
 static TRACKER: OnceLock<Tracker> = OnceLock::new();
@@ -254,26 +260,51 @@ fn move_off_screen(h: HWND) {
 
 /// A top-level window of a guarded launch showed up or moved: put it back off the screen.
 fn hold_off_screen(h: HWND) {
-    let mut guards = GUARDS.lock().unwrap();
-    let Some(g) = guards.get_mut(&pid_of(h)).filter(|g| Instant::now() < g.until) else { return };
+    let pid = pid_of(h);
+    let active = {
+        let guards = GUARDS.lock().unwrap();
+        guards.get(&pid).is_some_and(|g| Instant::now() < g.until)
+    };
+    if !active {
+        return;
+    }
     let mut rect = RECT::default();
-    unsafe {
+    let moved = unsafe {
         if GetWindowRect(h, &mut rect).is_err() {
             return;
         }
         if should_park(rect, desktop(), IsWindowVisible(h).as_bool(), IsIconic(h).as_bool()) {
             move_off_screen(h);
+            true
+        } else {
+            false
+        }
+    };
+    if moved {
+        let mut guards = GUARDS.lock().unwrap();
+        if let Some(g) = guards.get_mut(&pid) {
             g.moved += 1;
         }
     }
 }
 
 unsafe extern "system" fn on_foreground(_: HWINEVENTHOOK, _event: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
-    let mut guards = GUARDS.lock().unwrap();
-    let Some(g) = guards.get_mut(&pid_of(hwnd)).filter(|g| Instant::now() < g.until) else { return };
-    let front = HWND(g.front as *mut core::ffi::c_void);
-    let back = g.front != 0 && unsafe { IsWindow(Some(front)).as_bool() && give_foreground(front) };
-    g.took = if back { Front::Returned } else { Front::Kept };
+    let pid = pid_of(hwnd);
+    let front_raw = {
+        let guards = GUARDS.lock().unwrap();
+        match guards.get(&pid).filter(|g| Instant::now() < g.until) {
+            Some(g) => g.front,
+            None => return,
+        }
+    };
+    let front = HWND(front_raw as *mut core::ffi::c_void);
+    let back = front_raw != 0 && unsafe { IsWindow(Some(front)).as_bool() && give_foreground(front) };
+    {
+        let mut guards = GUARDS.lock().unwrap();
+        if let Some(g) = guards.get_mut(&pid) {
+            g.took = if back { Front::Returned } else { Front::Kept };
+        }
+    }
     let who = |h: HWND| crate::win::exe_name(&crate::win::process_path(pid_of(h)));
     let now = unsafe { GetForegroundWindow() };
     crate::log!("guard: {} took the foreground; it was with {:?} {}; given back: {back}; now with {:?} {}", who(hwnd), front.0, who(front), now.0, who(now));
@@ -383,9 +414,19 @@ type Hook = (HWINEVENTHOOK, HANDLE);
 
 /// Unhook processes that exited and drop what was kept for windows that no longer exist.
 fn sweep_now(hooks: &mut HashMap<u32, Hook>) {
+    let live: Option<HashSet<u32>> = hooks
+        .values()
+        .any(|(_, p)| p.is_invalid())
+        .then(|| crate::win::running_processes().into_iter().map(|(pid, _)| pid).collect());
     let exited: Vec<u32> = hooks
         .iter()
-        .filter(|(_, (_, p))| !p.is_invalid() && unsafe { WaitForSingleObject(*p, 0) } == WAIT_OBJECT_0)
+        .filter(|(pid, (_, p))| {
+            if p.is_invalid() {
+                live.as_ref().is_some_and(|set| !set.contains(pid))
+            } else {
+                unsafe { WaitForSingleObject(*p, 0) == WAIT_OBJECT_0 }
+            }
+        })
         .map(|(pid, _)| *pid)
         .collect();
     let Some(t) = TRACKER.get() else { return };
@@ -393,7 +434,9 @@ fn sweep_now(hooks: &mut HashMap<u32, Hook>) {
         if let Some((h, p)) = hooks.remove(&pid) {
             unsafe {
                 let _ = UnhookWinEvent(h);
-                let _ = CloseHandle(p);
+                if !p.is_invalid() {
+                    let _ = CloseHandle(p);
+                }
             }
         }
         t.hooked.lock().unwrap().remove(&pid);
@@ -508,7 +551,7 @@ fn tracker() -> &'static Tracker {
             changes: Mutex::new(Changes::default()),
             flushed: Mutex::new(0),
             caught_up: Condvar::new(),
-            flush_seq: AtomicU64::new(0),
+            flush_send: Mutex::new(0),
         }
     })
 }
@@ -517,10 +560,15 @@ fn tracker() -> &'static Tracker {
 /// false if it did not get there in time.
 pub fn flush(timeout: Duration) -> bool {
     let t = tracker();
-    let n = t.flush_seq.fetch_add(1, Ordering::Relaxed) + 1;
-    if unsafe { PostThreadMessageW(t.thread, WM_FLUSH, WPARAM(n as usize), LPARAM(0)) }.is_err() {
-        return false;
-    }
+    let n = {
+        let mut seq = t.flush_send.lock().unwrap();
+        let next = *seq + 1;
+        if unsafe { PostThreadMessageW(t.thread, WM_FLUSH, WPARAM(next as usize), LPARAM(0)) }.is_err() {
+            return false;
+        }
+        *seq = next;
+        next
+    };
     let deadline = Instant::now() + timeout;
     let mut f = t.flushed.lock().unwrap();
     while *f < n {
@@ -535,8 +583,14 @@ pub fn flush(timeout: Duration) -> bool {
 
 /// What changed in a top-level window since the last call for it (Full the first time); the
 /// generation moves with every event counted here.
+#[allow(dead_code)]
 pub fn take_dirty(root: HWND) -> Dirty {
     tracker().changes.lock().unwrap().take_dirty(root.0 as isize)
+}
+
+/// Atomically read `root`'s generation and take what changed since the last call for it.
+pub fn take_dirty_with_generation(root: HWND) -> (u64, Dirty) {
+    tracker().changes.lock().unwrap().take_dirty_with_generation(root.0 as isize)
 }
 
 /// Start tracking changes in a process (idempotent).
@@ -829,6 +883,16 @@ mod dirty_tests {
         let t = Instant::now();
         assert!(flush(Duration::from_secs(2)), "the hook thread answers");
         assert!(t.elapsed() < Duration::from_millis(500), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn take_dirty_with_generation_reads_generation_and_resets_dirty_together() {
+        let mut c = Changes::default();
+        assert_eq!(c.take_dirty_with_generation(ROOT), (0, Dirty::Full));
+        c.event(ROOT, 0x201, EVENT_OBJECT_NAMECHANGE);
+        c.event(ROOT, 0x202, EVENT_OBJECT_STATECHANGE);
+        assert_eq!(c.take_dirty_with_generation(ROOT), (2, Dirty::Partial(vec![h(0x201), h(0x202)])));
+        assert_eq!(c.take_dirty_with_generation(ROOT), (2, Dirty::Clean));
     }
 }
 

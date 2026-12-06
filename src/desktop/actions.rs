@@ -53,10 +53,10 @@ impl DesktopDriver {
                 let (x, y) = self.screen_point(handle, at)?;
                 input::move_to(x, y)
             }
-            DAction::Drag { from, to, button, mods, duration_ms } => {
-                let (x1, y1) = self.screen_point(handle, from)?;
-                let (x2, y2) = self.screen_point(handle, to)?;
-                input::drag(x1, y1, x2, y2, *button, *mods, *duration_ms)
+            DAction::Drag { from, to, button, mods, duration_ms, human } => {
+                let p1 = self.screen_point(handle, from)?;
+                let p2 = self.screen_point(handle, to)?;
+                input::drag(p1, p2, *button, *mods, *duration_ms, *human)
             }
             DAction::MouseDown { at, button, mods } => {
                 let (x, y) = self.screen_point(handle, at)?;
@@ -135,18 +135,19 @@ impl DesktopDriver {
                     send(b, BM_SETCHECK, ((st + 1) % 3) as usize, 0);
                 }
                 9 => {
-                    // BS_AUTORADIOBUTTON: check it and clear the rest of its group
+                    // BS_AUTORADIOBUTTON: check it and clear the rest of its group across any non-Button siblings.
                     send(b, BM_SETCHECK, 1, 0);
-                    // Unless it starts the group itself, walk back to the radio that does.
+                    // Unless it starts the group itself, walk back to the control with WS_GROUP.
                     let mut h = b;
                     if style & WS_GROUP.0 == 0 {
                         loop {
                             match GetWindow(h, GW_HWNDPREV) {
-                                Ok(p) if !p.is_invalid() && class_of(p) => {
-                                    if (GetWindowLongW(p, GWL_STYLE) as u32) & 0x0F == 9 {
+                                Ok(p) if !p.is_invalid() => {
+                                    let ps = GetWindowLongW(p, GWL_STYLE) as u32;
+                                    if class_of(p) && (ps & 0x0F) == 9 {
                                         send(p, BM_SETCHECK, 0, 0);
                                     }
-                                    if (GetWindowLongW(p, GWL_STYLE) as u32) & WS_GROUP.0 != 0 {
+                                    if ps & WS_GROUP.0 != 0 {
                                         break;
                                     }
                                     h = p;
@@ -158,8 +159,12 @@ impl DesktopDriver {
                     let mut h = b;
                     loop {
                         match GetWindow(h, GW_HWNDNEXT) {
-                            Ok(n) if !n.is_invalid() && class_of(n) && (GetWindowLongW(n, GWL_STYLE) as u32) & WS_GROUP.0 == 0 => {
-                                if (GetWindowLongW(n, GWL_STYLE) as u32) & 0x0F == 9 {
+                            Ok(n) if !n.is_invalid() => {
+                                let ns = GetWindowLongW(n, GWL_STYLE) as u32;
+                                if ns & WS_GROUP.0 != 0 {
+                                    break;
+                                }
+                                if class_of(n) && (ns & 0x0F) == 9 {
                                     send(n, BM_SETCHECK, 0, 0);
                                 }
                                 h = n;
@@ -205,7 +210,11 @@ impl DesktopDriver {
                     self.show_menu(handle, Some(menu::items(sub)));
                     return Ok(());
                 }
-                return if st == ExpandCollapseState_Expanded { p.Collapse() } else { p.Expand() }.map_err(|e| format!("expand: {e}"));
+                if (if st == ExpandCollapseState_Expanded { p.Collapse() } else { p.Expand() }).is_ok() {
+                    return Ok(());
+                }
+                // Background Chromium/Electron/WinUI menu items often advertise ExpandCollapsePattern
+                // but fail Expand() with E_FAIL (0x80004005); fall through to Invoke/Legacy/PostMessage.
             }
             if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) {
                 return p.Invoke().map_err(|e| format!("invoke: {e}"));
@@ -218,7 +227,9 @@ impl DesktopDriver {
             }
             if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId) {
                 let st = p.CurrentExpandCollapseState().unwrap_or(ExpandCollapseState_Collapsed);
-                return if st == ExpandCollapseState_Expanded { p.Collapse() } else { p.Expand() }.map_err(|e| format!("expand: {e}"));
+                if (if st == ExpandCollapseState_Expanded { p.Collapse() } else { p.Expand() }).is_ok() {
+                    return Ok(());
+                }
             }
             if let Ok(p) = el.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(UIA_LegacyIAccessiblePatternId)
                 && p.DoDefaultAction().is_ok() {
@@ -267,7 +278,10 @@ impl DesktopDriver {
 
     fn post_click(&self, el: &IUIAutomationElement, button: Button, count: u8, mods: Mods) -> Result<(), String> {
         let target = Self::native_hwnd(el).ok_or("this element has no background action; use target isolate for real clicks")?;
-        let r = unsafe { el.CachedBoundingRectangle().or_else(|_| el.CurrentBoundingRectangle()) }.unwrap_or_default();
+        let r = unsafe { el.CurrentBoundingRectangle() }.map_err(|e| e.to_string())?;
+        if r.right <= r.left || r.bottom <= r.top {
+            return Err("the element has no area on screen; scroll it into view first".into());
+        }
         let (tx, ty, _, _) = win::client_rect_screen(target).ok_or("window is gone")?;
         let (x, y) = (((r.left + r.right) / 2 - tx).max(0), ((r.top + r.bottom) / 2 - ty).max(0));
         post_mouse(target, x, y, button, count, mods)
@@ -354,8 +368,7 @@ impl DesktopDriver {
         let h = hwnd(handle)?;
         let focus = focus_of(h).unwrap_or(h);
         post_synthetic_focus(h, focus);
-        for u in text.encode_utf16() {
-            let ch = if u == b'\n' as u16 { b'\r' as u16 } else { u };
+        for ch in wm_char_units(text) {
             unsafe { PostMessageW(Some(focus), WM_CHAR, WPARAM(ch as usize), LPARAM(1)) }.map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -522,6 +535,28 @@ impl DesktopDriver {
             }
         }
         Ok(())
+    }
+}
+
+/// Convert UTF-16 units for posted `WM_CHAR`: collapse `\r\n` to one `\r` and map bare `\n` to `\r`.
+fn wm_char_units(text: &str) -> Vec<u16> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut units = text.encode_utf16().peekable();
+    while let Some(u) = units.next() {
+        if u == b'\r' as u16 && units.peek() == Some(&(b'\n' as u16)) {
+            continue;
+        }
+        out.push(if u == b'\n' as u16 { b'\r' as u16 } else { u });
+    }
+    out
+}
+
+/// Convert physical pixels to logical coordinates for a window with `win::logical_scale == scale`.
+fn scale_point(x: i32, y: i32, scale: f64) -> (i32, i32) {
+    if scale > 0.0 && scale.is_finite() {
+        ((x as f64 / scale).round() as i32, (y as f64 / scale).round() as i32)
+    } else {
+        (x, y)
     }
 }
 
@@ -707,7 +742,7 @@ fn post_wheel(top: HWND, x: i32, y: i32, dx: f64, dy: f64, mods: Mods) -> Result
     use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEHWHEEL, WM_MOUSEWHEEL};
     let (target, _) = deepest_child_at(top, x, y);
     let (cx, cy, _, _) = win::client_rect_screen(top).ok_or("window is gone")?;
-    let (sx, sy) = (cx + x, cy + y);
+    let (sx, sy) = scale_point(cx + x, cy + y, win::logical_scale(target));
     let lp = LPARAM(((sy as u32 as isize & 0xFFFF) << 16) | (sx as u32 as isize & 0xFFFF));
     let mk_mod = (if mods.shift { 0x0004usize } else { 0 }) | (if mods.ctrl { 0x0008usize } else { 0 });
     let v_delta = wheel_delta_from_px(dy, true);
@@ -726,31 +761,36 @@ fn post_wheel(top: HWND, x: i32, y: i32, dx: f64, dy: f64, mods: Mods) -> Result
 }
 
 impl DesktopDriver {
+    fn vfocus_client_point(&self, handle: &str, at: &Pointer) -> Result<(i32, i32), String> {
+        let (h, x, y) = self.client_point(handle, at)?;
+        Ok(scale_point(x, y, win::logical_scale(h)))
+    }
+
     pub(super) fn perform_vfocus(&self, handle: &str, vf: &vfocus::VFocusClient, action: &DAction) -> Result<(), String> {
         match action {
             DAction::Click { at, button, count, mods } => {
-                let (_, x, y) = self.client_point(handle, at)?;
+                let (x, y) = self.vfocus_client_point(handle, at)?;
                 vf.click(x, y, *button, *count, *mods)
             }
             DAction::Hover { at } => {
-                let (_, x, y) = self.client_point(handle, at)?;
+                let (x, y) = self.vfocus_client_point(handle, at)?;
                 vf.move_to(x, y)
             }
-            DAction::Drag { from, to, button, mods, duration_ms } => {
-                let (_, x1, y1) = self.client_point(handle, from)?;
-                let (_, x2, y2) = self.client_point(handle, to)?;
+            DAction::Drag { from, to, button, mods, duration_ms, .. } => {
+                let (x1, y1) = self.vfocus_client_point(handle, from)?;
+                let (x2, y2) = self.vfocus_client_point(handle, to)?;
                 vf.drag((x1, y1), (x2, y2), *button, *mods, *duration_ms)
             }
             DAction::MouseDown { at, button, mods } => {
-                let (_, x, y) = self.client_point(handle, at)?;
+                let (x, y) = self.vfocus_client_point(handle, at)?;
                 vf.mouse_state(x, y, *button, *mods, true)
             }
             DAction::MouseUp { at, button, mods } => {
-                let (_, x, y) = self.client_point(handle, at)?;
+                let (x, y) = self.vfocus_client_point(handle, at)?;
                 vf.mouse_state(x, y, *button, *mods, false)
             }
             DAction::Type { into: Some(k), text, .. } => {
-                let (_, x, y) = self.client_point(handle, &Pointer::Key(k.clone()))?;
+                let (x, y) = self.vfocus_client_point(handle, &Pointer::Key(k.clone()))?;
                 vf.click(x, y, Button::Left, 1, Mods::default())?;
                 vf.type_text(text)
             }
@@ -760,13 +800,11 @@ impl DesktopDriver {
             DAction::KeyUp { chord } => vf.key_state(chord, false),
             DAction::Wheel { at, dx, dy, mods } => {
                 let (x, y) = match at {
-                    Some(p) => {
-                        let (_, cx, cy) = self.client_point(handle, p)?;
-                        (cx, cy)
-                    }
+                    Some(p) => self.vfocus_client_point(handle, p)?,
                     None => {
-                        let (_, _, cw, ch) = win::client_rect_screen(hwnd(handle)?).ok_or("window is gone")?;
-                        (cw / 2, ch / 2)
+                        let h = hwnd(handle)?;
+                        let (_, _, cw, ch) = win::client_rect_screen(h).ok_or("window is gone")?;
+                        scale_point(cw / 2, ch / 2, win::logical_scale(h))
                     }
                 };
                 vf.wheel(x, y, wheel_delta_from_px(*dx, false), wheel_delta_from_px(*dy, true), *mods)
@@ -831,7 +869,7 @@ impl DesktopDriver {
                 post_mouse(hwnd(handle)?, x.round() as i32, y.round() as i32, *button, *count, *mods)
             }
             DAction::Hover { .. } => Err("hover needs the real pointer; use target isolate (child session) for this app".into()),
-            DAction::Drag { from, to, button, mods, duration_ms } => {
+            DAction::Drag { from, to, button, mods, duration_ms, .. } => {
                 let (h, x1, y1) = self.client_point(handle, from)?;
                 let (_, x2, y2) = self.client_point(handle, to)?;
                 post_drag(h, (x1, y1), (x2, y2), *button, *mods, *duration_ms)
@@ -888,7 +926,7 @@ mod tests {
             DAction::Click { at: Pointer::Key("e1".into()), button: Button::Left, count: 1, mods: m },
             DAction::Click { at: at(), button: Button::Right, count: 2, mods: m },
             DAction::MouseDown { at: at(), button: Button::Left, mods: m },
-            DAction::Drag { from: at(), to: at(), button: Button::Left, mods: m, duration_ms: None },
+            DAction::Drag { from: at(), to: at(), button: Button::Left, mods: m, duration_ms: None, human: false },
         ] {
             assert!(presses_pointer(&a), "{a:?}");
         }
@@ -956,5 +994,21 @@ mod tests {
         }
         assert!(!on_users, "on the user's desktop the window would have taken the foreground whenever Windows let its process");
         assert!(unseen, "on a desktop nobody sees, posted activation still makes the window active");
+    }
+
+    #[test]
+    fn wm_char_units_skips_cr_before_lf() {
+        let cr = b'\r' as u16;
+        assert_eq!(wm_char_units("a\r\nb"), vec![b'a' as u16, cr, b'b' as u16]);
+        assert_eq!(wm_char_units("a\nb"), vec![b'a' as u16, cr, b'b' as u16]);
+        assert_eq!(wm_char_units("a\rb"), vec![b'a' as u16, cr, b'b' as u16]);
+        assert_eq!(wm_char_units("\r\n\r\n"), vec![cr, cr]);
+    }
+
+    #[test]
+    fn scale_point_converts_physical_to_logical() {
+        assert_eq!(scale_point(150, 300, 1.5), (100, 200));
+        assert_eq!(scale_point(100, 200, 1.0), (100, 200));
+        assert_eq!(scale_point(100, 200, 0.0), (100, 200));
     }
 }

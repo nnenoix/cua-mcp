@@ -13,13 +13,55 @@ let openedCache = null;
 let groupChain = Promise.resolve();
 const netByTab = new Map();
 let netSeq = 0;
-const attachedTabs = new Set();
+const attachedTabs = new Map();
+let attachSeq = 0;
+const tabOpChain = new Map();
 const childSessionToTab = new Map();
 const activeTabByWindow = new Map();
 const prevActiveTabByWindow = new Map();
 const groupByTab = new Map();
 const attachedGroupByTab = new Map();
 let lastSessionGroup = AGENT_GROUP_TITLE;
+
+function assertAllowedNavUrl(raw) {
+  const u = String(raw == null ? '' : raw).trim();
+  if (!u) throw new Error('empty navigation URL');
+  if (/[\x00-\x1f\x7f]/.test(u)) {
+    throw new Error('blocked URL: contains control characters');
+  }
+  const low = u.toLowerCase();
+  if (low === 'about:blank' || low.startsWith('http://') || low.startsWith('https://') || low.startsWith('data:')) {
+    return u;
+  }
+  throw new Error('blocked URL scheme: only http://, https://, data:, and about:blank are allowed');
+}
+
+function serializeTabOp(tabId, fn) {
+  const prev = tabOpChain.get(tabId) || Promise.resolve();
+  const next = prev.then(fn, fn);
+  const cleanup = () => {
+    if (tabOpChain.get(tabId) === next) tabOpChain.delete(tabId);
+  };
+  next.then(cleanup, cleanup);
+  return next;
+}
+
+function emitDetached(sessionId) {
+  if (!port || !sessionId) return;
+  try {
+    port.postMessage({
+      cdp_event: { method: 'Target.detachedFromTarget', params: { sessionId } },
+    });
+  } catch (e) {}
+}
+
+function parseTabSession(sid) {
+  if (typeof sid !== 'string' || !sid.startsWith('tab:')) return null;
+  const parts = sid.split(':');
+  const tabId = Number(parts[1]);
+  if (!Number.isFinite(tabId)) return null;
+  return { tabId, sid };
+}
 
 function normalizeGroupTitle(groupTitle) {
   const s = groupTitle == null ? '' : String(groupTitle).trim();
@@ -128,10 +170,10 @@ function clearOverlay(tabId) {
 }
 
 function detachAllDebuggers() {
-  const tabs = Array.from(attachedTabs);
+  const entries = Array.from(attachedTabs.entries());
   attachedTabs.clear();
   childSessionToTab.clear();
-  for (const tabId of tabs) {
+  for (const [tabId] of entries) {
     clearOverlay(tabId);
     chrome.debugger.detach({ tabId }).catch(() => {});
   }
@@ -140,14 +182,16 @@ function detachAllDebuggers() {
 if (chrome.debugger) {
   chrome.debugger.onEvent.addListener((source, method, params) => {
     if (!port) return;
-    if (source.tabId != null && !attachedTabs.has(source.tabId)) return;
+    const tabSid = source.tabId != null ? attachedTabs.get(source.tabId) : null;
+    if (source.tabId != null && !tabSid) return;
     const p = params || {};
     if (method === 'Target.attachedToTarget' && p.sessionId && source.tabId != null) {
       childSessionToTab.set(p.sessionId, source.tabId);
     } else if (method === 'Target.detachedFromTarget' && p.sessionId) {
       childSessionToTab.delete(p.sessionId);
     }
-    const sessionId = source.sessionId ? source.sessionId : 'tab:' + source.tabId;
+    const sessionId = source.sessionId ? source.sessionId : tabSid;
+    if (!sessionId) return;
     try {
       port.postMessage({ cdp_event: { method, params: p, sessionId } });
     } catch (e) {}
@@ -155,16 +199,13 @@ if (chrome.debugger) {
 
   chrome.debugger.onDetach.addListener((source) => {
     const tabId = source.tabId;
-    if (tabId == null || !attachedTabs.has(tabId)) return;
+    if (tabId == null) return;
+    const sid = attachedTabs.get(tabId);
+    if (!sid) return;
     attachedTabs.delete(tabId);
     dropChildSessionsFor(tabId);
     clearOverlay(tabId);
-    if (!port) return;
-    try {
-      port.postMessage({
-        cdp_event: { method: 'Target.detachedFromTarget', params: { sessionId: 'tab:' + tabId } },
-      });
-    } catch (e) {}
+    emitDetached(sid);
   });
 }
 
@@ -206,43 +247,89 @@ function tabNet(tabId) {
   return list;
 }
 
-chrome.webRequest.onBeforeRequest.addListener(
-  (d) => {
-    if (d.tabId < 0) return;
-    const list = tabNet(d.tabId);
-    list.push({
-      n: ++netSeq,
-      requestId: d.requestId,
-      method: d.method || 'GET',
-      url: d.url || '',
-      kind: d.type || 'other',
-      status: 0,
-      failed: null,
-    });
-    if (list.length > NET_KEEP) list.splice(0, list.length - NET_KEEP);
-  },
-  { urls: ['<all_urls>'] }
-);
+// Only attach global webRequest listeners when chrome.debugger is unavailable (legacy BridgeDriver fallback).
+if (!chrome.debugger && chrome.webRequest) {
+  chrome.webRequest.onBeforeRequest.addListener(
+    (d) => {
+      if (d.tabId < 0) return;
+      const list = tabNet(d.tabId);
+      list.push({
+        n: ++netSeq,
+        requestId: d.requestId,
+        method: d.method || 'GET',
+        url: d.url || '',
+        kind: d.type || 'other',
+        status: 0,
+        failed: null,
+      });
+      if (list.length > NET_KEEP) list.splice(0, list.length - NET_KEEP);
+    },
+    { urls: ['<all_urls>'] }
+  );
 
-chrome.webRequest.onCompleted.addListener(
-  (d) => {
-    const list = netByTab.get(d.tabId);
-    if (!list) return;
-    const e = list.findLast((x) => x.requestId === d.requestId);
-    if (e) e.status = d.statusCode || 200;
-  },
-  { urls: ['<all_urls>'] }
-);
+  chrome.webRequest.onCompleted.addListener(
+    (d) => {
+      const list = netByTab.get(d.tabId);
+      if (!list) return;
+      const e = list.findLast((x) => x.requestId === d.requestId);
+      if (e) e.status = d.statusCode || 200;
+    },
+    { urls: ['<all_urls>'] }
+  );
 
-chrome.webRequest.onErrorOccurred.addListener(
-  (d) => {
-    const list = netByTab.get(d.tabId);
-    if (!list) return;
-    const e = list.findLast((x) => x.requestId === d.requestId);
-    if (e) e.failed = d.error || 'failed';
-  },
-  { urls: ['<all_urls>'] }
-);
+  chrome.webRequest.onErrorOccurred.addListener(
+    (d) => {
+      const list = netByTab.get(d.tabId);
+      if (!list) return;
+      const e = list.findLast((x) => x.requestId === d.requestId);
+      if (e) e.failed = d.error || 'failed';
+    },
+    { urls: ['<all_urls>'] }
+  );
+}
+
+if (chrome.downloads) {
+  chrome.downloads.onCreated.addListener((item) => {
+    if (!port || !item || item.id == null) return;
+    const filename = item.filename ? item.filename.split(/[\\/]/).pop() : '';
+    try {
+      port.postMessage({
+        cdp_event: {
+          method: 'Browser.downloadWillBegin',
+          params: {
+            guid: 'dl-' + item.id,
+            url: item.finalUrl || item.url || '',
+            suggestedFilename: filename || '',
+          },
+        },
+      });
+    } catch (e) {}
+  });
+
+  chrome.downloads.onChanged.addListener((delta) => {
+    if (!port || !delta || delta.id == null) return;
+    const guid = 'dl-' + delta.id;
+    const emit = (item) => {
+      if (!port) return;
+      const rawState = (delta.state && delta.state.current) || (item && item.state) || 'in_progress';
+      const state = rawState === 'complete' ? 'completed' : rawState === 'interrupted' ? 'canceled' : 'inProgress';
+      const filePath = (delta.filename && delta.filename.current) || (item && item.filename) || '';
+      const receivedBytes = (item && typeof item.bytesReceived === 'number') ? item.bytesReceived : 0;
+      const totalBytes = (item && typeof item.totalBytes === 'number' && item.totalBytes > 0) ? item.totalBytes : 0;
+      try {
+        port.postMessage({
+          cdp_event: {
+            method: 'Browser.downloadProgress',
+            params: { guid, state, receivedBytes, totalBytes, filePath },
+          },
+        });
+      } catch (e) {}
+    };
+    if (delta.state || delta.filename) {
+      chrome.downloads.search({ id: delta.id }).then((items) => emit(items && items[0])).catch(() => emit(null));
+    }
+  });
+}
 
 chrome.tabs.onCreated.addListener(async (tab) => {
   if (!tab || tab.id == null || tab.openerTabId == null) return;
@@ -273,12 +360,14 @@ chrome.tabs.onCreated.addListener(async (tab) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  const sid = attachedTabs.get(tabId);
   attachedTabs.delete(tabId);
   dropChildSessionsFor(tabId);
   unmarkOpened(tabId);
   netByTab.delete(tabId);
   groupByTab.delete(tabId);
   attachedGroupByTab.delete(tabId);
+  if (sid) emitDetached(sid);
 });
 
 function connect() {
@@ -299,7 +388,7 @@ function connect() {
   });
   try {
     port.postMessage({
-      hello: { version: '0.3.4', browser: navigator.userAgent, cdp: !!chrome.debugger },
+      hello: { version: '0.3.6', browser: navigator.userAgent, cdp: !!chrome.debugger },
     });
   } catch (e) {}
 }
@@ -320,14 +409,59 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 async function handleCdp(method, params, sessionId) {
   if (sessionId) {
     let target;
+    let tabIdForCheck = null;
     if (sessionId.startsWith('tab:')) {
-      const tabId = Number(sessionId.slice(4));
-      if (!Number.isFinite(tabId)) throw new Error('the tab was closed');
-      target = { tabId };
+      const parsed = parseTabSession(sessionId);
+      if (!parsed || attachedTabs.get(parsed.tabId) !== parsed.sid) throw new Error('the tab was closed');
+      target = { tabId: parsed.tabId };
+      tabIdForCheck = parsed.tabId;
     } else {
       const tabId = childSessionToTab.get(sessionId);
-      if (tabId == null) throw new Error('the tab was closed');
+      if (tabId == null || !attachedTabs.has(tabId)) throw new Error('the tab was closed');
       target = { tabId, sessionId };
+      tabIdForCheck = tabId;
+    }
+    if (method === 'Cua.mouseBatch') {
+      const events = Array.isArray(params && params.events) ? params.events : [];
+      const hasDiscreteAfter = new Array(events.length).fill(false);
+      let seenDiscrete = false;
+      for (let i = events.length - 1; i >= 0; i--) {
+        hasDiscreteAfter[i] = seenDiscrete;
+        if (events[i] && events[i].type !== 'mouseMoved') seenDiscrete = true;
+      }
+      const pending = [];
+      for (let i = 0; i < events.length; i++) {
+        const ev = events[i];
+        if (tabIdForCheck != null && !attachedTabs.has(tabIdForCheck)) {
+          throw new Error('the tab was closed');
+        }
+        const delayMs = typeof ev.delayMs === 'number' ? ev.delayMs : 0;
+        const cmd = {
+          type: ev.type,
+          x: ev.x,
+          y: ev.y,
+          button: ev.button,
+          buttons: ev.buttons,
+          clickCount: ev.clickCount,
+        };
+        if (typeof ev.modifiers === 'number' && ev.modifiers !== 0) {
+          cmd.modifiers = ev.modifiers;
+        }
+        // On inactive background tabs, Chrome aligns mouseMoved ACKs to the 1 Hz BeginMainFrame
+        // throttle (1000ms per awaited move). Pipeline mouseMoved ahead of discrete mousePressed /
+        // mouseReleased so Blink flushes the move queue immediately without 5-9s stalls.
+        if (ev.type === 'mouseMoved' && hasDiscreteAfter[i]) {
+          const p = chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', cmd);
+          p.catch(() => {});
+          pending.push(p);
+        } else {
+          await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', cmd);
+        }
+        if (delayMs > 0) {
+          await new Promise((r) => setTimeout(r, Math.min(delayMs, 250)));
+        }
+      }
+      return {};
     }
     const res = await chrome.debugger.sendCommand(target, method, params);
     return res ?? {};
@@ -370,7 +504,7 @@ async function handleCdp(method, params, sessionId) {
     }
 
     case 'Target.createTarget': {
-      const url = params.url || 'about:blank';
+      const url = assertAllowedNavUrl(params.url || 'about:blank');
       const groupTitle = normalizeGroupTitle(params.cuaGroup);
       let tab = null;
       if (params.newWindow) {
@@ -422,44 +556,54 @@ async function handleCdp(method, params, sessionId) {
       if (!set.has(tabId)) {
         throw new Error('this is one of your own tabs; cua-mcp closes only the tabs it opened');
       }
+      const sid = attachedTabs.get(tabId);
       attachedTabs.delete(tabId);
       dropChildSessionsFor(tabId);
       // Remove the tab directly instead of blocking on chrome.debugger.detach against a busy SPA
       // renderer; Chrome automatically detaches the debugger when the tab closes.
       await chrome.tabs.remove(tabId).catch(() => {});
       await unmarkOpened(tabId);
+      if (sid) emitDetached(sid);
       return { success: true };
     }
 
     case 'Target.attachToTarget': {
       const tabId = Number(params.targetId);
       if (!Number.isFinite(tabId)) throw new Error('No target with given id');
-      try {
-        await chrome.tabs.get(tabId);
-      } catch (e) {
-        throw new Error('No target with given id');
-      }
-      if (!attachedTabs.has(tabId)) {
+      return await serializeTabOp(tabId, async () => {
         try {
-          await chrome.debugger.attach({ tabId }, '1.3');
+          await chrome.tabs.get(tabId);
         } catch (e) {
-          const msg = String(e && e.message ? e.message : e);
-          if (!msg.includes('Another debugger is already attached')) throw e;
+          throw new Error('No target with given id');
         }
-        attachedTabs.add(tabId);
-      }
-      return { sessionId: 'tab:' + tabId };
+        let sid = attachedTabs.get(tabId);
+        if (!sid) {
+          try {
+            await chrome.debugger.attach({ tabId }, '1.3');
+          } catch (e) {
+            const msg = String(e && e.message ? e.message : e);
+            if (!msg.includes('Another debugger is already attached')) throw e;
+          }
+          sid = 'tab:' + tabId + ':' + (++attachSeq);
+          attachedTabs.set(tabId, sid);
+        }
+        return { sessionId: sid };
+      });
     }
 
     case 'Target.detachFromTarget': {
-      const s = String(params.sessionId || '');
-      if (s.startsWith('tab:')) {
-        const tabId = Number(s.slice(4));
-        if (Number.isFinite(tabId)) {
-          attachedTabs.delete(tabId);
-          dropChildSessionsFor(tabId);
-          await chrome.debugger.detach({ tabId }).catch(() => {});
-        }
+      const parsed = parseTabSession(String(params.sessionId || ''));
+      if (parsed) {
+        return await serializeTabOp(parsed.tabId, async () => {
+          if (attachedTabs.get(parsed.tabId) === parsed.sid) {
+            attachedTabs.delete(parsed.tabId);
+            dropChildSessionsFor(parsed.tabId);
+            clearOverlay(parsed.tabId);
+            await chrome.debugger.detach({ tabId: parsed.tabId }).catch(() => {});
+          }
+          emitDetached(parsed.sid);
+          return {};
+        });
       }
       return {};
     }
@@ -478,6 +622,10 @@ async function handleCdp(method, params, sessionId) {
           windowState: win.state || 'normal',
         },
       };
+    }
+
+    case 'Browser.setDownloadBehavior': {
+      return {};
     }
 
     case 'Browser.setWindowBounds': {
@@ -502,6 +650,10 @@ async function handleCdp(method, params, sessionId) {
 
 async function handleMessage(msg) {
   if (!msg) return;
+  if (msg.m === 'master_disconnected') {
+    detachAllDebuggers();
+    return;
+  }
   if (msg.cdp) {
     const c = msg.cdp;
     const sendReply = (body) => {
@@ -624,15 +776,16 @@ async function dispatch(m, p) {
     }
 
     case 'open_url': {
+      const url = assertAllowedNavUrl(p.url);
       const groupTitle = normalizeGroupTitle(p.group);
       const targetWin = await pickAgentWindow(groupTitle);
-      const createOpts = targetWin && targetWin.id != null ? { url: p.url, active: false, windowId: targetWin.id } : { url: p.url, active: false };
+      const createOpts = targetWin && targetWin.id != null ? { url, active: false, windowId: targetWin.id } : { url, active: false };
       const tab = await chrome.tabs.create(createOpts);
       await markOpened(tab.id);
       await groupAgentTab(tab, groupTitle);
       await waitTabComplete(tab.id, 15000, false);
       const cur = await chrome.tabs.get(tab.id);
-      return { handle: String(cur.id), title: cur.title || '', app: cur.url || p.url };
+      return { handle: String(cur.id), title: cur.title || '', app: cur.url || url };
     }
 
     case 'set_tab_group': {
@@ -666,11 +819,12 @@ async function dispatch(m, p) {
       const tabId = Number(p.h);
       const raw = String(p.url || '').trim();
       const cmd = raw.toLowerCase();
+      const targetUrl = cmd === 'back' || cmd === 'forward' || cmd === 'reload' ? null : assertAllowedNavUrl(raw);
       const waiter = waitTabComplete(tabId, 15000, true);
       if (cmd === 'back') await chrome.tabs.goBack(tabId);
       else if (cmd === 'forward') await chrome.tabs.goForward(tabId);
       else if (cmd === 'reload') await chrome.tabs.reload(tabId);
-      else await chrome.tabs.update(tabId, { url: raw });
+      else await chrome.tabs.update(tabId, { url: targetUrl });
       await waiter;
       return true;
     }
@@ -712,17 +866,27 @@ async function dispatch(m, p) {
 
     case 'net_fetch': {
       const tabId = Number(p.h);
+      if (p.headers != null && (typeof p.headers !== 'object' || Array.isArray(p.headers))) {
+        throw new Error('headers must be a JSON object');
+      }
       await ensureAgent(tabId);
       const res = await chrome.scripting.executeScript({
         target: { tabId },
         world: 'ISOLATED',
         func: async (url, method, headers, body) => {
           try {
-            const init = { method, headers: headers || {}, credentials: 'include' };
+            const init = { method, headers: headers || {}, credentials: 'include', redirect: 'manual' };
             if (body && method !== 'GET' && method !== 'HEAD') init.body = body;
             const r = await fetch(url, init);
+            if (r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400)) {
+              const loc = r.headers.get('location') || '';
+              return { __cua_err: 'fetch redirected' + (loc ? ' to ' + loc : '') + ' (redirect following is disabled to enforce net_allowlist)' };
+            }
+            if (r.type === 'opaque' || !r.url) {
+              return { __cua_err: 'fetch returned an opaque or URL-less response' };
+            }
             const t = await r.text();
-            return { status: r.status, url: r.url || url, type: r.headers.get('content-type') || '', body: t.slice(0, 20000), len: t.length };
+            return { status: r.status, url: r.url, type: r.headers.get('content-type') || '', body: t.slice(0, 20000), len: t.length };
           } catch (e) {
             return { __cua_err: String(e && e.message ? e.message : e) };
           }

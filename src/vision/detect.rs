@@ -9,6 +9,9 @@
 //! set the input size, the normalization, the score function and the threshold.
 
 use std::io::{BufRead, BufReader, Read, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -42,6 +45,10 @@ pub struct Spec {
     pub letterbox: bool,
     /// Optional human-readable class names indexed by `class_id`.
     pub labels: Vec<String>,
+    /// Execution device preference: "auto" (GPU on Windows unless game/fullscreen), "cpu" (0 VRAM), or "gpu".
+    pub device: String,
+    /// YOLO feature-map strides (default `[8, 16, 32]`; P2-P4 small-icon heads use `[4, 8, 16]`).
+    pub strides: Vec<u32>,
 }
 
 impl Default for Spec {
@@ -58,7 +65,19 @@ impl Default for Spec {
             threshold: 0.35,
             letterbox: false,
             labels: Vec::new(),
+            device: "auto".into(),
+            strides: Vec::new(),
         }
+    }
+}
+
+impl Spec {
+    pub fn effective_strides(&self) -> &[u32] {
+        if self.strides.is_empty() { &[8, 16, 32] } else { &self.strides }
+    }
+
+    pub fn max_stride(&self) -> u32 {
+        self.effective_strides().iter().copied().max().unwrap_or(STRIDE).max(1)
     }
 }
 
@@ -187,7 +206,69 @@ pub fn rect_letterbox_dims(rw: u32, rh: u32, max_w: u32, max_h: u32, stride: u32
 /// The input width and height to feed for an `fw`x`fh` frame: a canvas shaped like the frame when
 /// the model letterboxes and leaves height and width open, else the fixed `size` ([w, h]).
 pub fn model_input(fw: u32, fh: u32, size: [u32; 2], dynamic_hw: bool, letterbox: bool) -> (u32, u32) {
-    if dynamic_hw && letterbox { rect_letterbox_dims(fw, fh, size[0], size[1], STRIDE) } else { (size[0], size[1]) }
+    model_input_with_stride(fw, fh, size, dynamic_hw, letterbox, STRIDE)
+}
+
+pub fn model_input_with_stride(fw: u32, fh: u32, size: [u32; 2], dynamic_hw: bool, letterbox: bool, stride: u32) -> (u32, u32) {
+    if dynamic_hw && letterbox { rect_letterbox_dims(fw, fh, size[0], size[1], stride) } else { (size[0], size[1]) }
+}
+
+/// Split very large high-DPI / 4K / 5K frames (`> 2x` model width or `> 1.5x` height) into at most
+/// 6 overlapping tiles (10% overlap) so tiny 16-24 px toolbar icons never collapse below a stride cell.
+/// Normal windows and standard browser viewports (`<= 1280x960` for a 640-max model) stay single-pass.
+pub fn tile_regions(fw: u32, fh: u32, size: [u32; 2], dynamic_hw: bool, letterbox: bool) -> Vec<Region> {
+    let full = Region { x: 0, y: 0, w: fw, h: fh };
+    if !dynamic_hw || !letterbox || fw == 0 || fh == 0 {
+        return vec![full];
+    }
+    let max_tw = size[0].saturating_mul(2).max(1280);
+    let max_th = (size[1].saturating_mul(3) / 2).max(960);
+    if fw <= max_tw && fh <= max_th {
+        return vec![full];
+    }
+    let mut cols = fw.div_ceil(max_tw).max(1);
+    let mut rows = fh.div_ceil(max_th).max(1);
+    if cols.saturating_mul(rows) > 6 {
+        if cols > rows {
+            cols = 3;
+            rows = 2;
+        } else {
+            cols = 2;
+            rows = 3;
+        }
+    }
+    let step_x = fw as f64 / cols as f64;
+    let step_y = fh as f64 / rows as f64;
+    let ov_x = (step_x * 0.10).round() as u32;
+    let ov_y = (step_y * 0.10).round() as u32;
+    let mut tiles = Vec::with_capacity((cols * rows) as usize);
+    for ry in 0..rows {
+        let y0 = ((ry as f64 * step_y).floor() as u32).saturating_sub(if ry > 0 { ov_y } else { 0 });
+        let y1 = ((((ry + 1) as f64 * step_y).round() as u32) + if ry + 1 < rows { ov_y } else { 0 }).min(fh);
+        for cx in 0..cols {
+            let x0 = ((cx as f64 * step_x).floor() as u32).saturating_sub(if cx > 0 { ov_x } else { 0 });
+            let x1 = ((((cx + 1) as f64 * step_x).round() as u32) + if cx + 1 < cols { ov_x } else { 0 }).min(fw);
+            if x1 > x0 && y1 > y0 {
+                tiles.push(Region { x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+            }
+        }
+    }
+    if tiles.is_empty() { vec![full] } else { tiles }
+}
+
+/// Merge detections from overlapping tiles via score-sorted NMS.
+pub fn merge_tile_detections(mut all: Vec<Detection>, limit: usize) -> Vec<Detection> {
+    all.sort_by(|a, b| b.score.total_cmp(&a.score));
+    let mut kept: Vec<Detection> = Vec::with_capacity(all.len().min(limit));
+    for d in all {
+        if kept.len() >= limit {
+            break;
+        }
+        if kept.iter().all(|k| iou(k, &d) < YOLO_NMS_IOU) {
+            kept.push(d);
+        }
+    }
+    kept
 }
 
 /// Boxes this much alike are one element found twice.
@@ -263,9 +344,9 @@ pub fn decode(logits: &[f32], boxes: &[f32], r: Region, spec: &Spec) -> Vec<Dete
 
 /// Decode a single-tensor YOLO output (`[1, 4+C, N]` channel-first or `[1, N, 4+C]` anchor-first)
 /// into frame pixels of region `r` with NMS.
-/// Anchor count of a YOLOv8/11 head (strides 8, 16 and 32) on a `w`x`h` canvas.
-fn yolo_anchors(w: u32, h: u32) -> usize {
-    [8u32, 16, 32].iter().map(|s| (w.div_ceil(*s) * h.div_ceil(*s)) as usize).sum()
+/// Anchor count of a YOLO head with the given `strides` on a `w`x`h` canvas.
+fn yolo_anchors(w: u32, h: u32, strides: &[u32]) -> usize {
+    strides.iter().filter(|&&s| s > 0).map(|s| (w.div_ceil(*s) * h.div_ceil(*s)) as usize).sum()
 }
 
 pub fn decode_yolo(
@@ -287,7 +368,7 @@ pub fn decode_yolo(
     // YOLO11/v8 standard export is [1, 4+C, N] where d1 << d2 (e.g. [1, 5, 33600] or [1, 84, 8400]).
     // When only one dimension is >= 5 (e.g. tiny synthetic [1, 5, 3]), that dimension is channels.
     // A small rectangular canvas can have fewer anchors than channels: its anchor count settles it.
-    let anchors = yolo_anchors(in_w, in_h);
+    let anchors = yolo_anchors(in_w, in_h, spec.effective_strides());
     let channel_first = if d2 == anchors {
         true
     } else if d1 == anchors {
@@ -420,10 +501,11 @@ pub fn read_frame(r: &mut impl Read) -> std::io::Result<Option<Frame>> {
     }
     let width = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
     let height = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-    let len = width as usize * height as usize * 4;
-    if width == 0 || height == 0 || len > MAX_FRAME_BYTES {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("a {width}x{height} frame")));
-    }
+    let len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&n| width > 0 && height > 0 && n <= MAX_FRAME_BYTES)
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("a {width}x{height} frame")))?;
     let mut bgra = vec![0u8; len];
     r.read_exact(&mut bgra)?;
     Ok(Some(Frame { width, height, bgra }))
@@ -461,13 +543,13 @@ pub fn crop(f: &Frame, r: Region) -> Frame {
 // ---------- the caller's side ----------
 
 /// The helper stays loaded this long without a request; CUA_DETECT_IDLE (seconds) changes it.
-const IDLE: Duration = Duration::from_secs(60);
+const IDLE: Duration = Duration::from_secs(20);
 
 fn idle() -> Duration {
     std::env::var("CUA_DETECT_IDLE").ok().and_then(|v| v.parse().ok()).map_or(IDLE, Duration::from_secs)
 }
 /// A helper this close to its own idle exit is replaced rather than asked.
-const IDLE_MARGIN: Duration = Duration::from_secs(5);
+const IDLE_MARGIN: Duration = Duration::from_secs(3);
 /// The first request loads the model and compiles its GPU kernels.
 const FIRST_REPLY_MAX: Duration = Duration::from_secs(90);
 const REPLY_MAX: Duration = Duration::from_secs(30);
@@ -478,7 +560,15 @@ pub fn model_path() -> PathBuf {
 
 pub fn model_installed() -> bool {
     let p = crate::config::data_dir_path().join("models").join("ui-detector.onnx");
-    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0)
+    let has_file = std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.len() > 0);
+    #[cfg(unix)]
+    {
+        has_file && ort::runtime_available()
+    }
+    #[cfg(windows)]
+    {
+        has_file
+    }
 }
 
 fn spec_path() -> PathBuf {
@@ -492,6 +582,13 @@ pub fn not_installed() -> String {
     )
 }
 
+trait DetectHelper {
+    fn usable(&mut self, device: Device) -> bool;
+    /// Send a frame and read one JSON reply line.
+    /// `Err((message, retryable))`: `retryable` is true when the helper exited or broke the pipe.
+    fn ask_raw(&mut self, part: &Frame) -> Result<String, (String, bool)>;
+}
+
 struct Helper {
     child: Child,
     stdin: ChildStdin,
@@ -501,37 +598,98 @@ struct Helper {
     answered: bool,
 }
 
-impl Helper {
-    fn stop(mut self) {
-        let _ = self.child.kill();
-        // Runs under HELPER, which every detect call needs: never wait on a process a GPU driver call holds.
-        if !super::capture::reaped_within(&mut self.child, Duration::from_secs(1)) {
-            crate::log!("detect helper pid {} still runs 1 s after its kill; left behind", self.child.id());
+fn reap_child(child: &mut Child, timeout: Duration) -> bool {
+    #[cfg(windows)]
+    {
+        super::capture::reaped_within(child, timeout)
+    }
+    #[cfg(unix)]
+    {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        matches!(child.try_wait(), Ok(Some(_)))
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            // Runs under HELPER, which every detect call needs: never wait on a process a GPU driver call holds.
+            if !reap_child(&mut self.child, Duration::from_secs(1)) {
+                crate::log!("detect helper pid {} still runs 1 s after its kill; left behind", self.child.id());
+            }
         }
     }
+}
 
+impl DetectHelper for Helper {
     fn usable(&mut self, device: Device) -> bool {
         self.device == device && self.last.elapsed() + IDLE_MARGIN < idle() && matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn ask_raw(&mut self, part: &Frame) -> Result<String, (String, bool)> {
+        let wait = if self.answered { REPLY_MAX } else { FIRST_REPLY_MAX };
+        if let Err(e) = write_frame(&mut self.stdin, part) {
+            return Err((format!("detector helper: {e}"), true));
+        }
+        match self.replies.recv_timeout(wait) {
+            Ok(line) => {
+                self.last = Instant::now();
+                self.answered = true;
+                Ok(line)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(("detector helper exited".into(), true)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err((format!("the detector did not answer in {} s", wait.as_secs()), false)),
+        }
     }
 }
 
 static HELPER: Mutex<Option<Helper>> = Mutex::new(None);
 
 fn spawn(device: Device) -> Result<Helper, String> {
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("cua-mcp.exe");
-    let mut child = Command::new(&exe)
-        .args(["onnx-detect", if device == Device::Gpu { "gpu" } else { "cpu" }])
-        .creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS)
+    let dev_arg = if device == Device::Gpu { "gpu" } else { "cpu" };
+    #[cfg(windows)]
+    let (exe, mut cmd) = {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("cua-mcp.exe");
+        let mut c = Command::new(&exe);
+        c.args(["onnx-detect", dev_arg]).creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+        (exe, c)
+    };
+    #[cfg(unix)]
+    let (exe, mut cmd) = {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let mut c = Command::new(&exe);
+        c.args(["onnx-detect", dev_arg]);
+        unsafe {
+            c.pre_exec(|| {
+                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 5);
+                Ok(())
+            });
+        }
+        (exe, c)
+    };
+    let mut child = cmd
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("detector helper {}: {e}", exe.display()))?;
-    let stdin = child.stdin.take().ok_or("detector helper: no stdin")?;
-    let stdout = child.stdout.take().ok_or("detector helper: no stdout")?;
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        let _ = reap_child(&mut child, Duration::from_secs(1));
+        return Err("detector helper: no pipes".into());
+    };
     let (tx, replies) = channel();
+    // Construct Helper before spawning the reader thread so a thread-spawn failure kills/reaps `child` via Drop.
+    let helper = Helper { child, stdin, replies, device, last: Instant::now(), answered: false };
     std::thread::Builder::new()
         .name("detector-replies".into())
         .spawn(move || {
@@ -543,20 +701,81 @@ fn spawn(device: Device) -> Result<Helper, String> {
             }
         })
         .map_err(|e| e.to_string())?;
-    Ok(Helper { child, stdin, replies, device, last: Instant::now(), answered: false })
+    Ok(helper)
 }
 
+fn detect_with_retry<H: DetectHelper>(
+    slot: &mut Option<H>,
+    mut spawn_fn: impl FnMut(Device) -> Result<H, String>,
+    device: Device,
+    part: &Frame,
+    r: Region,
+) -> Result<Reply, String> {
+    for attempt in 0..2 {
+        let reused = slot.as_mut().is_some_and(|h| h.usable(device));
+        let mut helper = match slot.take() {
+            Some(h) if reused => h,
+            old => {
+                drop(old);
+                spawn_fn(device)?
+            }
+        };
+        match helper.ask_raw(part) {
+            Ok(line) => {
+                let mut reply: Reply = match serde_json::from_str(&line) {
+                    Ok(rep) => rep,
+                    Err(e) => {
+                        drop(helper);
+                        return Err(format!("detector helper: {e}"));
+                    }
+                };
+                if let Some(e) = reply.error.take() {
+                    drop(helper);
+                    return Err(e);
+                }
+                for d in &mut reply.found {
+                    d.x += r.x as f32;
+                    d.y += r.y as f32;
+                }
+                *slot = Some(helper);
+                return Ok(reply);
+            }
+            Err((e, retryable)) => {
+                drop(helper);
+                if reused && retryable && attempt == 0 {
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+    Err("detector helper exited".into())
+}
+
+#[cfg(windows)]
 fn game_running(games: &[String]) -> bool {
     !games.is_empty() && crate::win::running_processes().iter().any(|(_, n)| games.iter().any(|g| g.eq_ignore_ascii_case(n)))
 }
 
+#[cfg(windows)]
 fn quns() -> i32 {
     unsafe { windows::Win32::UI::Shell::SHQueryUserNotificationState() }.map_or(5, |q| q.0)
 }
 
-/// Where the detector runs now.
+/// Where the detector runs now (respects `device` in `ui-detector.json`).
 pub fn device_now(games: &[String]) -> Device {
-    pick_device(game_running(games), quns())
+    if load_spec().is_ok_and(|s| s.device.eq_ignore_ascii_case("cpu")) {
+        return Device::Cpu;
+    }
+    #[cfg(windows)]
+    {
+        pick_device(game_running(games), quns())
+    }
+    #[cfg(unix)]
+    {
+        let _ = games;
+        Device::Cpu
+    }
 }
 
 /// UI elements in region `r` of the frame, in frame pixels. `games`: processes that keep the
@@ -567,51 +786,94 @@ pub fn detect(f: &Frame, r: Region, games: &[String]) -> Result<Reply, String> {
     }
     let device = device_now(games);
     let part = crop(f, r);
-    let mut g = HELPER.lock().unwrap();
-    if !g.as_mut().is_some_and(|h| h.usable(device)) {
-        if let Some(old) = g.take() {
-            old.stop();
-        }
-        *g = Some(spawn(device)?);
-    }
-    let answer = {
-        let h = g.as_mut().expect("a helper was just started");
-        let wait = if h.answered { REPLY_MAX } else { FIRST_REPLY_MAX };
-        let line = write_frame(&mut h.stdin, &part)
-            .map_err(|e| format!("detector helper: {e}"))
-            .and_then(|_| h.replies.recv_timeout(wait).map_err(|_| format!("the detector did not answer in {} s", wait.as_secs())));
-        if line.is_ok() {
-            h.last = Instant::now();
-            h.answered = true;
-        }
-        line
-    };
-    let line = match answer {
-        Ok(l) => l,
-        Err(e) => {
-            if let Some(old) = g.take() {
-                old.stop();
-            }
-            return Err(e);
-        }
-    };
-    let mut reply: Reply = serde_json::from_str(&line).map_err(|e| format!("detector helper: {e}"))?;
-    if let Some(e) = reply.error.take() {
-        return Err(e);
-    }
-    for d in &mut reply.found {
-        d.x += r.x as f32;
-        d.y += r.y as f32;
-    }
-    Ok(reply)
+    let mut g = HELPER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    detect_with_retry(&mut *g, spawn, device, &part, r)
 }
 
 // ---------- the helper ----------
 
+enum LoadedNet {
+    Ort(Box<ort::Net>),
+    #[cfg(windows)]
+    WinMl(Box<winml::Net>),
+}
+
+impl LoadedNet {
+    fn load(path: &std::path::Path, spec: Spec, device: Device) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            // Prefer modern native onnxruntime.dll on CPU (fast AVX2/VNNI INT8, 0 B VRAM);
+            // fall back cleanly to Windows ML when onnxruntime.dll is not installed or GPU is requested.
+            if device == Device::Cpu && ort::runtime_available() {
+                match ort::Net::load(path, spec.clone(), Device::Cpu) {
+                    Ok(n) => return Ok(Self::Ort(Box::new(n))),
+                    Err(e) => crate::log!("detector: native onnxruntime.dll failed ({e}); falling back to Windows ML"),
+                }
+            }
+            winml::Net::load(path, spec, device).map(|n| Self::WinMl(Box::new(n)))
+        }
+        #[cfg(unix)]
+        {
+            ort::Net::load(path, spec, device).map(|n| Self::Ort(Box::new(n)))
+        }
+    }
+
+    fn device(&self) -> &'static str {
+        match self {
+            Self::Ort(n) => n.device(),
+            #[cfg(windows)]
+            Self::WinMl(n) => n.device(),
+        }
+    }
+
+    fn detect(&self, f: &Frame) -> Result<Vec<Detection>, String> {
+        match self {
+            Self::Ort(n) => n.detect(f),
+            #[cfg(windows)]
+            Self::WinMl(n) => n.detect(f),
+        }
+    }
+}
+
+fn run_detect_frame(net: &mut Option<LoadedNet>, active_device: &mut Device, frame: &Frame) -> Reply {
+    let loaded = match net {
+        Some(n) => n,
+        None => match load_spec().and_then(|spec| LoadedNet::load(&model_path(), spec, *active_device)) {
+            Ok(n) => net.insert(n),
+            Err(e) => return Reply { error: Some(e), ..Reply::default() },
+        },
+    };
+    let t0 = Instant::now();
+    match loaded.detect(frame) {
+        Ok(found) => Reply { found, error: None, device: loaded.device().into(), ms: t0.elapsed().as_secs_f64() * 1000.0 },
+        Err(e) => {
+            let was_gpu = loaded.device() == "gpu";
+            *net = None;
+            if !was_gpu {
+                return Reply { error: Some(e), ..Reply::default() };
+            }
+            crate::log!("detector: GPU inference failed ({e}); retrying on CPU");
+            *active_device = Device::Cpu;
+            let cpu = match load_spec().and_then(|spec| LoadedNet::load(&model_path(), spec, Device::Cpu)) {
+                Ok(n) => net.insert(n),
+                Err(cpu_err) => return Reply { error: Some(format!("{e}; CPU fallback failed: {cpu_err}")), ..Reply::default() },
+            };
+            let t1 = Instant::now();
+            match cpu.detect(frame) {
+                Ok(found) => Reply { found, error: None, device: cpu.device().into(), ms: t1.elapsed().as_secs_f64() * 1000.0 },
+                Err(cpu_err) => {
+                    *net = None;
+                    Reply { error: Some(cpu_err), ..Reply::default() }
+                }
+            }
+        }
+    }
+}
+
 /// `onnx-detect gpu|cpu`: loads the model on the first frame, then answers each frame on stdin
 /// with one JSON line on stdout; exits at the end of stdin or after IDLE without a frame.
 pub fn serve(args: &[String]) -> i32 {
-    let device = if args.iter().any(|a| a == "cpu") { Device::Cpu } else { Device::Gpu };
+    let mut active_device = if args.iter().any(|a| a == "cpu") { Device::Cpu } else { Device::Gpu };
     let (tx, frames) = channel::<Frame>();
     let reader = std::thread::Builder::new().name("detector-requests".into()).spawn(move || {
         let mut stdin = std::io::stdin().lock();
@@ -624,20 +886,10 @@ pub fn serve(args: &[String]) -> i32 {
     if reader.is_err() {
         return 1;
     }
-    let mut net: Option<Result<winml::Net, String>> = None;
+    let mut net: Option<LoadedNet> = None;
     let mut out = std::io::stdout().lock();
     while let Ok(frame) = frames.recv_timeout(idle()) {
-        let net = net.get_or_insert_with(|| load_spec().and_then(|spec| winml::Net::load(&model_path(), spec, device)));
-        let reply = match net {
-            Ok(n) => {
-                let t0 = Instant::now();
-                match n.detect(&frame) {
-                    Ok(found) => Reply { found, error: None, device: n.device().into(), ms: t0.elapsed().as_secs_f64() * 1000.0 },
-                    Err(e) => Reply { error: Some(e), ..Reply::default() },
-                }
-            }
-            Err(e) => Reply { error: Some(e.clone()), ..Reply::default() },
-        };
+        let reply = run_detect_frame(&mut net, &mut active_device, &frame);
         let line = serde_json::to_string(&reply).unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}"));
         if writeln!(out, "{line}").and_then(|_| out.flush()).is_err() {
             break;
@@ -653,6 +905,10 @@ fn load_spec() -> Result<Spec, String> {
     }
 }
 
+#[path = "detect_ort.rs"]
+pub(crate) mod ort;
+
+#[cfg(windows)]
 mod winml {
     use windows::AI::MachineLearning::{
         ILearningModelFeatureDescriptor, LearningModel, LearningModelBinding, LearningModelDevice, LearningModelDeviceKind,
@@ -663,7 +919,10 @@ mod winml {
 
     use std::path::Path;
 
-    use super::{Detection, Device, Region, Spec, decode, decode_yolo, model_input, pick_outputs, preprocess, preprocess_letterbox};
+    use super::{
+        Detection, Device, Region, Spec, decode, decode_yolo, merge_tile_detections, model_input_with_stride, pick_outputs, preprocess,
+        preprocess_letterbox, tile_regions,
+    };
     use crate::engine::Frame;
 
     /// Sets the CPU threads of a session (windows.ai.machinelearning.native.h).
@@ -770,24 +1029,36 @@ mod winml {
         }
 
         pub fn detect(&self, f: &Frame) -> Result<Vec<Detection>, String> {
-            let all = Region { x: 0, y: 0, w: f.width, h: f.height };
-            let (w, h) = model_input(f.width, f.height, [self.width, self.height], self.dynamic_hw, self.spec.letterbox);
+            let tiles = tile_regions(f.width, f.height, [self.width, self.height], self.dynamic_hw, self.spec.letterbox);
+            if tiles.len() == 1 {
+                return self.detect_region(f, tiles[0]);
+            }
+            let mut merged = Vec::new();
+            for tile in tiles {
+                merged.extend(self.detect_region(f, tile)?);
+            }
+            Ok(merge_tile_detections(merged, 400))
+        }
+
+        fn detect_region(&self, f: &Frame, r: Region) -> Result<Vec<Detection>, String> {
+            let stride = self.spec.max_stride();
+            let (w, h) = model_input_with_stride(r.w, r.h, [self.width, self.height], self.dynamic_hw, self.spec.letterbox, stride);
             let (data, lb) = if self.spec.letterbox {
-                let (d, l) = preprocess_letterbox(f, all, w, h, self.spec.mean, self.spec.std);
+                let (d, l) = preprocess_letterbox(f, r, w, h, self.spec.mean, self.spec.std);
                 (d, Some(l))
             } else {
-                (preprocess(f, all, w, h, self.spec.mean, self.spec.std), None)
+                (preprocess(f, r, w, h, self.spec.mean, self.spec.std), None)
             };
             let shape = [1, 3, i64::from(h), i64::from(w)];
             match &self.head {
                 Head::Detr { logits, boxes } => {
                     let (l, b) = self.run_detr(&data, shape, logits, boxes).map_err(|e| format!("the detector failed: {e}"))?;
-                    Ok(decode(&l, &b, all, &self.spec))
+                    Ok(decode(&l, &b, r, &self.spec))
                 }
                 Head::Yolo { output } => {
                     // The output's anchors follow the input size; its shape comes back with it.
                     let (vals, dims) = self.run_yolo(&data, shape, output).map_err(|e| format!("the detector failed: {e}"))?;
-                    Ok(decode_yolo(&vals, &dims, all, w, h, lb, &self.spec))
+                    Ok(decode_yolo(&vals, &dims, r, w, h, lb, &self.spec))
                 }
             }
         }
@@ -958,6 +1229,62 @@ mod tests {
         assert_eq!(read_frame(&mut r).unwrap(), None);
         let bogus = [0u8, 0, 0, 0, 1, 0, 0, 0];
         assert!(read_frame(&mut std::io::Cursor::new(bogus)).is_err(), "a 0-wide frame");
+        let overflow = [0xffu8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert!(read_frame(&mut std::io::Cursor::new(overflow)).is_err(), "overflow dimensions");
+    }
+
+    #[test]
+    fn detect_helper_retries_idle_exit_and_discards_on_bad_json_or_error() {
+        struct FakeHelper {
+            fit: bool,
+            out: std::collections::VecDeque<Result<String, (String, bool)>>,
+        }
+        impl DetectHelper for FakeHelper {
+            fn usable(&mut self, _device: Device) -> bool {
+                self.fit
+            }
+            fn ask_raw(&mut self, _part: &Frame) -> Result<String, (String, bool)> {
+                self.out.pop_front().unwrap_or_else(|| Err(("detector helper exited".into(), true)))
+            }
+        }
+        let part = frame(2, 2, |_, _| [0, 0, 0, 255]);
+        let r = Region { x: 10, y: 20, w: 2, h: 2 };
+        let ok_line = serde_json::to_string(&Reply {
+            found: vec![Detection { x: 1.0, y: 2.0, w: 3.0, h: 4.0, score: 0.9, class_id: 0, label: None }],
+            error: None,
+            device: "cpu".into(),
+            ms: 1.0,
+        })
+        .unwrap();
+
+        // Reused helper exited on idle boundary -> retried once on a fresh helper and kept.
+        let mut slot = Some(FakeHelper { fit: true, out: vec![Err(("detector helper exited".into(), true))].into() });
+        let mut spawned = 0;
+        let rep = detect_with_retry(
+            &mut slot,
+            |_| {
+                spawned += 1;
+                Ok(FakeHelper { fit: true, out: vec![Ok(ok_line.clone())].into() })
+            },
+            Device::Cpu,
+            &part,
+            r,
+        )
+        .unwrap();
+        assert_eq!(spawned, 1);
+        assert!(slot.is_some());
+        assert_eq!((rep.found[0].x, rep.found[0].y), (11.0, 22.0));
+
+        // Corrupt JSON discards helper so next call cannot get an off-by-one reply.
+        let mut slot = Some(FakeHelper { fit: true, out: vec![Ok("{not-json".into())].into() });
+        assert!(detect_with_retry(&mut slot, |_| unreachable!(), Device::Cpu, &part, r).is_err());
+        assert!(slot.is_none());
+
+        // Helper error reply discards helper and returns the error.
+        let err_line = serde_json::to_string(&Reply { error: Some("directml failed".into()), ..Reply::default() }).unwrap();
+        let mut slot = Some(FakeHelper { fit: true, out: vec![Ok(err_line)].into() });
+        assert_eq!(detect_with_retry(&mut slot, |_| unreachable!(), Device::Cpu, &part, r).unwrap_err(), "directml failed");
+        assert!(slot.is_none());
     }
 
     #[test]
@@ -975,6 +1302,7 @@ mod tests {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join(name)
     }
 
+    #[cfg(windows)]
     #[test]
     fn windows_runs_a_detr_style_model_on_the_frame() {
         let spec = Spec { mean: [0.0; 3], std: [1.0; 3], threshold: 0.5, ..Spec::default() };
@@ -995,6 +1323,27 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_ort_runs_detr_models_when_runtime_installed() {
+        if !ort::runtime_available() {
+            return;
+        }
+        let spec = Spec { mean: [0.0; 3], std: [1.0; 3], threshold: 0.5, ..Spec::default() };
+        for model in ["tiny-detr.onnx", "tiny-detr-fp16.onnx"] {
+            let net = ort::Net::load(&tiny(model), spec.clone(), Device::Cpu).unwrap();
+            let red = frame(64, 32, |_, _| [0, 0, 255, 255]);
+            let found = net.detect(&red).unwrap();
+            assert_eq!(found.len(), 1, "{model}: {found:?}");
+            let d = &found[0];
+            assert!((d.score - sigmoid(5.0)).abs() < 2e-3 && d.class_id == 1, "{model}: {d:?}");
+            assert!((d.x - 12.8).abs() < 0.05 && (d.y - 12.8).abs() < 0.05, "{model}: {d:?}");
+            assert!((d.w - 6.4).abs() < 0.05 && (d.h - 6.4).abs() < 0.05, "{model}: {d:?}");
+            let black = frame(64, 32, |_, _| [0, 0, 0, 255]);
+            assert!(net.detect(&black).unwrap().is_empty(), "{model}: score follows pixels");
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn windows_ml_stays_loaded_when_the_thread_that_used_it_leaves_the_mta() {
         use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -1099,6 +1448,30 @@ mod tests {
         let at = |d: &Detection| [d.x, d.y, d.w, d.h].map(|v| v.round());
         assert_eq!(at(&got[0]), [432.0, 246.0, 96.0, 48.0], "{:?}", got[0]);
         assert_eq!(at(&got[1]), [192.0, 246.0, 96.0, 48.0], "{:?}", got[1]);
+    }
+
+    #[test]
+    fn tiling_covers_large_4k_frames_with_overlap_and_skips_normal_windows() {
+        // Normal window and 1280x900 browser tab stay single-pass.
+        assert_eq!(tile_regions(604, 281, [640, 640], true, true).len(), 1);
+        assert_eq!(tile_regions(1280, 900, [640, 640], true, true).len(), 1);
+        // Fixed-shape models never tile.
+        assert_eq!(tile_regions(3840, 2160, [1280, 1280], false, true).len(), 1);
+        // 4K 3840x2160 dynamic letterbox model splits into 3x2 overlapping tiles capped at 6.
+        let t4k = tile_regions(3840, 2160, [640, 640], true, true);
+        assert_eq!(t4k.len(), 6);
+        assert_eq!((t4k[0].x, t4k[0].y), (0, 0));
+        let last = t4k.last().unwrap();
+        assert_eq!((last.x + last.w, last.y + last.h), (3840, 2160));
+        // Adjacent tiles overlap horizontally so border icons are never cut in half.
+        assert!(t4k[0].x + t4k[0].w > t4k[1].x);
+        // Cross-tile NMS merges duplicate boxes on the overlap seam, keeping highest score.
+        let d1 = Detection { x: 1270.0, y: 100.0, w: 32.0, h: 32.0, score: 0.90, class_id: 0, label: None };
+        let d2 = Detection { x: 1272.0, y: 101.0, w: 32.0, h: 32.0, score: 0.75, class_id: 0, label: None };
+        let d3 = Detection { x: 2400.0, y: 500.0, w: 32.0, h: 32.0, score: 0.80, class_id: 0, label: None };
+        let merged = merge_tile_detections(vec![d2, d1.clone(), d3], 10);
+        assert_eq!(merged.len(), 2);
+        assert!((merged[0].score - 0.90).abs() < 1e-6);
     }
 
     #[test]

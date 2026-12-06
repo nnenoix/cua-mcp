@@ -876,7 +876,14 @@ fn desk() -> i32 {
     println!("--- launch ->\n{t}");
     r.check("launch fx-win32 parked, first element list", !e && t.contains("btn \"Add\""), t.lines().next().unwrap_or(""));
     let wid = t.split_whitespace().next().unwrap_or("").to_string();
-    let parked = fx_win32_window().map(|h| (cua_mcp::win::frame_bounds(h).unwrap_or_default(), cua_mcp::win::is_minimized(h)));
+    let parked = fx_win32_window().and_then(|h| {
+        let raw = h.0 as isize;
+        cua_mcp::win::on_desktop("Default", move || {
+            let h = windows::Win32::Foundation::HWND(raw as *mut _);
+            (cua_mcp::win::frame_bounds(h).unwrap_or_default(), cua_mcp::win::is_minimized(h))
+        })
+        .ok()
+    });
     r.check(
         "window restored off-screen, not minimized",
         parked.is_some_and(|(rc, min)| rc.left <= -10000 && !min),
@@ -928,10 +935,16 @@ fn desk() -> i32 {
 
 /// The fx-win32 test window, wherever it is parked.
 fn fx_win32_window() -> Option<windows::Win32::Foundation::HWND> {
-    cua_mcp::win::app_windows()
-        .into_iter()
-        .chain(cua_mcp::win::running_processes().into_iter().filter(|(_, n)| n == "fx-win32.exe").flat_map(|(p, _)| cua_mcp::win::windows_of(p)))
-        .find(|h| cua_mcp::win::title(*h) == "FX Win32 Test")
+    let find = || {
+        cua_mcp::win::app_windows()
+            .into_iter()
+            .chain(cua_mcp::win::running_processes().into_iter().filter(|(_, n)| n == "fx-win32.exe").flat_map(|(p, _)| cua_mcp::win::windows_of(p)))
+            .find(|h| cua_mcp::win::title(*h) == "FX Win32 Test")
+            .map(|h| h.0 as isize)
+    };
+    find()
+        .or_else(|| cua_mcp::win::on_desktop("Default", find).ok().flatten())
+        .map(|r| windows::Win32::Foundation::HWND(r as *mut _))
 }
 
 /// The fx-win32 Name field is set `n` times from outside cua-mcp, each change then observed: the
@@ -939,16 +952,25 @@ fn fx_win32_window() -> Option<windows::Win32::Foundation::HWND> {
 fn observe_after_outside_change(c: &Client, wid: &str, n: usize) -> Result<(Value, usize), String> {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTEXT};
-    let top = fx_win32_window().ok_or("the fx-win32 window is gone")?;
-    let field = cua_mcp::win::children_of(top).into_iter().find(|h| cua_mcp::win::class(*h).eq_ignore_ascii_case("Edit")).ok_or("fx-win32 has no Name field")?;
+    let top_raw = fx_win32_window().ok_or("the fx-win32 window is gone")?.0 as isize;
+    let field_raw = cua_mcp::win::on_desktop("Default", move || {
+        let top = windows::Win32::Foundation::HWND(top_raw as *mut _);
+        cua_mcp::win::children_of(top)
+            .into_iter()
+            .find(|h| cua_mcp::win::class(*h).eq_ignore_ascii_case("Edit"))
+            .map(|h| h.0 as isize)
+    })?
+    .ok_or("fx-win32 has no Name field")?;
     let _ = stats(c, true);
     let mut deltas = 0;
     for i in 0..n {
-        let text: Vec<u16> = format!("Outside {i}").encode_utf16().chain(Some(0)).collect();
-        let mut res = 0usize;
-        // WM_SETTEXT is marshalled across processes; the call returns once the field holds the text.
-        let sent = unsafe { SendMessageTimeoutW(field, WM_SETTEXT, WPARAM(0), LPARAM(text.as_ptr() as isize), SMTO_ABORTIFHUNG, 2000, Some(&mut res)) };
-        if sent.0 == 0 {
+        let sent_ok = cua_mcp::win::on_desktop("Default", move || {
+            let field = windows::Win32::Foundation::HWND(field_raw as *mut _);
+            let text: Vec<u16> = format!("Outside {i}").encode_utf16().chain(Some(0)).collect();
+            let mut res = 0usize;
+            unsafe { SendMessageTimeoutW(field, WM_SETTEXT, WPARAM(0), LPARAM(text.as_ptr() as isize), SMTO_ABORTIFHUNG, 2000, Some(&mut res)) }.0 != 0
+        })?;
+        if !sent_ok {
             return Err("fx-win32 did not take the text".into());
         }
         let (_, t) = c.call("observe", json!({"target_id": wid}))?;
@@ -1377,11 +1399,18 @@ fn pixel_app(c: &Client, r: &mut Report, app: &str, labels: &[&str], buttons: &[
 }
 
 fn window_titled(exe: &str, title: &str) -> Option<windows::Win32::Foundation::HWND> {
-    cua_mcp::win::running_processes()
-        .into_iter()
-        .filter(|(_, n)| n == exe)
-        .flat_map(|(p, _)| cua_mcp::win::windows_of(p))
-        .find(|h| cua_mcp::win::title(*h) == title)
+    let (exe_s, title_s) = (exe.to_string(), title.to_string());
+    let find = move || {
+        cua_mcp::win::running_processes()
+            .into_iter()
+            .filter(|(_, n)| n == &exe_s)
+            .flat_map(|(p, _)| cua_mcp::win::windows_of(p))
+            .find(|h| cua_mcp::win::title(*h) == title_s)
+            .map(|h| h.0 as isize)
+    };
+    find()
+        .or_else(|| cua_mcp::win::on_desktop("Default", find).ok().flatten())
+        .map(|r| windows::Win32::Foundation::HWND(r as *mut _))
 }
 
 /// OpenGL (legacy WGL, fx-gl) through the vision path, apart from `vision`: it renders, yet its
@@ -1518,10 +1547,19 @@ fn vision() -> i32 {
     // The WGC fallback still sees custom-drawn and DirectX windows (run here, in the bench process).
     unsafe { std::env::set_var("CUA_CAPTURE", "wgc") };
     for (exe, title, label) in [("fx-canvas.exe", "FX Canvas Test", "Canvas Test"), ("fx-dx.exe", "FX DX Test", "DX Test")] {
-        let got = window_titled(exe, title).ok_or("no window".to_string()).and_then(cua_mcp::vision::capture_window).and_then(|f| {
-            let full = cua_mcp::vision::Region { x: 0, y: 0, w: f.width, h: f.height };
-            cua_mcp::vision::ocr::recognize(&f, full, title)
-        });
+        let got = window_titled(exe, title)
+            .ok_or("no window".to_string())
+            .and_then(|h| {
+                let raw = h.0 as isize;
+                cua_mcp::win::on_desktop("Default", move || {
+                    cua_mcp::vision::capture_window(windows::Win32::Foundation::HWND(raw as *mut _))
+                })
+                .unwrap_or_else(Err)
+            })
+            .and_then(|f| {
+                let full = cua_mcp::vision::Region { x: 0, y: 0, w: f.width, h: f.height };
+                cua_mcp::vision::ocr::recognize(&f, full, title)
+            });
         let ok = got.as_ref().is_ok_and(|l| l.iter().any(|l| l.text == label));
         r.check(&format!("WGC fallback reads {exe}"), ok, got.map(|l| l.into_iter().map(|l| l.text).collect::<Vec<_>>().join(" | ")).unwrap_or_else(|e| e));
     }
@@ -1581,7 +1619,10 @@ fn vision() -> i32 {
     // DWM composes a parked window only once its copy is asked for: the real fallback runs right
     // after PrintWindow, so ask for it here too.
     if let Some(h) = window_titled("fx-canvas.exe", "FX Canvas Test") {
-        let _ = print_window(h, 3);
+        let raw = h.0 as isize;
+        let _ = cua_mcp::win::on_desktop("Default", move || {
+            let _ = print_window(windows::Win32::Foundation::HWND(raw as *mut _), 3);
+        });
     }
     let (e, t) = cw.call("vision", json!({"target_id": id, "mode": "ocr"})).unwrap_or_else(|e| (true, e));
     std::thread::sleep(Duration::from_secs(10));

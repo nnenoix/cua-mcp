@@ -1,7 +1,7 @@
 //! One MCP client connection, independent of the transport (stdio, pipe, HTTP).
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -14,6 +14,16 @@ use crate::protocol::{self, Incoming, RpcError};
 /// Where a session writes messages to its client.
 pub trait Outbox: Send + Sync {
     fn send(&self, msg: Value);
+
+    /// Send a server-initiated request (e.g. elicitation) targeting a specific in-flight request id.
+    fn send_for(&self, _req_key: Option<&str>, msg: Value) {
+        self.send(msg);
+    }
+
+    /// True when the transport can deliver server-initiated requests on the given in-flight call.
+    fn supports_server_requests(&self, _req_key: Option<&str>) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -28,7 +38,7 @@ static TIMINGS: Mutex<Option<HashMap<String, Vec<u32>>>> = Mutex::new(None);
 
 /// Engine-side duration of a tool call, for `cua/stats`.
 fn record_timing(tool: &str, us: u32) {
-    let mut g = TIMINGS.lock().unwrap();
+    let mut g = TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
     let v = g.get_or_insert_with(HashMap::new).entry(tool.to_string()).or_default();
     if v.len() >= 2000 {
         v.remove(0);
@@ -37,7 +47,7 @@ fn record_timing(tool: &str, us: u32) {
 }
 
 fn timing_stats(reset: bool) -> Value {
-    let mut g = TIMINGS.lock().unwrap();
+    let mut g = TIMINGS.lock().unwrap_or_else(|e| e.into_inner());
     let mut out = serde_json::Map::new();
     if let Some(m) = g.as_ref() {
         for (k, v) in m {
@@ -63,9 +73,11 @@ pub struct Session {
     engine: Arc<Engine>,
     client: Mutex<ClientInfo>,
     pending: Mutex<HashMap<u64, Sender<Result<Value, RpcError>>>>,
+    /// In-flight tool calls keyed by `id.to_string()`, so `notifications/cancelled` aborts them promptly.
+    active_calls: Mutex<HashMap<String, Arc<AtomicBool>>>,
     next_req: AtomicU64,
     /// The client went away: calls still waiting for a slot are not run for it.
-    closed: std::sync::atomic::AtomicBool,
+    closed: AtomicBool,
 }
 
 impl Session {
@@ -79,13 +91,14 @@ impl Session {
             engine,
             client: Mutex::new(ClientInfo::default()),
             pending: Mutex::new(HashMap::new()),
+            active_calls: Mutex::new(HashMap::new()),
             next_req: AtomicU64::new(1),
-            closed: std::sync::atomic::AtomicBool::new(false),
+            closed: AtomicBool::new(false),
         })
     }
 
     pub fn client(&self) -> ClientInfo {
-        self.client.lock().unwrap().clone()
+        self.client.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Feed one incoming message (a line of JSON).
@@ -103,14 +116,25 @@ impl Session {
     pub fn handle(self: &Arc<Self>, msg: Incoming) {
         match msg {
             Incoming::Request { id, method, params } => self.on_request(id, method, params),
-            Incoming::Notification { method, .. } => {
+            Incoming::Notification { method, params } => {
+                if method == "notifications/cancelled" {
+                    if let Some(req_id) = params.get("requestId") {
+                        let key = req_id.to_string();
+                        if let Some(flag) = self.active_calls.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+                            flag.store(true, Ordering::Release);
+                            crate::log!("session {} cancelled request {key}", self.id);
+                        }
+                    }
+                    return;
+                }
                 crate::log!("session {} notification {method}", self.id);
             }
             Incoming::Response { id, result } => {
                 if let Some(n) = id.as_u64()
-                    && let Some(tx) = self.pending.lock().unwrap().remove(&n) {
-                        let _ = tx.send(result);
-                    }
+                    && let Some(tx) = self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&n)
+                {
+                    let _ = tx.send(result);
+                }
             }
         }
     }
@@ -143,7 +167,11 @@ impl Session {
             "tools/list" => self.out.send(protocol::ok(&id, json!({"tools": crate::tools::list()}))),
             "tools/call" => {
                 let (me, reply_to) = (self.clone(), id.clone());
-                if let Err(e) = crate::workers::POOL.spawn("tool-call", move || me.run_tool(id, params)) {
+                let req_key = id.to_string();
+                let cancel = Arc::new(AtomicBool::new(false));
+                self.active_calls.lock().unwrap_or_else(|e| e.into_inner()).insert(req_key.clone(), cancel.clone());
+                if let Err(e) = crate::workers::POOL.spawn("tool-call", move || me.run_tool(id, params, req_key, cancel)) {
+                    self.active_calls.lock().unwrap_or_else(|e| e.into_inner()).remove(&reply_to.to_string());
                     self.out.send(protocol::err(&reply_to, &RpcError::new(protocol::INTERNAL_ERROR, format!("no thread for the call: {e}"))));
                 }
             }
@@ -223,10 +251,25 @@ impl Session {
         }
     }
 
-    fn run_tool(self: Arc<Self>, id: Value, params: Value) {
+    fn run_tool(self: Arc<Self>, id: Value, params: Value, req_key: String, cancel: Arc<AtomicBool>) {
+        struct ActiveGuard<'a> {
+            sess: &'a Session,
+            key: String,
+        }
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                self.sess.active_calls.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+            }
+        }
+        let _active = ActiveGuard { sess: &self, key: req_key.clone() };
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
+        if cancel.load(Ordering::Acquire) {
+            self.out.send(protocol::err(&id, &RpcError::new(-32800, "request cancelled")));
+            return;
+        }
+        let _call_ctx = crate::workers::install_call_context(cancel.clone(), req_key);
         let name = params.get("name").and_then(Value::as_str).unwrap_or("").to_string();
         let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
         let started = std::time::Instant::now();
@@ -325,6 +368,10 @@ impl Session {
             trace["error"] = Value::from(err_text);
         }
         crate::log::trace_json(&trace);
+        if cancel.load(Ordering::Acquire) {
+            self.out.send(protocol::err(&id, &RpcError::new(-32800, "request cancelled")));
+            return;
+        }
         self.out.send(protocol::ok(&id, out.to_json()));
     }
 
@@ -333,24 +380,53 @@ impl Session {
         if !self.client().elicitation {
             return Err("this MCP client does not support elicitation, so the user cannot confirm".into());
         }
+        let req_key = crate::workers::current_req_key();
+        if !self.out.supports_server_requests(req_key.as_deref()) {
+            return Err("this HTTP request does not accept text/event-stream (SSE), so interactive confirmation cannot be sent".into());
+        }
         let n = self.next_req.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        self.pending.lock().unwrap().insert(n, tx);
-        self.out.send(protocol::request(
-            n,
-            "elicitation/create",
-            json!({
-                "message": message,
-                "requestedSchema": {
-                    "type": "object",
-                    "properties": {"confirm": {"type": "boolean", "title": "Allow", "description": "Allow this request"}},
-                    "required": ["confirm"]
-                }
-            }),
-        ));
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if self.closed.load(Ordering::SeqCst) || crate::workers::is_cancelled() {
+                return Err("session closed or request cancelled".into());
+            }
+            pending.insert(n, tx);
+        }
+        self.out.send_for(
+            req_key.as_deref(),
+            protocol::request(
+                n,
+                "elicitation/create",
+                json!({
+                    "message": message,
+                    "requestedSchema": {
+                        "type": "object",
+                        "properties": {"confirm": {"type": "boolean", "title": "Allow", "description": "Allow this request"}},
+                        "required": ["confirm"]
+                    }
+                }),
+            ),
+        );
         // The user may take minutes: other calls use the slot meanwhile.
-        let res = crate::workers::without_slot(|| rx.recv_timeout(timeout));
-        self.pending.lock().unwrap().remove(&n);
+        let res = crate::workers::without_slot(|| {
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                if crate::workers::is_cancelled() {
+                    return Err(mpsc::RecvTimeoutError::Disconnected);
+                }
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err(mpsc::RecvTimeoutError::Timeout);
+                }
+                match rx.recv_timeout(left.min(Duration::from_millis(100))) {
+                    Ok(v) => return Ok(v),
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return Err(mpsc::RecvTimeoutError::Disconnected),
+                }
+            }
+        });
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&n);
         match res {
             Ok(Ok(v)) => {
                 let accepted = v.get("action").and_then(Value::as_str) == Some("accept");
@@ -358,16 +434,28 @@ impl Session {
                 Ok(accepted && confirm)
             }
             Ok(Err(e)) => Err(format!("elicitation failed: {}", e.message)),
-            Err(_) => Err("no answer from the user in time".into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if crate::workers::is_cancelled() {
+                    Err("request cancelled".into())
+                } else {
+                    Err("session closed".into())
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => Err("no answer from the user in time".into()),
         }
     }
 
     /// The client went away: release what it held.
     pub fn close(&self) {
-        self.closed.store(true, Ordering::SeqCst);
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return;
+        }
         LIVE.fetch_sub(1, Ordering::SeqCst);
+        for flag in self.active_calls.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            flag.store(true, Ordering::Release);
+        }
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.engine.session_closed(self.id);
-        self.pending.lock().unwrap().clear();
     }
 }
 
@@ -442,7 +530,7 @@ fn panic_payload(p: &(dyn std::any::Any + Send)) -> String {
 /// and URL paths while redacting typed text, passwords, query strings, headers and request bodies.
 fn sanitize_args(tool: &str, args: &Value) -> Value {
     let mut m = serde_json::Map::new();
-    for k in ["action", "mode", "target_id", "browser", "region", "filter", "size", "name", "n", "rev", "read"] {
+    for k in ["action", "mode", "target_id", "target_ids", "apps", "parallel", "browser", "region", "filter", "size", "name", "n", "rev", "read"] {
         if let Some(v) = args.get(k)
             && !v.is_null()
         {
@@ -472,7 +560,7 @@ fn sanitize_args(tool: &str, args: &Value) -> Value {
         let mut out_steps = Vec::with_capacity(steps.len());
         for s in steps.iter().take(20) {
             let mut sm = serde_json::Map::new();
-            for sk in ["op", "id", "to_id", "button", "count", "timeout_ms", "key"] {
+            for sk in ["op", "target_id", "id", "to_id", "button", "count", "timeout_ms", "key"] {
                 if let Some(v) = s.get(sk)
                     && !v.is_null()
                 {
@@ -538,7 +626,7 @@ Targets (pick the right prefix and respect its limits):
 
 Workflow:
 - Do not call observe right after act: act already returns element deltas, new text, errors and downloads.
-- Batch 5-15 steps in one act. Use name across screen transitions (resolved at step time, waits up to 2s); use id only within the current rev.
+- Batch 5-15 steps in one act. For multi-target work in one call, pass target_ids[] to observe, apps[] to target launch/isolate, or per-step target_id + parallel:true in act (distinct targets run concurrently while child targets serialize cleanly). Use name across screen transitions (resolved at step time, waits up to 2s); use id only within the current rev.
 - Prefer net fetch over UI pagination, skill goto for learned screens, and vision only for canvas, pixel UI or visual checks.
 
 Recipes (act steps):
@@ -551,7 +639,7 @@ Recipes (act steps):
 
 Auth, CAPTCHA & recovery:
 - Passwords (key:\"gen_password\" / \"saved_password\") work on localhost, auth_allowlist, or via elicitation.
-- CAPTCHA requires allow_captcha strictly after explicit user approval in chat; clicking a CAPTCHA auto-attaches a Set-of-Mark crop.
+- CAPTCHA requires allow_captcha strictly after explicit user approval in chat; clicking/observing a CAPTCHA auto-attaches a Set-of-Mark tile crop or an outer target-px ruler crop (+ advisory dx hint on 2D jigsaw sliders), and CAPTCHA drags automatically use human-like overshoot/pullback motion.
 - Never repeat a failing step 3 times: if w* refuses a hotkey, switch to attach_cdp, isolate=\"child\", or vfocus; if act reports \"done; expect not met (not retried)\", the action already ran — do not re-click submit/pay.";
 
 #[cfg(test)]
@@ -588,7 +676,7 @@ mod tests {
         let out = Arc::new(Recorder::default());
         let s = Session::new(engine, out.clone());
         s.close();
-        s.clone().run_tool(json!(7), json!({"name": "target", "arguments": {"action": "list"}}));
+        s.clone().run_tool(json!(7), json!({"name": "target", "arguments": {"action": "list"}}), "7".into(), Arc::new(AtomicBool::new(false)));
         assert!(out.0.lock().unwrap().is_empty(), "nothing ran for a client that is gone: {:?}", out.0.lock().unwrap());
     }
 
@@ -667,5 +755,44 @@ mod tests {
             sanitize_summary("observe", None, &json!({}), "u1 rev 1 \"Home\" https://site.test/x?k=9"),
             "u1 rev 1 \"Home\" https://site.test/x"
         );
+    }
+
+    #[test]
+    fn double_close_is_idempotent_and_elicit_after_close_fails_immediately() {
+        let engine = Engine::new(Config::default(), Drivers { web: None, desktop: None, isolate: None, user: None });
+        let out = Arc::new(Recorder::default());
+        let s = Session::new(engine, out.clone());
+        s.handle_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"elicitation":{}}}}"#);
+        for _ in 0..1000 {
+            s.close();
+        }
+        assert!(LIVE.load(Ordering::SeqCst) < 1_000_000, "repeated close must not underflow LIVE");
+        let err = s.elicit_confirm("Allow?", Duration::from_secs(10)).unwrap_err();
+        assert!(err.contains("session closed"), "{err}");
+        assert!(s.pending.lock().unwrap().is_empty(), "closed session must not leak pending elicitation");
+    }
+
+    #[test]
+    fn notifications_cancelled_marks_in_flight_call_and_aborts_elicitation() {
+        use std::sync::mpsc;
+        let engine = Engine::new(Config::default(), Drivers { web: None, desktop: None, isolate: None, user: None });
+        let out = Arc::new(Recorder::default());
+        let s = Session::new(engine, out.clone());
+        s.handle_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"elicitation":{}}}}"#);
+        let flag = Arc::new(AtomicBool::new(false));
+        s.active_calls.lock().unwrap().insert("42".into(), flag.clone());
+        let (tx, rx) = mpsc::channel();
+        let s2 = s.clone();
+        let f2 = flag.clone();
+        std::thread::spawn(move || {
+            let _ctx = crate::workers::install_call_context(f2, "42".into());
+            tx.send(s2.elicit_confirm("Allow?", Duration::from_secs(30))).unwrap();
+        });
+        out.wait_for("elicitation sent", |m| m.iter().any(|v| v["method"] == "elicitation/create"));
+        s.handle_text(r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":42}}"#);
+        assert!(flag.load(Ordering::Acquire));
+        let res = rx.recv_timeout(Duration::from_secs(2)).expect("elicit must abort promptly on cancel");
+        assert!(res.unwrap_err().contains("cancelled"));
+        s.close();
     }
 }

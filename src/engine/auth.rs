@@ -23,9 +23,9 @@ impl AuthScope {
     }
 }
 
-fn is_local_host(host: &str) -> bool {
+pub(super) fn is_local_host(host: &str) -> bool {
     let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
-    h.is_empty() || h == "localhost" || h == "127.0.0.1" || h == "::1"
+    h == "localhost" || h == "127.0.0.1" || h == "::1"
 }
 
 /// Release the target `op_lock` while waiting on user confirmation (`without_slot`), preventing
@@ -39,7 +39,7 @@ pub(super) fn elicit_unlocked<'a>(
     if let Some((lock, guard)) = op_lock {
         let _ = guard.take();
         let res = sess.elicit_confirm(msg, timeout);
-        *guard = Some(lock.lock().unwrap());
+        *guard = Some(lock.lock().unwrap_or_else(|e| e.into_inner()));
         res
     } else {
         sess.elicit_confirm(msg, timeout)
@@ -113,7 +113,7 @@ impl Engine {
         if self.watch_config {
             let cfg_path = self.data_dir.join("config.json");
             let mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
-            let mut cache = self.live_auth_allow.lock().unwrap();
+            let mut cache = super::lock_or_recover(&self.live_auth_allow);
             if cache.0 != mtime {
                 cache.1 = if mtime.is_some() { crate::config::read_auth_allowlist(&self.data_dir) } else { Vec::new() };
                 cache.0 = mtime;
@@ -125,35 +125,76 @@ impl Engine {
         self.cfg.auth_allowed(host)
     }
 
+    pub(super) fn upload_files_allowed(&self, files: &[String]) -> bool {
+        if files.is_empty() {
+            return false;
+        }
+        if self.watch_config {
+            let cfg_path = self.data_dir.join("config.json");
+            let mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+            let mut cache = super::lock_or_recover(&self.live_upload_allow);
+            if cache.0 != mtime {
+                cache.1 = if mtime.is_some() { crate::config::read_string_list(&self.data_dir, "upload_allowlist") } else { Vec::new() };
+                cache.0 = mtime;
+            }
+            if mtime.is_some() {
+                return files.iter().all(|f| crate::config::path_in_allowlist(f, &cache.1));
+            }
+        }
+        files.iter().all(|f| self.cfg.upload_path_allowed(f))
+    }
+
+    pub(super) fn net_write_host_allowed(&self, host: &str) -> bool {
+        if self.watch_config {
+            let cfg_path = self.data_dir.join("config.json");
+            let mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+            let mut cache = super::lock_or_recover(&self.live_net_write_allow);
+            if cache.0 != mtime {
+                cache.1 = if mtime.is_some() { crate::config::read_string_list(&self.data_dir, "net_write_allowlist") } else { Vec::new() };
+                cache.0 = mtime;
+            }
+            if mtime.is_some() {
+                return crate::config::host_in_allowlist(host, &cache.1);
+            }
+        }
+        self.cfg.net_write_allowed(host)
+    }
+
     pub(super) fn password_already_allowed(&self, elicit: Option<&Session>, host: &str) -> bool {
-        if is_local_host(host) || self.auth_host_allowed(host) {
+        let host_key = host.trim().to_ascii_lowercase();
+        if host_key.is_empty() {
+            return false;
+        }
+        if is_local_host(&host_key) || self.auth_host_allowed(&host_key) {
             return true;
         }
         let Some(sess) = elicit else { return false };
-        let key = (sess.id, host.trim().to_ascii_lowercase(), AuthScope::Password);
+        let key = (sess.id, host_key, AuthScope::Password);
         let now = Instant::now();
         self.auth_grants.lock().unwrap().get(&key).is_some_and(|exp| *exp > now)
     }
 
     /// Enforce user confirmation for password entry (per-site, allowlist or TTL grant) and CAPTCHA
     /// interaction (session-lifetime grant via elicitation or `cua-mcp captcha allow`, revoked on session close).
+    /// Returns `Ok(true)` when interactive elicitation (`elicit_unlocked`) ran and re-acquired `op_lock`.
     pub(super) fn require_auth_grant<'a>(
         &self,
         elicit: Option<&Session>,
         host: &str,
         scope: AuthScope,
         op_lock: Option<(&'a Mutex<()>, &mut Option<std::sync::MutexGuard<'a, ()>>)>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if is_local_host(host) {
-            return Ok(());
+            return Ok(false);
         }
+        let host_key = host.trim().to_ascii_lowercase();
+        let host_disp = if host_key.is_empty() { "<unknown host>" } else { host_key.as_str() };
         if scope == AuthScope::Captcha {
-            let host_key = host.trim().to_ascii_lowercase();
             let Some(sess) = elicit else {
-                return Err(format!("{} on {host} blocked: no active session to ask the user for confirmation", scope.label()));
+                return Err(format!("{} on {host_disp} blocked: no active session to ask the user for confirmation", scope.label()));
             };
             if self.captcha_sessions.lock().unwrap().contains(&sess.id) {
-                return Ok(());
+                return Ok(false);
             }
             let msg = format!(
                 "Allow {} for the entire lifetime of this agent session (session {}, revoked automatically when the session ends)?",
@@ -163,7 +204,7 @@ impl Engine {
             return match elicit_unlocked(sess, &msg, Duration::from_secs(120), op_lock) {
                 Ok(true) => {
                     self.captcha_sessions.lock().unwrap().insert(sess.id);
-                    Ok(())
+                    Ok(true)
                 }
                 Ok(false) => Err(format!(
                     "the user declined {} for session {} (if your client auto-declines MCP elicitation, ask the user in chat and once approved call target action=\"allow_captcha\", or run cua-mcp captcha allow {})",
@@ -172,31 +213,30 @@ impl Engine {
                     sess.id
                 )),
                 Err(e) => Err(format!(
-                    "{} on {host_key} blocked: {e} (ask the user in chat and once approved call target action=\"allow_captcha\", or run cua-mcp captcha allow {})",
+                    "{} on {host_disp} blocked: {e} (ask the user in chat and once approved call target action=\"allow_captcha\", or run cua-mcp captcha allow {})",
                     scope.label(),
                     sess.id
                 )),
             };
         }
-        if scope == AuthScope::Password && self.auth_host_allowed(host) {
-            return Ok(());
+        if scope == AuthScope::Password && !host_key.is_empty() && self.auth_host_allowed(&host_key) {
+            return Ok(false);
         }
-        let host_key = host.trim().to_ascii_lowercase();
         let allow_hint = if scope == AuthScope::Password && !host_key.is_empty() {
             format!(" (or allow this domain via: cua-mcp auth allow {host_key})")
         } else {
             String::new()
         };
         let Some(sess) = elicit else {
-            return Err(format!("{} on {host} blocked: no active session to ask the user for confirmation{allow_hint}", scope.label()));
+            return Err(format!("{} on {host_disp} blocked: no active session to ask the user for confirmation{allow_hint}", scope.label()));
         };
         let key = (sess.id, host_key.clone(), scope);
-        let now = Instant::now();
-        {
+        if !host_key.is_empty() {
+            let now = Instant::now();
             let mut g = self.auth_grants.lock().unwrap();
             g.retain(|_, exp| *exp > now);
             if g.get(&key).is_some_and(|exp| *exp > now) {
-                return Ok(());
+                return Ok(false);
             }
         }
         let ttl_secs = self.cfg.auth_grant_secs;
@@ -206,18 +246,18 @@ impl Engine {
             format!("{ttl_secs}s")
         };
         let msg = format!(
-            "Allow {} on {host_key} for this agent session (valid for {ttl_desc}, this site only)?",
+            "Allow {} on {host_disp} for this agent session (valid for {ttl_desc}, this site only)?",
             scope.label()
         );
         match elicit_unlocked(sess, &msg, Duration::from_secs(120), op_lock) {
             Ok(true) => {
-                if ttl_secs > 0 {
+                if ttl_secs > 0 && !host_key.is_empty() {
                     self.auth_grants.lock().unwrap().insert(key, Instant::now() + Duration::from_secs(ttl_secs));
                 }
-                Ok(())
+                Ok(true)
             }
-            Ok(false) => Err(format!("the user declined {} on {host_key}", scope.label())),
-            Err(e) => Err(format!("{} on {host_key} blocked: {e}{allow_hint}", scope.label())),
+            Ok(false) => Err(format!("the user declined {} on {host_disp}", scope.label())),
+            Err(e) => Err(format!("{} on {host_disp} blocked: {e}{allow_hint}", scope.label())),
         }
     }
 }

@@ -6,7 +6,8 @@
 
 #![cfg(target_os = "windows")]
 
-use std::collections::VecDeque;
+use std::cell::Cell;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::CStr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU8, AtomicUsize, Ordering};
@@ -14,7 +15,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_PIPE_CONNECTED, FARPROC, HANDLE, HLOCAL, HMODULE, HWND, LPARAM, LRESULT, LocalFree, POINT, WPARAM,
+    CloseHandle, ERROR_PIPE_CONNECTED, FARPROC, FreeLibrary, HANDLE, HLOCAL, HMODULE, HWND, LPARAM, LRESULT, LocalFree, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::Security::Authorization::{
@@ -22,17 +23,21 @@ use windows::Win32::Security::Authorization::{
 };
 use windows::Win32::Security::{GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER, TokenUser};
 use windows::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile};
-use windows::Win32::System::Diagnostics::Debug::{IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_NT_HEADERS64};
+use windows::Win32::System::Diagnostics::Debug::{IMAGE_DIRECTORY_ENTRY_IMPORT, IMAGE_NT_HEADERS64, IMAGE_NT_OPTIONAL_HDR64_MAGIC};
 use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, TH32CS_SNAPMODULE};
-use windows::Win32::System::LibraryLoader::{DisableThreadLibraryCalls, FreeLibraryAndExitThread, GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{
+    DisableThreadLibraryCalls, FreeLibraryAndExitThread, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GetModuleHandleExW, GetModuleHandleW, GetProcAddress,
+};
 use windows::Win32::System::Memory::{PAGE_PROTECTION_FLAGS, PAGE_READWRITE, VirtualProtect};
 use windows::Win32::System::Pipes::{ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT};
 use windows::Win32::System::SystemServices::{DLL_PROCESS_ATTACH, IMAGE_DOS_HEADER, IMAGE_DOS_SIGNATURE, IMAGE_IMPORT_DESCRIPTOR, IMAGE_NT_SIGNATURE};
 use windows::Win32::System::Threading::{CreateThread, GetCurrentProcess, GetCurrentProcessId, OpenProcessToken, THREAD_CREATION_FLAGS};
-use windows::Win32::UI::Input::{HRAWINPUT, RAW_INPUT_DATA_COMMAND_FLAGS, RAWINPUT, RAWINPUTHEADER, RID_INPUT, RIM_TYPEKEYBOARD, RIM_TYPEMOUSE};
-use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::Input::{HRAWINPUT, RAW_INPUT_DATA_COMMAND_FLAGS, RAWINPUT, RAWINPUTHEADER, RID_HEADER, RID_INPUT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    VK_CONTROL, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
-use windows::core::{BOOL, HSTRING, PCSTR, PWSTR};
+use windows::core::{BOOL, HSTRING, PCSTR, PCWSTR, PWSTR};
 
 // ---------- Global virtual input state ----------
 
@@ -79,8 +84,19 @@ static USER32_HOOKED: [(&str, &AtomicUsize); 12] = [
 struct SendRaw(RAWINPUT);
 unsafe impl Send for SendRaw {}
 
-static PATCHED_SLOTS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+#[derive(Clone, Copy)]
+struct PatchedSlot {
+    hmod: usize,
+    slot: usize,
+    expected_hook: usize,
+    orig: usize,
+}
+
+static PATCHED_SLOTS: Mutex<Vec<PatchedSlot>> = Mutex::new(Vec::new());
 static RAW_QUEUE: Mutex<VecDeque<SendRaw>> = Mutex::new(VecDeque::new());
+/// Once any IAT hook or window subclass has been installed, keep the DLL resident so
+/// `FreeLibraryAndExitThread` can never race with pre-entry/post-drop `InFlightGuard` epilogues.
+static EVER_PATCHED: AtomicBool = AtomicBool::new(false);
 
 const SYNTH_RAW_HANDLE: isize = 0x4355_4101;
 
@@ -187,9 +203,7 @@ unsafe extern "system" fn hook_get_key_state(vk: i32) -> i16 {
     let _g = InFlightGuard::enter();
     if ENABLED.load(Ordering::Acquire) && (0..256).contains(&vk) {
         let v = KEY_STATE[vk as usize].load(Ordering::Acquire);
-        if v != 0 {
-            return if v & 0x80 != 0 { i16::MIN | (v as i16 & 1) } else { v as i16 & 1 };
-        }
+        return if v & 0x80 != 0 { i16::MIN | (v as i16 & 1) } else { v as i16 & 1 };
     }
     let orig = ORIG_GET_KEY_STATE.load(Ordering::Acquire);
     if orig != 0 {
@@ -203,9 +217,7 @@ unsafe extern "system" fn hook_get_async_key_state(vk: i32) -> i16 {
     let _g = InFlightGuard::enter();
     if ENABLED.load(Ordering::Acquire) && (0..256).contains(&vk) {
         let v = KEY_STATE[vk as usize].load(Ordering::Acquire);
-        if v != 0 {
-            return if v & 0x80 != 0 { i16::MIN | 1 } else { 0 };
-        }
+        return if v & 0x80 != 0 { i16::MIN | 1 } else { 0 };
     }
     let orig = ORIG_GET_ASYNC_KEY_STATE.load(Ordering::Acquire);
     if orig != 0 {
@@ -213,6 +225,47 @@ unsafe extern "system" fn hook_get_async_key_state(vk: i32) -> i16 {
     } else {
         0
     }
+}
+
+fn raw_input_copy_len(cmd: RAW_INPUT_DATA_COMMAND_FLAGS) -> Option<u32> {
+    if cmd == RID_INPUT {
+        Some(core::mem::size_of::<RAWINPUT>() as u32)
+    } else if cmd == RID_HEADER {
+        Some(core::mem::size_of::<RAWINPUTHEADER>() as u32)
+    } else {
+        None
+    }
+}
+
+unsafe fn read_raw_from_queue(
+    q: &mut VecDeque<SendRaw>,
+    cmd: RAW_INPUT_DATA_COMMAND_FLAGS,
+    data: *mut core::ffi::c_void,
+    size: *mut u32,
+) -> u32 {
+    let Some(copy_len) = raw_input_copy_len(cmd) else {
+        return u32::MAX;
+    };
+    if data.is_null() {
+        unsafe { *size = copy_len };
+        return 0;
+    }
+    if q.is_empty() {
+        return u32::MAX;
+    }
+    let avail = unsafe { *size };
+    if avail < copy_len {
+        unsafe { *size = copy_len };
+        return u32::MAX;
+    }
+    if let Some(SendRaw(pkt)) = q.pop_front() {
+        unsafe {
+            core::ptr::copy_nonoverlapping((&pkt as *const RAWINPUT).cast::<u8>(), data.cast::<u8>(), copy_len as usize);
+            *size = copy_len;
+        }
+        return copy_len;
+    }
+    u32::MAX
 }
 
 unsafe extern "system" fn hook_get_raw_input_data(
@@ -224,23 +277,8 @@ unsafe extern "system" fn hook_get_raw_input_data(
 ) -> u32 {
     let _g = InFlightGuard::enter();
     if ENABLED.load(Ordering::Acquire) && hraw.0 as isize == SYNTH_RAW_HANDLE && !size.is_null() {
-        let raw_size = core::mem::size_of::<RAWINPUT>() as u32;
-        if data.is_null() {
-            unsafe { *size = raw_size };
-            return 0;
-        }
-        if let Ok(mut q) = RAW_QUEUE.lock()
-            && let Some(SendRaw(pkt)) = q.pop_front()
-        {
-            let avail = unsafe { *size };
-            let copy_len = if cmd == RID_INPUT { raw_size } else { core::mem::size_of::<RAWINPUTHEADER>() as u32 };
-            if avail >= copy_len {
-                unsafe {
-                    core::ptr::copy_nonoverlapping((&pkt as *const RAWINPUT).cast::<u8>(), data.cast::<u8>(), copy_len as usize);
-                    *size = copy_len;
-                }
-                return copy_len;
-            }
+        if let Ok(mut q) = RAW_QUEUE.lock() {
+            return unsafe { read_raw_from_queue(&mut q, cmd, data, size) };
         }
         return u32::MAX;
     }
@@ -416,7 +454,7 @@ impl Surroundings for Live {
     }
 
     fn in_own_call(&self) -> bool {
-        OWN_CALLS.load(Ordering::Acquire) != 0
+        OWN_CALLS.with(|c| c.get() != 0)
     }
 }
 
@@ -441,15 +479,30 @@ fn swallows(msg: u32, wparam: usize, lparam: isize, around: &impl Surroundings) 
         .is_some_and(|taker| !around.in_own_call() && !around.is_ours(taker) && !around.foreground_is_ours())
 }
 
-/// Calls of the app now running that end focus or capture without naming who takes over.
-static OWN_CALLS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Calls of the app now running on this thread that end focus or capture without naming who takes over.
+    static OWN_CALLS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct OwnCallGuard;
+
+impl OwnCallGuard {
+    fn enter() -> Self {
+        OWN_CALLS.with(|c| c.set(c.get() + 1));
+        Self
+    }
+}
+
+impl Drop for OwnCallGuard {
+    fn drop(&mut self) {
+        OWN_CALLS.with(|c| c.set(c.get().saturating_sub(1)));
+    }
+}
 
 /// Runs one of the app's own calls with the target told apart from user activity elsewhere.
 fn own_call<R>(call: impl FnOnce() -> R) -> R {
-    OWN_CALLS.fetch_add(1, Ordering::AcqRel);
-    let r = call();
-    OWN_CALLS.fetch_sub(1, Ordering::AcqRel);
-    r
+    let _g = OwnCallGuard::enter();
+    call()
 }
 
 #[derive(Clone, Copy)]
@@ -584,9 +637,15 @@ unsafe fn subclass(hwnd: isize) {
     if prev == 0 {
         sc.installed = false;
         record_subclass(sc);
-    } else if prev != sc.orig {
-        sc.orig = prev;
-        record_subclass(sc);
+    } else if prev == subclass_proc_addr() {
+        // Never store our own proc into `sc.orig` (would recurse infinitely on forward).
+        EVER_PATCHED.store(true, Ordering::Release);
+    } else {
+        EVER_PATCHED.store(true, Ordering::Release);
+        if prev != sc.orig {
+            sc.orig = prev;
+            record_subclass(sc);
+        }
     }
 }
 
@@ -602,7 +661,13 @@ unsafe fn unsubclass(hwnd: isize) -> bool {
     if unsafe { sc.current_proc() } != subclass_proc_addr() {
         return false;
     }
-    unsafe { sc.set_proc(sc.orig) };
+    let prev = unsafe { sc.set_proc(sc.orig) };
+    if prev != subclass_proc_addr() {
+        if prev != 0 {
+            unsafe { sc.set_proc(prev) };
+        }
+        return false;
+    }
     sc.installed = false;
     record_subclass(sc);
     true
@@ -642,81 +707,141 @@ unsafe fn resolve_originals() {
     load("kernel32.dll", "GetProcAddress", &ORIG_GET_PROC_ADDRESS);
 }
 
+fn hook_addr_for_orig(orig: usize, is_user32: bool, is_kernel32: bool) -> Option<usize> {
+    if orig == 0 {
+        return None;
+    }
+    if is_user32 {
+        for (name, slot) in &USER32_HOOKED {
+            if slot.load(Ordering::Acquire) == orig {
+                return hook_addr_for(name);
+            }
+        }
+    }
+    if is_kernel32 && ORIG_GET_PROC_ADDRESS.load(Ordering::Acquire) == orig {
+        return Some(hook_get_proc_address as *const () as usize);
+    }
+    None
+}
+
 unsafe fn patch_iat_slot(slot: *mut usize, replacement: usize) -> Option<usize> {
     let mut old_prot = PAGE_PROTECTION_FLAGS(0);
     if unsafe { VirtualProtect(slot.cast(), core::mem::size_of::<usize>(), PAGE_READWRITE, &mut old_prot) }.is_err() {
         return None;
     }
-    let prev = unsafe { core::ptr::read_volatile(slot) };
-    if prev != replacement {
-        unsafe { core::ptr::write_volatile(slot, replacement) };
-    }
+    let cell = unsafe { &*(slot as *const AtomicUsize) };
+    let prev = cell.load(Ordering::Acquire);
+    let changed = prev != replacement && cell.compare_exchange(prev, replacement, Ordering::AcqRel, Ordering::Acquire).is_ok();
     let mut dummy = PAGE_PROTECTION_FLAGS(0);
     let _ = unsafe { VirtualProtect(slot.cast(), core::mem::size_of::<usize>(), old_prot, &mut dummy) };
-    (prev != replacement).then_some(prev)
+    changed.then_some(prev)
 }
 
-unsafe fn patch_module_iat(base: usize, patched: &mut Vec<(usize, usize)>) {
+unsafe fn restore_iat_slot(slot: *mut usize, expected_hook: usize, orig: usize) -> bool {
+    let mut old_prot = PAGE_PROTECTION_FLAGS(0);
+    if unsafe { VirtualProtect(slot.cast(), core::mem::size_of::<usize>(), PAGE_READWRITE, &mut old_prot) }.is_err() {
+        return false;
+    }
+    let cell = unsafe { &*(slot as *const AtomicUsize) };
+    let restored = cell.compare_exchange(expected_hook, orig, Ordering::AcqRel, Ordering::Acquire).is_ok();
+    let mut dummy = PAGE_PROTECTION_FLAGS(0);
+    let _ = unsafe { VirtualProtect(slot.cast(), core::mem::size_of::<usize>(), old_prot, &mut dummy) };
+    restored
+}
+
+unsafe fn patch_module_iat(base: usize, patched: &mut Vec<PatchedSlot>, already_pinned: &mut HashSet<usize>) {
     if base == 0 {
         return;
     }
+    let mut hmod = HMODULE::default();
+    if unsafe { GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, PCWSTR(base as *const u16), &mut hmod) }.is_err()
+        || hmod.is_invalid()
+    {
+        return;
+    }
+    let hmod_raw = hmod.0 as usize;
+    let before = patched.len();
+
     let dos = unsafe { &*(base as *const IMAGE_DOS_HEADER) };
-    if dos.e_magic != IMAGE_DOS_SIGNATURE {
-        return;
-    }
-    let nt = unsafe { &*((base + dos.e_lfanew as usize) as *const IMAGE_NT_HEADERS64) };
-    if nt.Signature != IMAGE_NT_SIGNATURE {
-        return;
-    }
-    let dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT.0 as usize];
-    if dir.VirtualAddress == 0 || dir.Size == 0 {
-        return;
-    }
-    let mut desc = (base + dir.VirtualAddress as usize) as *const IMAGE_IMPORT_DESCRIPTOR;
-    unsafe {
-        while (*desc).Name != 0 {
-            let dll_name = CStr::from_ptr((base + (*desc).Name as usize) as *const i8)
-                .to_string_lossy()
-                .to_ascii_lowercase();
-            let is_user32 = dll_name == "user32.dll";
-            let is_kernel32 = dll_name == "kernel32.dll" || dll_name.starts_with("api-ms-win-core-libraryloader-");
-            if is_user32 || is_kernel32 {
-                let ilt_rva = (*desc).Anonymous.OriginalFirstThunk;
-                let iat_rva = (*desc).FirstThunk;
-                if iat_rva != 0 {
-                    let mut ilt = (base + if ilt_rva != 0 { ilt_rva } else { iat_rva } as usize) as *const usize;
-                    let mut iat = (base + iat_rva as usize) as *mut usize;
-                    while *ilt != 0 && *iat != 0 {
-                        if (*ilt & (1usize << 63)) == 0 {
-                            let name_ptr = (base + *ilt + 2) as *const i8;
-                            if let Ok(fn_name) = CStr::from_ptr(name_ptr).to_str() {
-                                let repl = if is_user32 {
-                                    hook_addr_for(fn_name)
-                                } else if is_kernel32 && fn_name == "GetProcAddress" {
-                                    Some(hook_get_proc_address as *const () as usize)
+    if dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0 {
+        let nt = unsafe { &*((base + dos.e_lfanew as usize) as *const IMAGE_NT_HEADERS64) };
+        if nt.Signature == IMAGE_NT_SIGNATURE
+            && nt.OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC
+            && nt.OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_IMPORT.0 as u32
+        {
+            let dir = nt.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT.0 as usize];
+            if dir.VirtualAddress != 0 && dir.Size != 0 {
+                let mut desc = (base + dir.VirtualAddress as usize) as *const IMAGE_IMPORT_DESCRIPTOR;
+                unsafe {
+                    while (*desc).Name != 0 {
+                        let dll_name = CStr::from_ptr((base + (*desc).Name as usize) as *const i8)
+                            .to_string_lossy()
+                            .to_ascii_lowercase();
+                        let is_user32 = dll_name == "user32.dll";
+                        let is_kernel32 = dll_name == "kernel32.dll" || dll_name.starts_with("api-ms-win-core-libraryloader-");
+                        if is_user32 || is_kernel32 {
+                            let ilt_rva = (*desc).Anonymous.OriginalFirstThunk;
+                            let iat_rva = (*desc).FirstThunk;
+                            if iat_rva != 0 {
+                                let mut iat = (base + iat_rva as usize) as *mut usize;
+                                if ilt_rva != 0 {
+                                    let mut ilt = (base + ilt_rva as usize) as *const usize;
+                                    while *ilt != 0 && *iat != 0 {
+                                        if (*ilt & (1usize << 63)) == 0 {
+                                            let name_ptr = (base + *ilt + 2) as *const i8;
+                                            if let Ok(fn_name) = CStr::from_ptr(name_ptr).to_str() {
+                                                let repl = if is_user32 {
+                                                    hook_addr_for(fn_name)
+                                                } else if is_kernel32 && fn_name == "GetProcAddress" {
+                                                    Some(hook_get_proc_address as *const () as usize)
+                                                } else {
+                                                    None
+                                                };
+                                                if let Some(addr) = repl
+                                                    && let Some(prev) = patch_iat_slot(iat, addr)
+                                                {
+                                                    EVER_PATCHED.store(true, Ordering::Release);
+                                                    patched.push(PatchedSlot { hmod: hmod_raw, slot: iat as usize, expected_hook: addr, orig: prev });
+                                                }
+                                            }
+                                        }
+                                        ilt = ilt.add(1);
+                                        iat = iat.add(1);
+                                    }
                                 } else {
-                                    None
-                                };
-                                if let Some(addr) = repl
-                                    && let Some(prev) = patch_iat_slot(iat, addr)
-                                {
-                                    patched.push((iat as usize, prev));
+                                    // Without an ILT, IAT entries hold live function addresses, never RVAs.
+                                    while *iat != 0 {
+                                        if let Some(addr) = hook_addr_for_orig(*iat, is_user32, is_kernel32)
+                                            && let Some(prev) = patch_iat_slot(iat, addr)
+                                        {
+                                            EVER_PATCHED.store(true, Ordering::Release);
+                                            patched.push(PatchedSlot { hmod: hmod_raw, slot: iat as usize, expected_hook: addr, orig: prev });
+                                        }
+                                        iat = iat.add(1);
+                                    }
                                 }
                             }
                         }
-                        ilt = ilt.add(1);
-                        iat = iat.add(1);
+                        desc = desc.add(1);
                     }
                 }
             }
-            desc = desc.add(1);
         }
+    }
+
+    // Keep exactly one pin per distinct module present in PATCHED_SLOTS.
+    if patched.len() == before || !already_pinned.insert(hmod_raw) {
+        unsafe { let _ = FreeLibrary(hmod); }
     }
 }
 
 unsafe fn install_hooks() {
     unsafe { resolve_originals() };
     let self_mod = SELF_MODULE.load(Ordering::Acquire) as usize;
+    let mut already_pinned: HashSet<usize> = PATCHED_SLOTS
+        .lock()
+        .map(|g| g.iter().map(|s| s.hmod).collect())
+        .unwrap_or_default();
     let mut patched = Vec::new();
     let pid = unsafe { GetCurrentProcessId() };
     if let Ok(snap) = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, pid) } {
@@ -728,7 +853,7 @@ unsafe fn install_hooks() {
                 let path = String::from_utf16_lossy(&me.szExePath[..path_len]).to_ascii_lowercase();
                 let is_sys = path.contains(r"\windows\system32\") || path.contains(r"\windows\winsxs\");
                 if base != 0 && base != self_mod && !is_sys {
-                    unsafe { patch_module_iat(base, &mut patched) };
+                    unsafe { patch_module_iat(base, &mut patched, &mut already_pinned) };
                 }
                 if unsafe { Module32NextW(snap, &mut me) }.is_err() {
                     break;
@@ -737,11 +862,26 @@ unsafe fn install_hooks() {
         }
         unsafe { let _ = CloseHandle(snap); }
     } else if let Ok(main_mod) = unsafe { GetModuleHandleW(None) } {
-        unsafe { patch_module_iat(main_mod.0 as usize, &mut patched) };
+        unsafe { patch_module_iat(main_mod.0 as usize, &mut patched, &mut already_pinned) };
     }
     if let Ok(mut g) = PATCHED_SLOTS.lock() {
-        *g = patched;
+        g.extend(patched);
     }
+}
+
+/// Partitions `slots` into un-restored leftovers and distinct module handles whose slots were all restored.
+fn partition_restored(slots: Vec<PatchedSlot>, mut restore: impl FnMut(PatchedSlot) -> bool) -> (Vec<PatchedSlot>, Vec<usize>) {
+    let mut touched_mods = HashSet::new();
+    let mut remaining = Vec::new();
+    for s in slots {
+        touched_mods.insert(s.hmod);
+        if !restore(s) {
+            remaining.push(s);
+        }
+    }
+    let still_pinned: HashSet<usize> = remaining.iter().map(|s| s.hmod).collect();
+    let release_mods = touched_mods.into_iter().filter(|m| !still_pinned.contains(m)).collect();
+    (remaining, release_mods)
 }
 
 unsafe fn uninstall_hooks() {
@@ -752,16 +892,26 @@ unsafe fn uninstall_hooks() {
     if let Ok(mut q) = RAW_QUEUE.lock() {
         q.clear();
     }
-    if let Ok(mut g) = PATCHED_SLOTS.lock() {
-        for (slot, orig) in g.drain(..) {
-            unsafe { let _ = patch_iat_slot(slot as *mut usize, orig); }
-        }
-    }
+    let release_mods = if let Ok(mut g) = PATCHED_SLOTS.lock() {
+        let taken = core::mem::take(&mut *g);
+        let (remaining, release_mods) = partition_restored(taken, |s| unsafe {
+            restore_iat_slot(s.slot as *mut usize, s.expected_hook, s.orig)
+        });
+        *g = remaining;
+        release_mods
+    } else {
+        Vec::new()
+    };
     drain_in_flight();
     // Only after the drain: no hook can set the capture again, and the holder ends its drag.
     release_virtual_capture();
     unsafe { release_subclasses() };
     drain_in_flight();
+    for hmod in release_mods {
+        unsafe {
+            let _ = FreeLibrary(HMODULE(hmod as *mut core::ffi::c_void));
+        }
+    }
     std::thread::sleep(Duration::from_millis(10));
 }
 
@@ -774,12 +924,19 @@ fn drain_in_flight() {
     }
 }
 
+fn can_unload(ever_patched: bool, handed_out: bool, in_flight: usize, slots_empty: bool, any_subclass: bool) -> bool {
+    !ever_patched && !handed_out && in_flight == 0 && slots_empty && !any_subclass
+}
+
 /// Unloading is safe only while nothing can still jump into this DLL's code.
 fn may_unload() -> bool {
-    !HANDED_OUT_HOOK_PTR.load(Ordering::Acquire)
-        && IN_FLIGHT.load(Ordering::Acquire) == 0
-        && PATCHED_SLOTS.lock().is_ok_and(|g| g.is_empty())
-        && !subclasses().iter().any(|s| s.installed)
+    can_unload(
+        EVER_PATCHED.load(Ordering::Acquire),
+        HANDED_OUT_HOOK_PTR.load(Ordering::Acquire),
+        IN_FLIGHT.load(Ordering::Acquire),
+        PATCHED_SLOTS.lock().is_ok_and(|g| g.is_empty()),
+        subclasses().iter().any(|s| s.installed),
+    )
 }
 
 // ---------- Virtual input dispatch ----------
@@ -794,16 +951,45 @@ fn set_mods(mods: u8, pressed: bool) {
     let val = if pressed { 0x80 } else { 0 };
     if mods & 1 != 0 {
         KEY_STATE[VK_CONTROL.0 as usize].store(val, Ordering::Release);
+        KEY_STATE[VK_LCONTROL.0 as usize].store(val, Ordering::Release);
     }
     if mods & 2 != 0 {
         KEY_STATE[VK_SHIFT.0 as usize].store(val, Ordering::Release);
+        KEY_STATE[VK_LSHIFT.0 as usize].store(val, Ordering::Release);
     }
     if mods & 4 != 0 {
         KEY_STATE[VK_MENU.0 as usize].store(val, Ordering::Release);
+        KEY_STATE[VK_LMENU.0 as usize].store(val, Ordering::Release);
     }
     if mods & 8 != 0 {
         KEY_STATE[VK_LWIN.0 as usize].store(val, Ordering::Release);
     }
+}
+
+fn button_vk(button: &str) -> usize {
+    match button {
+        "right" => VK_RBUTTON.0 as usize,
+        "middle" => VK_MBUTTON.0 as usize,
+        "back" => VK_XBUTTON1.0 as usize,
+        "forward" => VK_XBUTTON2.0 as usize,
+        _ => VK_LBUTTON.0 as usize,
+    }
+}
+
+fn set_button_state(button: &str, pressed: bool) {
+    KEY_STATE[button_vk(button)].store(if pressed { 0x80 } else { 0 }, Ordering::Release);
+}
+
+fn text_utf16_chars(text: &str) -> Vec<u16> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut units = text.encode_utf16().peekable();
+    while let Some(u) = units.next() {
+        if u == b'\r' as u16 && units.peek() == Some(&(b'\n' as u16)) {
+            continue;
+        }
+        out.push(if u == b'\n' as u16 { b'\r' as u16 } else { u });
+    }
+    out
 }
 
 fn client_to_screen(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
@@ -877,29 +1063,6 @@ fn send_sync(hwnd: HWND, msg: u32, wp: usize, lp: LPARAM) {
     }
 }
 
-fn push_raw_mouse(dx: i32, dy: i32, flags: u16) {
-    let mut raw = RAWINPUT::default();
-    raw.header.dwType = RIM_TYPEMOUSE.0;
-    raw.header.dwSize = core::mem::size_of::<RAWINPUT>() as u32;
-    raw.data.mouse.lLastX = dx;
-    raw.data.mouse.lLastY = dy;
-    raw.data.mouse.Anonymous.Anonymous.usButtonFlags = flags;
-    if let Ok(mut q) = RAW_QUEUE.lock() {
-        q.push_back(SendRaw(raw));
-    }
-}
-
-fn push_raw_key(vk: u16, up: bool) {
-    let mut raw = RAWINPUT::default();
-    raw.header.dwType = RIM_TYPEKEYBOARD.0;
-    raw.header.dwSize = core::mem::size_of::<RAWINPUT>() as u32;
-    raw.data.keyboard.VKey = vk;
-    raw.data.keyboard.Message = if up { WM_KEYUP } else { WM_KEYDOWN };
-    if let Ok(mut q) = RAW_QUEUE.lock() {
-        q.push_back(SendRaw(raw));
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum Cmd {
@@ -964,9 +1127,9 @@ fn handle_cmd(cmd: Cmd) -> (bool, Result<(), String>) {
             send_mouse(h, WM_MOUSEMOVE, mk_move, x, y);
             for i in 0..count.max(1) {
                 let d = if i == 1 && button == "left" { WM_LBUTTONDBLCLK } else { down };
-                push_raw_mouse(0, 0, 1);
+                set_button_state(&button, true);
                 send_mouse(h, d, mk, x, y);
-                push_raw_mouse(0, 0, 2);
+                set_button_state(&button, false);
                 send_mouse(h, up, mk_up, x, y);
             }
             set_mods(mods, false);
@@ -980,6 +1143,7 @@ fn handle_cmd(cmd: Cmd) -> (bool, Result<(), String>) {
             set_mods(mods, down);
             let (dm, um, mk, mk_up) = button_msgs(&button, mods);
             send_mouse(h, WM_MOUSEMOVE, if down { mk_up & 0xFFFF } else { mk & 0xFFFF }, x, y);
+            set_button_state(&button, down);
             if down {
                 send_mouse(h, dm, mk, x, y);
             } else {
@@ -995,6 +1159,7 @@ fn handle_cmd(cmd: Cmd) -> (bool, Result<(), String>) {
             set_mods(mods, true);
             let (down, up, mk, mk_up) = button_msgs(&button, mods);
             send_mouse(h, WM_MOUSEMOVE, mk_up & 0xFFFF, x1, y1);
+            set_button_state(&button, true);
             send_mouse(h, down, mk, x1, y1);
             let (steps, pause_ms) = match duration_ms {
                 Some(ms) => {
@@ -1012,6 +1177,7 @@ fn handle_cmd(cmd: Cmd) -> (bool, Result<(), String>) {
                 std::thread::sleep(Duration::from_millis(pause_ms));
                 send_mouse(h, WM_MOUSEMOVE, mk & 0xFFFF, ix, iy);
             }
+            set_button_state(&button, false);
             send_mouse(h, up, mk_up, x2, y2);
             set_mods(mods, false);
             (false, Ok(()))
@@ -1039,8 +1205,7 @@ fn handle_cmd(cmd: Cmd) -> (bool, Result<(), String>) {
             let h = as_hwnd(hwnd);
             engage(hwnd);
             fake_activate(h);
-            for u in text.encode_utf16() {
-                let ch = if u == b'\n' as u16 { b'\r' as u16 } else { u };
+            for ch in text_utf16_chars(&text) {
                 send_sync(h, WM_CHAR, ch as usize, LPARAM(1));
             }
             (false, Ok(()))
@@ -1053,14 +1218,12 @@ fn handle_cmd(cmd: Cmd) -> (bool, Result<(), String>) {
                 KEY_STATE[vk as usize].store(0x80, Ordering::Release);
             }
             fake_activate(h);
-            push_raw_key(vk, false);
             send_sync(h, WM_KEYDOWN, vk as usize, key_lparam(extended, false));
             if let Some(t) = text {
                 for u in t.encode_utf16() {
                     send_sync(h, WM_CHAR, u as usize, LPARAM(1));
                 }
             }
-            push_raw_key(vk, true);
             send_sync(h, WM_KEYUP, vk as usize, key_lparam(extended, true));
             if (vk as usize) < 256 {
                 KEY_STATE[vk as usize].store(0, Ordering::Release);
@@ -1077,7 +1240,6 @@ fn handle_cmd(cmd: Cmd) -> (bool, Result<(), String>) {
                     KEY_STATE[vk as usize].store(0x80, Ordering::Release);
                 }
                 fake_activate(h);
-                push_raw_key(vk, false);
                 send_sync(h, WM_KEYDOWN, vk as usize, key_lparam(extended, false));
                 if let Some(t) = text {
                     for u in t.encode_utf16() {
@@ -1085,7 +1247,6 @@ fn handle_cmd(cmd: Cmd) -> (bool, Result<(), String>) {
                     }
                 }
             } else {
-                push_raw_key(vk, true);
                 send_sync(h, WM_KEYUP, vk as usize, key_lparam(extended, true));
                 if (vk as usize) < 256 {
                     KEY_STATE[vk as usize].store(0, Ordering::Release);
@@ -1150,12 +1311,26 @@ fn write_line(pipe: HANDLE, line: &str) -> bool {
     let mut data = Vec::with_capacity(line.len() + 1);
     data.extend_from_slice(line.as_bytes());
     data.push(b'\n');
-    let mut written = 0u32;
-    unsafe { WriteFile(pipe, Some(&data), Some(&mut written), None).is_ok() }
+    let mut offset = 0usize;
+    while offset < data.len() {
+        let mut written = 0u32;
+        if unsafe { WriteFile(pipe, Some(&data[offset..]), Some(&mut written), None) }.is_err() || written == 0 {
+            return false;
+        }
+        offset += written as usize;
+    }
+    true
 }
 
-/// Runs one command line and writes its reply; true when the client detached.
-fn answer(pipe: HANDLE, line: &str) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ServeStep {
+    Continue,
+    Detach,
+    Abort,
+}
+
+/// Runs one command line and writes its reply.
+fn answer(pipe: HANDLE, line: &str) -> ServeStep {
     let (detach, res) = match serde_json::from_str::<Cmd>(line) {
         Ok(cmd) => handle_cmd(cmd),
         Err(e) => (false, Err(e.to_string())),
@@ -1164,11 +1339,13 @@ fn answer(pipe: HANDLE, line: &str) -> bool {
         Ok(()) => r#"{"ok":true}"#.to_string(),
         Err(e) => serde_json::json!({"ok": false, "error": e}).to_string(),
     };
-    let _ = write_line(pipe, &reply);
-    detach
+    if !write_line(pipe, &reply) {
+        return ServeStep::Abort;
+    }
+    if detach { ServeStep::Detach } else { ServeStep::Continue }
 }
 
-/// Answers the client's commands until it detaches or goes away.
+/// Answers the client's commands until it detaches, goes away, or a reply write fails.
 fn serve(pipe: HANDLE) {
     let mut acc = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -1181,10 +1358,16 @@ fn serve(pipe: HANDLE) {
         while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
             let line = String::from_utf8_lossy(&acc[..pos]).trim().to_string();
             acc.drain(..=pos);
-            if !line.is_empty() && answer(pipe, &line) {
-                // DisconnectNamedPipe drops unread bytes: let the client read the reply first.
-                unsafe { let _ = FlushFileBuffers(pipe); }
-                return;
+            if !line.is_empty() {
+                match answer(pipe, &line) {
+                    ServeStep::Continue => {}
+                    ServeStep::Detach => {
+                        // DisconnectNamedPipe drops unread bytes: let the client read the reply first.
+                        unsafe { let _ = FlushFileBuffers(pipe); }
+                        return;
+                    }
+                    ServeStep::Abort => return,
+                }
             }
         }
     }
@@ -1530,5 +1713,80 @@ mod tests {
             assert!(USER32_HOOKED.iter().any(|(n, _)| *n == name), "{name} is not hooked");
         }
         assert_eq!(hook_addr_for("GetProcAddress"), None);
+    }
+
+    #[test]
+    fn ever_patched_keeps_dll_resident() {
+        assert!(can_unload(false, false, 0, true, false));
+        assert!(!can_unload(true, false, 0, true, false));
+        assert!(!can_unload(false, true, 0, true, false));
+        assert!(!can_unload(false, false, 1, true, false));
+        assert!(!can_unload(false, false, 0, false, false));
+        assert!(!can_unload(false, false, 0, true, true));
+    }
+
+    #[test]
+    fn partition_restored_retains_overwritten_slots_and_pins_their_modules() {
+        let s1 = PatchedSlot { hmod: 0x1000, slot: 1, expected_hook: 10, orig: 100 };
+        let s2 = PatchedSlot { hmod: 0x1000, slot: 2, expected_hook: 20, orig: 200 };
+        let s3 = PatchedSlot { hmod: 0x2000, slot: 3, expected_hook: 30, orig: 300 };
+        let (rem, mut released) = partition_restored(vec![s1, s2, s3], |s| s.slot != 2);
+        released.sort_unstable();
+        assert_eq!(rem.len(), 1);
+        assert_eq!(rem[0].slot, 2);
+        assert_eq!(released, vec![0x2000], "0x1000 still has un-restored slot 2");
+    }
+
+    #[test]
+    fn raw_input_size_query_and_small_buffer_are_non_destructive() {
+        let mut q = VecDeque::new();
+        let mut raw = RAWINPUT::default();
+        raw.header.dwSize = core::mem::size_of::<RAWINPUT>() as u32;
+        q.push_back(SendRaw(raw));
+
+        let mut sz = 0u32;
+        assert_eq!(unsafe { read_raw_from_queue(&mut q, RID_HEADER, core::ptr::null_mut(), &mut sz) }, 0);
+        assert_eq!(sz, core::mem::size_of::<RAWINPUTHEADER>() as u32);
+
+        assert_eq!(unsafe { read_raw_from_queue(&mut q, RID_INPUT, core::ptr::null_mut(), &mut sz) }, 0);
+        assert_eq!(sz, core::mem::size_of::<RAWINPUT>() as u32);
+
+        let mut small = [0u8; 4];
+        let mut avail = small.len() as u32;
+        assert_eq!(unsafe { read_raw_from_queue(&mut q, RID_INPUT, small.as_mut_ptr().cast(), &mut avail) }, u32::MAX);
+        assert_eq!(avail, core::mem::size_of::<RAWINPUT>() as u32);
+        assert_eq!(q.len(), 1, "buffer too small must not pop");
+
+        let mut hdr = RAWINPUTHEADER::default();
+        let mut hdr_sz = core::mem::size_of::<RAWINPUTHEADER>() as u32;
+        let got = unsafe { read_raw_from_queue(&mut q, RID_HEADER, (&mut hdr as *mut RAWINPUTHEADER).cast(), &mut hdr_sz) };
+        assert_eq!(got, core::mem::size_of::<RAWINPUTHEADER>() as u32);
+        assert!(q.is_empty());
+    }
+
+    #[test]
+    fn own_call_is_thread_local_and_recovers_on_unwind() {
+        let other = own_call(|| std::thread::spawn(|| Live.in_own_call()).join().unwrap());
+        assert!(!other, "other threads must not observe this thread's own_call");
+        let _ = std::panic::catch_unwind(|| own_call::<()>(|| panic!("boom")));
+        assert!(!Live.in_own_call(), "Drop guard must reset OWN_CALLS on unwind");
+    }
+
+    #[test]
+    fn text_utf16_chars_collapses_crlf_to_single_cr() {
+        let cr = b'\r' as u16;
+        assert_eq!(text_utf16_chars("a\r\nb"), vec![b'a' as u16, cr, b'b' as u16]);
+        assert_eq!(text_utf16_chars("a\nb"), vec![b'a' as u16, cr, b'b' as u16]);
+        assert_eq!(text_utf16_chars("a\rb"), vec![b'a' as u16, cr, b'b' as u16]);
+        assert_eq!(text_utf16_chars("\r\n\r\n"), vec![cr, cr]);
+    }
+
+    #[test]
+    fn button_vk_covers_all_mouse_buttons() {
+        assert_eq!(button_vk("left"), VK_LBUTTON.0 as usize);
+        assert_eq!(button_vk("right"), VK_RBUTTON.0 as usize);
+        assert_eq!(button_vk("middle"), VK_MBUTTON.0 as usize);
+        assert_eq!(button_vk("back"), VK_XBUTTON1.0 as usize);
+        assert_eq!(button_vk("forward"), VK_XBUTTON2.0 as usize);
     }
 }

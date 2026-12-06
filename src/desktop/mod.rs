@@ -107,14 +107,18 @@ struct Version {
     fp: u64,
 }
 
-fn version(h: HWND) -> Version {
-    let mut v = Version { generation: events::generation(h), fp: win::child_fingerprint(h) };
+fn version_with_gen(h: HWND, generation: u64) -> Version {
+    let mut v = Version { generation, fp: win::child_fingerprint(h) };
     // A menu opening or closing over the window is a change of what it shows.
     for p in win::popups_over(h) {
         v.generation = v.generation.wrapping_add(events::generation(p)).wrapping_add(1);
         v.fp = v.fp.rotate_left(7) ^ (p.0 as u64) ^ win::child_fingerprint(p);
     }
     v
+}
+
+fn version(h: HWND) -> Version {
+    version_with_gen(h, events::generation(h))
 }
 
 /// Keys of the items of a classic menu read from its HMENU ("menu:<position>").
@@ -234,12 +238,14 @@ impl Driver for DesktopDriver {
         self.guarded.lock().unwrap().remove(handle);
         self.launched_packages.lock().unwrap().remove(handle);
         self.launch_notes.lock().unwrap().remove(handle);
-        if let Some(vf) = self.vfocus.lock().unwrap().remove(handle) {
+        let vf = self.vfocus.lock().unwrap().remove(handle);
+        if let Some(vf) = vf {
             let _ = vf.detach();
         }
         self.elements.lock().unwrap().remove(handle);
         self.cache.lock().unwrap().remove(handle);
         self.texts.lock().unwrap().remove(handle);
+        self.menus.lock().unwrap().remove(handle);
         self.before.lock().unwrap().remove(handle);
         self.launched.lock().unwrap().remove(handle);
         events::sweep();
@@ -316,9 +322,7 @@ impl Driver for DesktopDriver {
                     .into(),
             );
         }
-        self.launched.lock().unwrap().remove(handle);
-        self.launched_packages.lock().unwrap().remove(handle);
-        self.elements.lock().unwrap().remove(handle);
+        self.forget(handle);
         if self.real_input
             && let Some(pkg_root) = pkg_root
         {
@@ -481,8 +485,34 @@ impl Driver for DesktopDriver {
             return Err("vfocus is only for WinSta0 desktop windows; child-session targets already have real input".into());
         }
         let h = hwnd(handle)?;
+        let pid = win::content_pid(h);
+        {
+            let vf = self.vfocus.lock().unwrap();
+            if vf.contains_key(handle) {
+                return Ok(());
+            }
+            if let Some((other_handle, _)) = vf.iter().find(|(_, client)| client.pid() == pid) {
+                return Err(format!(
+                    "vfocus is already attached to another window ({other_handle}) of pid {pid}; detach it first"
+                ));
+            }
+        }
         let client = Arc::new(vfocus::VFocusClient::attach(h, games)?);
-        self.vfocus.lock().unwrap().insert(handle.to_string(), client);
+        let mut vf = self.vfocus.lock().unwrap();
+        if vf.contains_key(handle) {
+            drop(vf);
+            let _ = client.detach();
+            return Ok(());
+        }
+        if let Some((other_handle, _)) = vf.iter().find(|(_, c)| c.pid() == pid) {
+            let other = other_handle.clone();
+            drop(vf);
+            let _ = client.detach();
+            return Err(format!(
+                "vfocus is already attached to another window ({other}) of pid {pid}; detach it first"
+            ));
+        }
+        vf.insert(handle.to_string(), client);
         Ok(())
     }
 
@@ -512,9 +542,13 @@ impl DesktopDriver {
     /// Re-check the condition on each change event of the window, and every POLL for changes
     /// without one; unchanged looks come from the cache, so this is cheap.
     fn wait_inner(&self, handle: &str, cond: &DCond, timeout: Duration) -> Result<bool, String> {
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
+        let deadline = start + timeout;
         let h = win::hwnd_from(handle);
         loop {
+            if crate::workers::is_cancelled() {
+                return Err("request cancelled".into());
+            }
             // Read before the check, so a change during it ends the next wait at once.
             let seen = h.map(|h| (h, events::generation(h)));
             if self.check(handle, cond)? {
@@ -524,7 +558,12 @@ impl DesktopDriver {
             if now >= deadline {
                 return Ok(false);
             }
-            let next = deadline.min(now + POLL) - now;
+            let poll = if now.saturating_duration_since(start) < Duration::from_millis(200) {
+                POLL
+            } else {
+                Duration::from_millis(150)
+            };
+            let next = deadline.min(now + poll) - now;
             match seen {
                 Some((h, g)) => {
                     events::wait_change(h, g, next);
@@ -560,6 +599,9 @@ impl DesktopDriver {
                 let mut changed: Option<Instant> = None;
                 let mut looked: Option<Version> = None;
                 loop {
+                    if crate::workers::is_cancelled() {
+                        return;
+                    }
                     let seen = events::generation(h);
                     let now_fp = win::child_fingerprint(h);
                     if now_fp != fp {
@@ -589,6 +631,9 @@ impl DesktopDriver {
         let mut last = self.fingerprint_inner(handle).unwrap_or_default();
         let mut stable = 0;
         while Instant::now() < deadline && stable < 2 {
+            if crate::workers::is_cancelled() {
+                return;
+            }
             std::thread::sleep(Duration::from_millis(40));
             let now = self.fingerprint_inner(handle).unwrap_or_default();
             if now == last {
@@ -646,5 +691,20 @@ mod tests {
         unsafe {
             let _ = DestroyWindow(h);
         }
+    }
+
+    #[test]
+    fn forget_clears_menus_and_cached_window_state() {
+        let d = DesktopDriver::new().expect("UIA");
+        let handle = "deadbeef";
+        d.menus.lock().unwrap().insert(handle.into(), Vec::new());
+        d.texts.lock().unwrap().insert(handle.into(), (Version { generation: 1, fp: 2 }, Instant::now(), "hi".into()));
+        d.before.lock().unwrap().insert(handle.into(), 42);
+        d.launched.lock().unwrap().insert(handle.into());
+        d.forget(handle);
+        assert!(!d.menus.lock().unwrap().contains_key(handle));
+        assert!(!d.texts.lock().unwrap().contains_key(handle));
+        assert!(!d.before.lock().unwrap().contains_key(handle));
+        assert!(!d.launched.lock().unwrap().contains(handle));
     }
 }

@@ -11,7 +11,7 @@ use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::*;
 use windows::core::{BSTR, Interface};
 
-use super::{Agile, DesktopDriver, MENU_KEY, Version, ensure_mta, events, focus_of, hwnd, version, watch_window};
+use super::{Agile, DesktopDriver, MENU_KEY, Version, ensure_mta, events, focus_of, hwnd, version, version_with_gen, watch_window};
 use crate::model::{Flags, RawElement, RawSnapshot, Rect, Role};
 use crate::win;
 
@@ -56,26 +56,39 @@ fn role_of(ct: UIA_CONTROLTYPE_ID, class: &str) -> Role {
     }
 }
 
+struct SafeArrayGuard(*mut SAFEARRAY);
+
+impl Drop for SafeArrayGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                let _ = SafeArrayDestroy(self.0);
+            }
+        }
+    }
+}
+
 fn runtime_key(el: &IUIAutomationElement) -> Option<String> {
     unsafe {
         let sa: *mut SAFEARRAY = el.GetRuntimeId().ok()?;
         if sa.is_null() {
             return None;
         }
+        let _guard = SafeArrayGuard(sa);
         let lo = SafeArrayGetLBound(sa, 1).ok()?;
         let hi = SafeArrayGetUBound(sa, 1).ok()?;
         let mut data: *mut core::ffi::c_void = std::ptr::null_mut();
+        SafeArrayAccessData(sa, &mut data).ok()?;
+        let n = hi.saturating_sub(lo).saturating_add(1).max(0) as usize;
         let mut key = String::from("r");
-        if SafeArrayAccessData(sa, &mut data).is_ok() {
-            let n = (hi - lo + 1).max(0) as usize;
+        if n > 0 && !data.is_null() {
             let s = std::slice::from_raw_parts(data as *const i32, n);
             for v in s {
                 key.push('.');
                 key.push_str(&format!("{v:x}"));
             }
-            let _ = SafeArrayUnaccessData(sa);
         }
-        let _ = SafeArrayDestroy(sa);
+        let _ = SafeArrayUnaccessData(sa);
         Some(key)
     }
 }
@@ -443,15 +456,17 @@ impl DesktopDriver {
         // Changes are taken on every read, so what a full read covered never reaches a later refresh.
         let refreshable = trusted && !all && self.cache.lock().unwrap().get(handle).is_some_and(|c| c.parts.is_some());
         if refreshable && events::flush(FLUSH_MAX) {
-            // Events queued before the look now count in both the version and the changes.
-            v = version(h);
-            if let events::Dirty::Partial(reported) = events::take_dirty(h)
+            // Events queued before the look now count in both the version and the changes atomically.
+            let (generation, dirty) = events::take_dirty_with_generation(h);
+            v = version_with_gen(h, generation);
+            if let events::Dirty::Partial(reported) = dirty
                 && let Some(snap) = self.refresh(handle, h, v, &reported)
             {
                 return Ok((snap, true));
             }
         } else {
-            events::take_dirty(h);
+            let (generation, _) = events::take_dirty_with_generation(h);
+            v = version_with_gen(h, generation);
         }
         // Read before the walk like the version: a child window added during it fails the next layout check.
         let layout = (trusted && !all).then(|| (children(h), frame_look(h), win::popups_over(h).is_empty()));

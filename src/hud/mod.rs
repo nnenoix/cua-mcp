@@ -285,9 +285,13 @@ fn place_above_target(h: HWND, target: Option<HWND>, bounds: [i32; 4], show: boo
                 continue;
             }
             if !target_top && is_topmost(p) {
+                let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
                 return SetWindowPos(h, Some(HWND_TOP), 0, 0, 0, 0, flags).is_ok();
             }
             if SetWindowPos(h, Some(p), 0, 0, 0, 0, flags).is_ok() {
+                if !target_top && is_topmost(h) {
+                    let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, flags);
+                }
                 return true;
             }
             // UIPI or transient failure inserting after `p`: refuse to jump above `p` if it covers the HUD.

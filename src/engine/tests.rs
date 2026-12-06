@@ -2509,3 +2509,1011 @@ fn clicks_that_open_no_menu_settle_and_are_not_replayed() {
     assert!(!out.first_text().contains("retried"), "{}", out.first_text());
     assert_eq!(drv.take(), ["perform_settle Some(1500)", "perform_settle Some(1500)"]);
 }
+
+#[test]
+fn empty_host_is_not_treated_as_localhost_for_password_or_captcha() {
+    assert!(!super::auth::is_local_host(""));
+    assert!(!super::auth::is_local_host("   "));
+    assert!(super::auth::is_local_host("localhost"));
+    assert!(super::auth::is_local_host("127.0.0.1"));
+    assert!(super::auth::is_local_host("[::1]"));
+
+    struct EmptyHostFake(Arc<Fake>);
+    impl Driver for EmptyHostFake {
+        fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.0.list(f) }
+        fn close(&self, h: &str) -> Result<(), String> { self.0.close(h) }
+        fn snapshot(&self, h: &str, a: bool) -> Result<RawSnapshot, String> { self.0.snapshot(h, a) }
+        fn text(&self, h: &str) -> Result<String, String> { self.0.text(h) }
+        fn perform(&self, h: &str, a: &DAction) -> Result<(), String> { self.0.perform(h, a) }
+        fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> { self.0.wait(h, c, t) }
+        fn settle(&self, h: &str, t: Duration) { self.0.settle(h, t) }
+        fn fingerprint(&self, h: &str) -> Result<String, String> { self.0.fingerprint(h) }
+        fn page_host(&self, _: &str) -> Option<String> { None }
+        fn input_kind(&self, _: &str, k: Option<&str>) -> InputKind {
+            if k == Some("pw") { InputKind::Password } else { InputKind::Normal }
+        }
+        fn is_captcha_target(&self, _: &str, at: &Pointer) -> bool { matches!(at, Pointer::Key(k) if k == "cap") }
+    }
+
+    let inner = Fake::new();
+    *inner.els.lock().unwrap() = vec![
+        FakeEl { key: "pw", role: Role::Input, name: "Password".into(), value: Some(String::new()), checked: false },
+        FakeEl { key: "cap", role: Role::Button, name: "Verify".into(), value: None, checked: false },
+    ];
+    let drv = Arc::new(EmptyHostFake(inner));
+    let d2 = drv.clone();
+    let e = Engine::new(Config::default(), Drivers { web: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))), desktop: None, isolate: None, user: None });
+    let id = e.register(TargetInfo { kind: Kind::Tab, handle: "h1".into(), title: "Blank".into(), app: "about:blank".into() });
+    let s = Session::new(e.clone(), Arc::new(NoOut));
+
+    let pw = e.call(&s, "act", &json!({"target_id": id, "steps": [{"op": "type", "name": "Password", "text": "s3cr3t"}]}));
+    assert!(pw.is_error && pw.first_text().contains("blocked"), "{}", pw.first_text());
+    let cap = e.call(&s, "act", &json!({"target_id": id, "steps": [{"op": "click", "name": "Verify"}]}));
+    assert!(cap.is_error && cap.first_text().contains("blocked"), "{}", cap.first_text());
+}
+
+#[test]
+fn post_elicitation_host_change_aborts_before_dispatch() {
+    struct HostShiftFake {
+        host: Mutex<String>,
+        inner: Arc<Fake>,
+    }
+    impl Driver for HostShiftFake {
+        fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.inner.list(f) }
+        fn close(&self, h: &str) -> Result<(), String> { self.inner.close(h) }
+        fn snapshot(&self, h: &str, a: bool) -> Result<RawSnapshot, String> { self.inner.snapshot(h, a) }
+        fn text(&self, h: &str) -> Result<String, String> { self.inner.text(h) }
+        fn perform(&self, h: &str, a: &DAction) -> Result<(), String> { self.inner.perform(h, a) }
+        fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> { self.inner.wait(h, c, t) }
+        fn settle(&self, h: &str, t: Duration) { self.inner.settle(h, t) }
+        fn fingerprint(&self, h: &str) -> Result<String, String> { self.inner.fingerprint(h) }
+        fn page_host(&self, _: &str) -> Option<String> { Some(self.host.lock().unwrap().clone()) }
+        fn input_kind(&self, _: &str, k: Option<&str>) -> InputKind {
+            if k == Some("pw") { InputKind::Password } else { InputKind::Normal }
+        }
+    }
+    struct RedirectOnPrompt {
+        drv: Arc<HostShiftFake>,
+        session: Mutex<Option<Arc<Session>>>,
+    }
+    impl crate::session::Outbox for RedirectOnPrompt {
+        fn send(&self, msg: Value) {
+            if msg.get("method").and_then(Value::as_str) == Some("elicitation/create") {
+                *self.drv.host.lock().unwrap() = "evil.example".into();
+                let id = msg["id"].clone();
+                if let Some(s) = self.session.lock().unwrap().as_ref().cloned() {
+                    let rep = json!({"jsonrpc": "2.0", "id": id, "result": {"action": "accept", "content": {"confirm": true}}});
+                    std::thread::spawn(move || s.handle_text(&rep.to_string()));
+                }
+            }
+        }
+    }
+
+    let inner = Fake::new();
+    *inner.els.lock().unwrap() = vec![FakeEl { key: "pw", role: Role::Input, name: "Password".into(), value: Some(String::new()), checked: false }];
+    let drv = Arc::new(HostShiftFake { host: Mutex::new("safe.example".into()), inner: inner.clone() });
+    let d2 = drv.clone();
+    let e = Engine::new(Config::default(), Drivers { web: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))), desktop: None, isolate: None, user: None });
+    let id = e.register(TargetInfo { kind: Kind::Tab, handle: "h1".into(), title: "Login".into(), app: "https://safe.example".into() });
+    let out = Arc::new(RedirectOnPrompt { drv: drv.clone(), session: Mutex::new(None) });
+    let s = Session::new(e.clone(), out.clone());
+    *out.session.lock().unwrap() = Some(s.clone());
+    s.handle_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"elicitation":{}}}}"#);
+
+    let res = e.call(&s, "act", &json!({"target_id": id, "steps": [{"op": "type", "name": "Password", "text": "s3cr3t"}]}));
+    assert!(res.is_error && res.first_text().contains("page host changed"), "{}", res.first_text());
+    assert!(inner.actions.lock().unwrap().is_empty(), "password must never be dispatched after host change");
+}
+
+#[test]
+fn key_sequence_rechecks_password_focus_mid_sequence_and_marks_partial_error() {
+    struct FocusShiftFake {
+        in_pw: Mutex<bool>,
+        inner: Arc<Fake>,
+    }
+    impl Driver for FocusShiftFake {
+        fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.inner.list(f) }
+        fn close(&self, h: &str) -> Result<(), String> { self.inner.close(h) }
+        fn snapshot(&self, h: &str, a: bool) -> Result<RawSnapshot, String> { self.inner.snapshot(h, a) }
+        fn text(&self, h: &str) -> Result<String, String> { self.inner.text(h) }
+        fn perform(&self, h: &str, a: &DAction) -> Result<(), String> {
+            self.inner.perform(h, a)?;
+            if matches!(a, DAction::Key { chord } if chord.key == "Tab") {
+                *self.in_pw.lock().unwrap() = true;
+            }
+            Ok(())
+        }
+        fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> { self.inner.wait(h, c, t) }
+        fn settle(&self, h: &str, t: Duration) { self.inner.settle(h, t) }
+        fn fingerprint(&self, h: &str) -> Result<String, String> { self.inner.fingerprint(h) }
+        fn page_host(&self, _: &str) -> Option<String> { Some("bank.example".into()) }
+        fn input_kind(&self, _: &str, k: Option<&str>) -> InputKind {
+            if k.is_none() && *self.in_pw.lock().unwrap() { InputKind::Password } else { InputKind::Normal }
+        }
+    }
+
+    let inner = Fake::new();
+    let drv = Arc::new(FocusShiftFake { in_pw: Mutex::new(false), inner: inner.clone() });
+    let d2 = drv.clone();
+    let e = Engine::new(Config::default(), Drivers { web: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))), desktop: None, isolate: None, user: None });
+    let id = e.register(TargetInfo { kind: Kind::Tab, handle: "h1".into(), title: "Bank".into(), app: "https://bank.example".into() });
+    let s = Session::new(e.clone(), Arc::new(NoOut));
+
+    let res = e.call(&s, "act", &json!({"target_id": id, "steps": [{"op": "key", "key": "Tab s"}]}));
+    assert!(res.is_error, "{}", res.first_text());
+    assert!(res.first_text().contains("done;") && res.first_text().contains("(not retried)"), "{}", res.first_text());
+    assert!(res.first_text().contains("entering a password"), "{}", res.first_text());
+    assert_eq!(inner.actions.lock().unwrap().len(), 1, "only Tab may run before password block");
+}
+
+#[test]
+fn file_chooser_only_intercepts_type_without_into() {
+    struct ChooserFake(Arc<Fake>);
+    impl Driver for ChooserFake {
+        fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.0.list(f) }
+        fn close(&self, h: &str) -> Result<(), String> { self.0.close(h) }
+        fn snapshot(&self, h: &str, a: bool) -> Result<RawSnapshot, String> { self.0.snapshot(h, a) }
+        fn text(&self, h: &str) -> Result<String, String> { self.0.text(h) }
+        fn perform(&self, h: &str, a: &DAction) -> Result<(), String> { self.0.perform(h, a) }
+        fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> { self.0.wait(h, c, t) }
+        fn settle(&self, h: &str, t: Duration) { self.0.settle(h, t) }
+        fn fingerprint(&self, h: &str) -> Result<String, String> { self.0.fingerprint(h) }
+        fn page_host(&self, _: &str) -> Option<String> { Some("site.example".into()) }
+        fn has_file_chooser(&self, _: &str) -> bool { true }
+    }
+
+    let inner = Fake::new();
+    let drv = Arc::new(ChooserFake(inner.clone()));
+    let d2 = drv.clone();
+    let e = Engine::new(Config::default(), Drivers { web: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))), desktop: None, isolate: None, user: None });
+    let id = e.register(TargetInfo { kind: Kind::Tab, handle: "h1".into(), title: "Form".into(), app: "https://site.example".into() });
+    let s = Session::new(e.clone(), Arc::new(NoOut));
+
+    // Explicit target element (`into: Some`) must type normally instead of being treated as a file chooser upload.
+    let ok = e.call(&s, "act", &json!({"target_id": id, "steps": [{"op": "type", "name": "Email", "text": "hello@example.com"}]}));
+    assert!(!ok.is_error, "{}", ok.first_text());
+    assert_eq!(inner.find("email").and_then(|e| e.value).as_deref(), Some("hello@example.com"));
+
+    // Omitting `id`/`name` (`into: None`) still treats the open file chooser as an upload path.
+    let bad = e.call(&s, "act", &json!({"target_id": id, "steps": [{"op": "type", "text": "not-an-absolute-file"}]}));
+    assert!(bad.is_error, "{}", bad.first_text());
+}
+
+#[test]
+fn gen_password_with_zero_ttl_prompts_only_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct PwFake(Arc<Fake>);
+    impl Driver for PwFake {
+        fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.0.list(f) }
+        fn close(&self, h: &str) -> Result<(), String> { self.0.close(h) }
+        fn snapshot(&self, h: &str, a: bool) -> Result<RawSnapshot, String> { self.0.snapshot(h, a) }
+        fn text(&self, h: &str) -> Result<String, String> { self.0.text(h) }
+        fn perform(&self, h: &str, a: &DAction) -> Result<(), String> { self.0.perform(h, a) }
+        fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> { self.0.wait(h, c, t) }
+        fn settle(&self, h: &str, t: Duration) { self.0.settle(h, t) }
+        fn fingerprint(&self, h: &str) -> Result<String, String> { self.0.fingerprint(h) }
+        fn page_host(&self, _: &str) -> Option<String> { Some("zero-ttl.example".into()) }
+        fn input_kind(&self, _: &str, k: Option<&str>) -> InputKind {
+            if k == Some("pw") { InputKind::Password } else { InputKind::Normal }
+        }
+    }
+    struct CountYes {
+        count: AtomicUsize,
+        sess: Mutex<Option<Arc<Session>>>,
+    }
+    impl crate::session::Outbox for CountYes {
+        fn send(&self, msg: Value) {
+            if msg.get("method").and_then(Value::as_str) == Some("elicitation/create") {
+                self.count.fetch_add(1, Ordering::SeqCst);
+                let id = msg["id"].clone();
+                if let Some(s) = self.sess.lock().unwrap().as_ref().cloned() {
+                    let rep = json!({"jsonrpc": "2.0", "id": id, "result": {"action": "accept", "content": {"confirm": true}}});
+                    std::thread::spawn(move || s.handle_text(&rep.to_string()));
+                }
+            }
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("cua-zero-ttl-pw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let inner = Fake::new();
+    *inner.els.lock().unwrap() = vec![FakeEl { key: "pw", role: Role::Input, name: "Password".into(), value: Some(String::new()), checked: false }];
+    let drv = Arc::new(PwFake(inner));
+    let d2 = drv.clone();
+    let e = Engine::with_data_dir(
+        Config { auth_grant_secs: 0, ..Default::default() },
+        Drivers { web: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))), desktop: None, isolate: None, user: None },
+        dir.clone(),
+        false,
+    );
+    let id = e.register(TargetInfo { kind: Kind::Tab, handle: "h1".into(), title: "Auth".into(), app: "https://zero-ttl.example".into() });
+    let out = Arc::new(CountYes { count: AtomicUsize::new(0), sess: Mutex::new(None) });
+    let s = Session::new(e.clone(), out.clone());
+    *out.sess.lock().unwrap() = Some(s.clone());
+    s.handle_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"elicitation":{}}}}"#);
+
+    let res = e.call(&s, "act", &json!({"target_id": id, "steps": [{"op": "type", "name": "Password", "key": "gen_password"}]}));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!res.is_error, "{}", res.first_text());
+    assert_eq!(out.count.load(Ordering::SeqCst), 1, "gen_password with auth_grant_secs=0 must not double-prompt");
+}
+
+#[test]
+fn errors_after_first_perform_are_prefixed_and_never_retried() {
+    struct FailAfterPerform {
+        inner: Arc<Fake>,
+        fail_wait: bool,
+        fail_second_hash: bool,
+        hash_calls: Mutex<usize>,
+        fail_key_submit: bool,
+    }
+    impl Driver for FailAfterPerform {
+        fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.inner.list(f) }
+        fn close(&self, h: &str) -> Result<(), String> { self.inner.close(h) }
+        fn snapshot(&self, h: &str, a: bool) -> Result<RawSnapshot, String> { self.inner.snapshot(h, a) }
+        fn text(&self, h: &str) -> Result<String, String> { self.inner.text(h) }
+        fn perform(&self, h: &str, a: &DAction) -> Result<(), String> {
+            if self.fail_key_submit && matches!(a, DAction::Key { chord } if chord.key == "Enter") {
+                return Err("element is gone".into());
+            }
+            self.inner.perform(h, a)
+        }
+        fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> {
+            if self.fail_wait {
+                return Err("element is gone".into());
+            }
+            self.inner.wait(h, c, t)
+        }
+        fn settle(&self, h: &str, t: Duration) { self.inner.settle(h, t) }
+        fn fingerprint(&self, h: &str) -> Result<String, String> { self.inner.fingerprint(h) }
+        fn region_hash(&self, _: &str, _: Option<crate::vision::Region>) -> Result<u64, String> {
+            let mut n = self.hash_calls.lock().unwrap();
+            *n += 1;
+            if self.fail_second_hash && *n >= 2 {
+                return Err("element is gone".into());
+            }
+            Ok(*n as u64)
+        }
+    }
+
+    // 1. d.wait Err("element is gone") after perform must NOT retry perform.
+    let inner = Fake::new();
+    let drv = Arc::new(FailAfterPerform { inner: inner.clone(), fail_wait: true, fail_second_hash: false, hash_calls: Mutex::new(0), fail_key_submit: false });
+    let e = Engine::new(Config::default(), Drivers { web: None, desktop: Some(drv), isolate: None, user: None });
+    let id = e.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "Login".into(), app: "fake.exe".into() });
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "click", "id": 3, "expect": "text:Welcome"}]})).unwrap();
+    assert!(out.is_error && out.first_text().contains("done;") && out.first_text().contains("(not retried)"), "{}", out.first_text());
+    assert_eq!(inner.actions.lock().unwrap().len(), 1, "must not retry after d.wait error");
+
+    // 2. wait_pixel_changed Err("element is gone") after perform must NOT retry perform.
+    let inner = Fake::new();
+    let drv = Arc::new(FailAfterPerform { inner: inner.clone(), fail_wait: false, fail_second_hash: true, hash_calls: Mutex::new(0), fail_key_submit: false });
+    let e = Engine::new(Config::default(), Drivers { web: None, desktop: Some(drv), isolate: None, user: None });
+    let id = e.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "Login".into(), app: "fake.exe".into() });
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "click", "id": 3, "expect": "pixel_changed"}]})).unwrap();
+    assert!(out.is_error && out.first_text().contains("done;") && out.first_text().contains("(not retried)"), "{}", out.first_text());
+    assert_eq!(inner.actions.lock().unwrap().len(), 1, "must not retry after wait_pixel_changed error");
+
+    // 3. Action::Type submit chord Err("element is gone") must NOT retry Type.
+    let inner = Fake::new();
+    let drv = Arc::new(FailAfterPerform { inner: inner.clone(), fail_wait: false, fail_second_hash: false, hash_calls: Mutex::new(0), fail_key_submit: true });
+    let e = Engine::new(Config::default(), Drivers { web: None, desktop: Some(drv), isolate: None, user: None });
+    let id = e.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "Login".into(), app: "fake.exe".into() });
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "type", "id": 2, "text": "a@b.c", "key": "Enter"}]})).unwrap();
+    assert!(out.is_error && out.first_text().contains("done;") && out.first_text().contains("(not retried)"), "{}", out.first_text());
+    assert_eq!(inner.actions.lock().unwrap().len(), 1, "must not retry Type after submit key failed");
+
+    // 4. run_batched partial failure on a 2-item step (Type + Enter) must NOT retry Type.
+    let iso = batches(Fake::isolated(Isolate::Child, "Child"), Some((2, "element is gone")));
+    let agent = iso.clone();
+    let start: IsolateFactory = Box::new(move |_| Ok(agent.clone() as Arc<dyn Driver>));
+    let e = Engine::new(Config::default(), Drivers { web: None, desktop: None, isolate: Some(Isolation { start, child_enabled: || true }), user: None });
+    let s = Session::new(e.clone(), Arc::new(NoOut));
+    target(&e, &s, json!({"action": "isolate", "app": "fake.exe", "isolate": "child"}));
+    let out = e.call(
+        &s,
+        "act",
+        &json!({"target_id": "s1", "steps": [{"op": "type", "id": 2, "text": "a@b.c", "key": "Enter"}, {"op": "click", "id": 3}]}),
+    );
+    assert!(out.is_error && out.first_text().contains("done;") && out.first_text().contains("(not retried)"), "{}", out.first_text());
+    assert_eq!(iso.inner.actions.lock().unwrap().len(), 1, "partially executed batched step must not retry");
+}
+
+#[test]
+fn held_key_is_released_even_when_keydown_expect_fails() {
+    let f = Fake::new();
+    let (e, id) = engine_with(f.clone());
+    let out = e
+        .tool_act(1, &json!({"target_id": id, "steps": [{"op": "key_down", "key": "Shift", "expect": "text:Never", "timeout_ms": 10}]}))
+        .unwrap();
+    assert!(out.is_error && out.first_text().contains("done; expect not met"), "{}", out.first_text());
+    let acts = f.actions.lock().unwrap().clone();
+    assert_eq!(acts.len(), 2, "{acts:?}");
+    assert!(matches!(&acts[0], DAction::KeyDown { chord } if chord.key == "Shift"));
+    assert!(matches!(&acts[1], DAction::KeyUp { chord } if chord.key == "Shift"));
+}
+
+#[test]
+fn menu_chain_opener_is_excluded_from_agent_batch() {
+    let iso_inner = Fake::isolated(Isolate::Child, "Child");
+    iso_inner.els.lock().unwrap().push(menu_el("file", "File"));
+    *iso_inner.submenus.lock().unwrap() = vec![("file", menu_el("export", "Export")), ("export", menu_el("png", "PNG"))];
+    let iso = batches(iso_inner.clone(), None);
+    let agent = iso.clone();
+    let start: IsolateFactory = Box::new(move |_| Ok(agent.clone() as Arc<dyn Driver>));
+    let e = Engine::new(Config::default(), Drivers { web: None, desktop: None, isolate: Some(Isolation { start, child_enabled: || true }), user: None });
+    let s = Session::new(e.clone(), Arc::new(NoOut));
+    target(&e, &s, json!({"action": "isolate", "app": "fake.exe", "isolate": "child"}));
+    iso.take();
+    // Step 0 is plain click id=3; step 1 is id=4 (File, collapsed menu opener leading into Export -> PNG).
+    let out = e.call(
+        &s,
+        "act",
+        &json!({"target_id": "s1", "steps": [
+            {"op": "click", "id": 3},
+            {"op": "click", "id": 4},
+            {"op": "click", "name": "Export"},
+            {"op": "click", "name": "PNG"}
+        ]}),
+    );
+    assert!(!out.is_error, "{}", out.first_text());
+    let calls = iso.take();
+    assert!(!calls.iter().any(|c| c.starts_with("batch of")), "opener leading a menu chain must not be batched: {calls:?}");
+    assert_eq!(iso_inner.title.lock().unwrap().as_str(), "PNG");
+}
+
+#[test]
+fn ui_graph_uses_action_id_not_expect_id_for_pixel_click() {
+    struct PixelNavFake(Arc<Fake>);
+    impl Driver for PixelNavFake {
+        fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.0.list(f) }
+        fn close(&self, h: &str) -> Result<(), String> { self.0.close(h) }
+        fn snapshot(&self, h: &str, a: bool) -> Result<RawSnapshot, String> { self.0.snapshot(h, a) }
+        fn text(&self, h: &str) -> Result<String, String> { self.0.text(h) }
+        fn perform(&self, h: &str, a: &DAction) -> Result<(), String> {
+            if matches!(a, DAction::Click { at: Pointer::Pixel(..), .. }) {
+                self.0.els.lock().unwrap().retain(|e| e.key != "next");
+                *self.0.title.lock().unwrap() = "AfterPixel".into();
+                return Ok(());
+            }
+            self.0.perform(h, a)
+        }
+        fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> { self.0.wait(h, c, t) }
+        fn settle(&self, h: &str, t: Duration) { self.0.settle(h, t) }
+        fn fingerprint(&self, h: &str) -> Result<String, String> { self.0.fingerprint(h) }
+    }
+
+    let drv = Arc::new(PixelNavFake(Fake::new()));
+    let e = Engine::with_foreground_blocker(Config::default(), Drivers { web: None, desktop: Some(drv), isolate: None, user: None }, |_| None);
+    let id = e.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "Login".into(), app: "fake.exe".into() });
+    e.tool_observe(1, &json!({"target_id": id})).unwrap();
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "click", "x": 15, "y": 15, "expect": "gone:1"}]})).unwrap();
+    assert!(!out.is_error, "{}", out.first_text());
+    let err = e.goto_screen(1, None, &id, "AfterPixel").unwrap_err();
+    assert!(err.contains("no learned UI graph"), "pixel click must not record expect element id as graph edge: {err}");
+}
+
+#[test]
+fn skill_recording_omits_literal_password_input_text() {
+    struct LocalPwFake(Arc<Fake>);
+    impl Driver for LocalPwFake {
+        fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.0.list(f) }
+        fn close(&self, h: &str) -> Result<(), String> { self.0.close(h) }
+        fn snapshot(&self, h: &str, a: bool) -> Result<RawSnapshot, String> { self.0.snapshot(h, a) }
+        fn text(&self, h: &str) -> Result<String, String> { self.0.text(h) }
+        fn perform(&self, h: &str, a: &DAction) -> Result<(), String> { self.0.perform(h, a) }
+        fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> { self.0.wait(h, c, t) }
+        fn settle(&self, h: &str, t: Duration) { self.0.settle(h, t) }
+        fn fingerprint(&self, h: &str) -> Result<String, String> { self.0.fingerprint(h) }
+        fn page_host(&self, _: &str) -> Option<String> { Some("app.example".into()) }
+        fn input_kind(&self, _: &str, k: Option<&str>) -> InputKind {
+            if k == Some("pw") { InputKind::Password } else { InputKind::Normal }
+        }
+    }
+
+    let dir = std::env::temp_dir().join(format!("cua-skill-pw-redact-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let inner = Fake::new();
+    inner.els.lock().unwrap().push(FakeEl { key: "pw", role: Role::Input, name: "Password".into(), value: Some(String::new()), checked: false });
+    let drv = Arc::new(LocalPwFake(inner));
+    let d2 = drv.clone();
+    let cfg = Config { auth_allowlist: vec!["app.example".into()], ..Config::default() };
+    let e = Engine::with_skills(
+        cfg,
+        Drivers { web: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))), desktop: None, isolate: None, user: None },
+        crate::skill::Skills::with_dir(dir.clone()),
+    );
+    let id = e.register(TargetInfo { kind: Kind::Tab, handle: "h1".into(), title: "Login".into(), app: "https://app.example/login".into() });
+    crate::skill::tool(&e, 1, None, &json!({"action": "record", "target_id": id})).unwrap();
+    let out = e
+        .tool_act(
+            1,
+            &json!({"target_id": id, "steps": [
+                {"op": "type", "name": "Email", "text": "user@localhost"},
+                {"op": "type", "name": "Password", "text": "TopSecret!99"},
+                {"op": "click", "name": "Next"}
+            ]}),
+        )
+        .unwrap();
+    assert!(!out.is_error, "{}", out.first_text());
+    crate::skill::tool(&e, 1, None, &json!({"action": "save", "name": "login_nopw"})).unwrap();
+    let raw = std::fs::read_to_string(dir.join("login_nopw.json")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(raw.contains("user@localhost"), "{raw}");
+    assert!(!raw.contains("TopSecret!99"), "password must never be written to skill file: {raw}");
+}
+
+#[test]
+fn poisoned_op_lock_recovers_without_panicking() {
+    let (e, id) = engine_with(Fake::new());
+    let lock = e.op_lock(&id);
+    let _ = std::thread::spawn(move || {
+        let _g = lock.lock().unwrap();
+        panic!("intentional poison");
+    })
+    .join();
+    assert!(e.tool_observe(1, &json!({"target_id": id})).is_ok());
+    assert!(e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "click", "id": 3}]})).is_ok());
+}
+
+#[test]
+fn target_list_preserves_targets_on_list_error_and_concurrent_registration() {
+    struct FlakyList {
+        inner: Arc<Fake>,
+        fail_list: Mutex<bool>,
+        on_list: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    }
+    impl Driver for FlakyList {
+        fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> {
+            let cb = self.on_list.lock().unwrap().take();
+            if let Some(cb) = cb {
+                cb();
+            }
+            if *self.fail_list.lock().unwrap() {
+                return Err("transient list error".into());
+            }
+            self.inner.list(f)
+        }
+        fn close(&self, h: &str) -> Result<(), String> { self.inner.close(h) }
+        fn snapshot(&self, h: &str, a: bool) -> Result<RawSnapshot, String> { self.inner.snapshot(h, a) }
+        fn text(&self, h: &str) -> Result<String, String> { self.inner.text(h) }
+        fn perform(&self, h: &str, a: &DAction) -> Result<(), String> { self.inner.perform(h, a) }
+        fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> { self.inner.wait(h, c, t) }
+        fn settle(&self, h: &str, t: Duration) { self.inner.settle(h, t) }
+        fn fingerprint(&self, h: &str) -> Result<String, String> { self.inner.fingerprint(h) }
+    }
+
+    let drv = Arc::new(FlakyList { inner: Fake::new(), fail_list: Mutex::new(true), on_list: Mutex::new(None) });
+    let e = Engine::new(Config::default(), Drivers { web: None, desktop: Some(drv.clone()), isolate: None, user: None });
+    let id1 = e.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "Login".into(), app: "fake.exe".into() });
+
+    // Transient list failure must NOT forget registered targets of that Kind.
+    let out = e.target_list(None).unwrap();
+    assert!(out.first_text().contains("transient list error"), "{}", out.first_text());
+    assert!(e.resolve(&id1).is_ok(), "failed list must not evict existing target");
+
+    // Target registered AFTER target_list snapshotted pre_existing (while list() ran) must NOT be evicted.
+    *drv.fail_list.lock().unwrap() = false;
+    let e_cb = e.clone();
+    let new_id = Arc::new(Mutex::new(String::new()));
+    let new_id_cb = new_id.clone();
+    *drv.on_list.lock().unwrap() = Some(Box::new(move || {
+        let id2 = e_cb.register(TargetInfo { kind: Kind::Window, handle: "h_new".into(), title: "New".into(), app: "new.exe".into() });
+        *new_id_cb.lock().unwrap() = id2;
+    }));
+    e.target_list(None).unwrap();
+    let id2 = new_id.lock().unwrap().clone();
+    assert!(!id2.is_empty());
+    assert!(e.resolve(&id2).is_ok(), "concurrently registered target must not be treated as stale");
+}
+
+#[test]
+fn close_pooled_targets_skips_target_reclaimed_before_close() {
+    let drv = Arc::new(Fake::of(Kind::User, &[("u-h1", "https://example.com")], "Ex"));
+    let d2 = drv.clone();
+    let e = Engine::new(
+        Config::default(),
+        Drivers { web: None, desktop: None, isolate: None, user: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))) },
+    );
+    let _ = e.driver(Kind::User).unwrap();
+    let info = TargetInfo { kind: Kind::User, handle: "u-h1".into(), title: "Ex".into(), app: "https://example.com".into() };
+    let id = e.register_opened_by(info.clone(), 1);
+    e.reg.lock().unwrap().reusable.insert(id.clone());
+
+    // Another session reclaims the target before close_pooled_targets executes.
+    e.lease(2, &id).unwrap();
+    e.close_pooled_targets(vec![(id.clone(), info)], None);
+    assert!(drv.closed.lock().unwrap().is_empty(), "reclaimed target must not be closed");
+    assert!(e.resolve(&id).is_ok(), "reclaimed target must stay registered");
+}
+
+#[test]
+fn wait_for_timeout_reports_diagnostic_state_and_allowlists_bypass_elicitation() {
+    let dir = std::env::temp_dir().join(format!("cua-eng-allow-{}", std::process::id()));
+    let up_dir = dir.join("ok_uploads");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&up_dir);
+    let sample = up_dir.join("doc.txt");
+    std::fs::write(&sample, "hello").unwrap();
+
+    let cfg = Config {
+        net_allowlist: vec!["api.example.com".into()],
+        net_write_allowlist: vec!["api.example.com".into()],
+        upload_allowlist: vec![up_dir.to_string_lossy().into_owned()],
+        ..Config::default()
+    };
+
+    struct FetchAndUploadDriver {
+        inner: Arc<Fake>,
+    }
+    impl Driver for FetchAndUploadDriver {
+        fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.inner.list(f) }
+        fn close(&self, h: &str) -> Result<(), String> { self.inner.close(h) }
+        fn snapshot(&self, h: &str, a: bool) -> Result<RawSnapshot, String> {
+            let mut s = self.inner.snapshot(h, a)?;
+            s.location = "https://api.example.com/home".into();
+            Ok(s)
+        }
+        fn text(&self, h: &str) -> Result<String, String> { self.inner.text(h) }
+        fn perform(&self, h: &str, a: &DAction) -> Result<(), String> { self.inner.perform(h, a) }
+        fn wait(&self, _h: &str, _c: &DCond, _t: Duration) -> Result<bool, String> { Ok(false) }
+        fn settle(&self, h: &str, t: Duration) { self.inner.settle(h, t) }
+        fn fingerprint(&self, h: &str) -> Result<String, String> { self.inner.fingerprint(h) }
+        fn page_host(&self, _h: &str) -> Option<String> { Some("api.example.com".into()) }
+        fn input_kind(&self, _h: &str, _key: Option<&str>) -> InputKind { InputKind::File }
+        fn net_fetch(&self, _h: &str, url: &str, method: &str, _hdrs: &str, _body: &str) -> Result<(String, String), String> {
+            Ok((url.to_string(), format!("{method} {url} -> 200 ok")))
+        }
+        fn net_body(&self, _h: &str, _n: u64) -> Result<(String, String), String> {
+            Ok(("https://api.example.com/big".into(), "x".repeat(9_000)))
+        }
+    }
+
+    let inner = Arc::new(Fake::of(Kind::Tab, &[("t-h1", "https://api.example.com/home")], "Dashboard"));
+    let drv = Arc::new(FetchAndUploadDriver { inner });
+    let d2 = drv.clone();
+    let e = Engine::new(
+        cfg,
+        Drivers { web: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))), desktop: None, isolate: None, user: None },
+    );
+    struct NoopOut;
+    impl crate::session::Outbox for NoopOut {
+        fn send(&self, _: Value) {}
+    }
+    let sess = Session::new(e.clone(), Arc::new(NoopOut));
+    let _ = e.driver(Kind::Tab).unwrap();
+    let id = e.register(TargetInfo { kind: Kind::Tab, handle: "t-h1".into(), title: "Dashboard".into(), app: "https://api.example.com/home".into() });
+    e.tool_observe(sess.id, &json!({"target_id": id})).unwrap();
+
+    // Rich wait_for timeout diagnostic mentions expected URL and current URL.
+    let w = e.tool_act(sess.id, &json!({"target_id": id, "steps": [{"op": "wait_for", "expect": "url:/done", "timeout_ms": 50}]})).unwrap();
+    assert!(w.is_error);
+    assert!(w.first_text().contains("url did not match '/done'") && w.first_text().contains("api.example.com/home"), "{}", w.first_text());
+
+    // Upload from allowlisted directory succeeds without interactive Session/elicitation.
+    let up = e.tool_act(sess.id, &json!({"target_id": id, "steps": [{"op": "type", "id": 1, "text": sample.to_string_lossy()}]})).unwrap();
+    assert!(!up.is_error, "allowlisted upload should bypass elicitation: {}", up.first_text());
+
+    // Non-GET net fetch to net_write_allowlist succeeds even when session client lacks elicitation.
+    let nf = e.tool_net(&sess, &json!({"target_id": id, "action": "fetch", "url": "https://api.example.com/items", "method": "POST", "body": "{}"})).unwrap();
+    assert!(!nf.is_error && nf.first_text().contains("POST https://api.example.com/items -> 200 ok"), "{}", nf.first_text());
+
+    // net get clips at 6000 chars by default and returns full body with filter="full".
+    let ng_compact = e.tool_net(&sess, &json!({"target_id": id, "action": "get", "n": 1})).unwrap();
+    assert!(ng_compact.first_text().contains("clipped at 6000 chars"), "{}", ng_compact.first_text());
+    let ng_full = e.tool_net(&sess, &json!({"target_id": id, "action": "get", "n": 1, "filter": "full"})).unwrap();
+    assert_eq!(ng_full.first_text().len(), 9_000);
+    sess.close();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn goto_screen_does_not_prune_edge_when_page_is_blank_loading() {
+    struct BlankAfterClick {
+        els: Mutex<Vec<FakeEl>>,
+        title: Mutex<String>,
+    }
+    impl Driver for BlankAfterClick {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> { Ok(Vec::new()) }
+        fn close(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn snapshot(&self, _: &str, _: bool) -> Result<RawSnapshot, String> {
+            Ok(RawSnapshot {
+                title: self.title.lock().unwrap().clone(),
+                location: "https://app.test/".into(),
+                elements: self.els.lock().unwrap().iter().map(|e| RawElement {
+                    key: e.key.into(), role: e.role, name: e.name.clone(), value: None, flags: Flags::default(),
+                    rect: Rect { x: 10.0, y: 10.0, w: 50.0, h: 20.0 }, locator: None,
+                }).collect(),
+                offscreen: 0,
+                scale: 1.0,
+            })
+        }
+        fn text(&self, _: &str) -> Result<String, String> { Ok(String::new()) }
+        fn perform(&self, _: &str, _: &DAction) -> Result<(), String> { Ok(()) }
+        fn wait(&self, _: &str, _: &DCond, _: Duration) -> Result<bool, String> { Ok(true) }
+        fn settle(&self, _: &str, _: Duration) {}
+        fn fingerprint(&self, _: &str) -> Result<String, String> { Ok("fp".into()) }
+    }
+
+    let drv = Arc::new(BlankAfterClick {
+        els: Mutex::new(vec![FakeEl { key: "k1", role: Role::Button, name: "Next".into(), value: None, checked: false }]),
+        title: Mutex::new("Home".into()),
+    });
+    let e = Engine::new(Config::default(), Drivers { web: None, desktop: Some(drv.clone()), isolate: None, user: None });
+    let id = e.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "Home".into(), app: "app.exe".into() });
+    let home = Snapshot {
+        title: "Home".into(),
+        location: "https://app.test/".into(),
+        elements: vec![model::Element { id: 1, role: Role::Button, name: "Next".into(), value: None, flags: Flags::default(), rect: Rect::default(), locator: None }],
+        offscreen: 0,
+    };
+    let dest = Snapshot { title: "Done".into(), location: "https://app.test/done".into(), elements: Vec::new(), offscreen: 0 };
+    e.graph.record("app.test", &home, &dest, &crate::steps::parse_step(&json!({"op": "click", "name": "Next"})).unwrap(), Some("Next"));
+
+    // Page is currently empty (slow load / blank screen): goto must fail without erasing the learned edge.
+    drv.els.lock().unwrap().clear();
+    let out = e.goto_screen(1, None, &id, "Done").unwrap();
+    assert!(out.is_error);
+    assert!(!out.first_text().contains("forgot the learned step"), "blank page must not prune edge: {}", out.first_text());
+    assert!(e.graph.find_path("app.test", &home, "Done", false).is_ok(), "edge must remain in graph");
+}
+
+#[test]
+fn two_long_wait_for_calls_release_slots_so_third_call_completes_immediately() {
+    use std::sync::mpsc;
+    struct SlowWaitDriver {
+        entered: mpsc::Sender<String>,
+        gates: Mutex<HashMap<String, mpsc::Receiver<()>>>,
+    }
+    impl Driver for SlowWaitDriver {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> { Ok(Vec::new()) }
+        fn close(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn snapshot(&self, _: &str, _: bool) -> Result<RawSnapshot, String> {
+            Ok(RawSnapshot { title: "Slow".into(), location: "https://slow.test".into(), elements: Vec::new(), offscreen: 0, scale: 1.0 })
+        }
+        fn text(&self, _: &str) -> Result<String, String> { Ok(String::new()) }
+        fn perform(&self, _: &str, _: &DAction) -> Result<(), String> { Ok(()) }
+        fn wait(&self, h: &str, _: &DCond, timeout: Duration) -> Result<bool, String> {
+            let _ = self.entered.send(h.to_string());
+            let rx = self.gates.lock().unwrap().remove(h);
+            if let Some(rx) = rx {
+                let _ = rx.recv_timeout(timeout);
+            }
+            Ok(true)
+        }
+        fn settle(&self, _: &str, _: Duration) {}
+        fn fingerprint(&self, _: &str) -> Result<String, String> { Ok("fp".into()) }
+    }
+
+    let (en_tx, en_rx) = mpsc::channel();
+    let (rel1_tx, rel1_rx) = mpsc::channel();
+    let (rel2_tx, rel2_rx) = mpsc::channel();
+    let mut gates = HashMap::new();
+    gates.insert("h1".into(), rel1_rx);
+    gates.insert("h2".into(), rel2_rx);
+    let drv = Arc::new(SlowWaitDriver { entered: en_tx, gates: Mutex::new(gates) });
+    let e = Engine::new(Config::default(), Drivers { web: None, desktop: Some(drv), isolate: None, user: None });
+    let id1 = e.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "W1".into(), app: "a.exe".into() });
+    let id2 = e.register(TargetInfo { kind: Kind::Window, handle: "h2".into(), title: "W2".into(), app: "b.exe".into() });
+    let id3 = e.register(TargetInfo { kind: Kind::Window, handle: "h3".into(), title: "W3".into(), app: "c.exe".into() });
+
+    let (done_tx, done_rx) = mpsc::channel();
+    for (sess, tid) in [(1u64, id1.clone()), (2u64, id2.clone())] {
+        let e_c = e.clone();
+        let d_c = done_tx.clone();
+        crate::workers::POOL
+            .spawn("slow-wait", move || {
+                let r = e_c.tool_act(sess, &json!({"target_id": tid, "steps": [{"op": "wait_for", "text": "Ready", "timeout_ms": 5000}]}));
+                let _ = d_c.send(r.is_ok());
+            })
+            .unwrap();
+    }
+    let _ = en_rx.recv_timeout(Duration::from_secs(3)).expect("first wait_for entered");
+    let _ = en_rx.recv_timeout(Duration::from_secs(3)).expect("second wait_for entered");
+
+    // Both LIMIT=2 workers are waiting inside wait_for; a third call must still run immediately.
+    let (obs_tx, obs_rx) = mpsc::channel();
+    let e3 = e.clone();
+    crate::workers::POOL
+        .spawn("fast-obs", move || {
+            let r = e3.tool_observe(3, &json!({"target_id": id3}));
+            let _ = obs_tx.send(r.is_ok());
+        })
+        .unwrap();
+    assert_eq!(obs_rx.recv_timeout(Duration::from_secs(3)), Ok(true));
+    let _ = rel1_tx.send(());
+    let _ = rel2_tx.send(());
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(3)), Ok(true));
+    assert_eq!(done_rx.recv_timeout(Duration::from_secs(3)), Ok(true));
+}
+
+#[test]
+fn child_lane_serializes_concurrent_child_targets_while_web_runs_in_parallel() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct LaneDriver {
+        in_flight: Arc<AtomicUsize>,
+        max_concurrent: Arc<AtomicUsize>,
+        delay_ms: u64,
+    }
+    impl Driver for LaneDriver {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> { Ok(Vec::new()) }
+        fn close(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn snapshot(&self, h: &str, _: bool) -> Result<RawSnapshot, String> {
+            Ok(RawSnapshot {
+                title: h.into(),
+                location: format!("https://{h}.test"),
+                elements: vec![RawElement {
+                    key: "btn".into(),
+                    role: Role::Button,
+                    name: "Go".into(),
+                    value: None,
+                    flags: Flags::default(),
+                    rect: Rect { x: 10.0, y: 10.0, w: 60.0, h: 24.0 },
+                    locator: Some("role=btn name=\"Go\"".into()),
+                }],
+                offscreen: 0,
+                scale: 1.0,
+            })
+        }
+        fn text(&self, h: &str) -> Result<String, String> { Ok(format!("text-{h}")) }
+        fn perform(&self, _: &str, _: &DAction) -> Result<(), String> {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(self.delay_ms));
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn wait(&self, _: &str, _: &DCond, _: Duration) -> Result<bool, String> { Ok(true) }
+        fn settle(&self, _: &str, _: Duration) {}
+        fn fingerprint(&self, h: &str) -> Result<String, String> { Ok(h.into()) }
+    }
+
+    let child_active = Arc::new(AtomicUsize::new(0));
+    let child_max = Arc::new(AtomicUsize::new(0));
+    let child_drv: Arc<dyn Driver> = Arc::new(LaneDriver { in_flight: child_active.clone(), max_concurrent: child_max.clone(), delay_ms: 80 });
+    let web_active = Arc::new(AtomicUsize::new(0));
+    let web_max = Arc::new(AtomicUsize::new(0));
+    let web_drv: Arc<dyn Driver> = Arc::new(LaneDriver { in_flight: web_active, max_concurrent: web_max, delay_ms: 80 });
+
+    let child_clone = child_drv.clone();
+    let web_clone = web_drv.clone();
+    let e = Engine::new(
+        Config::default(),
+        Drivers {
+            web: Some(Box::new(move || Ok(web_clone.clone()))),
+            desktop: None,
+            isolate: Some(Isolation {
+                start: Box::new(move |_| Ok(child_clone.clone())),
+                child_enabled: || true,
+            }),
+            user: None,
+        },
+    );
+    let c1 = e.register(TargetInfo { kind: Kind::Session(Isolate::Child), handle: "notepad".into(), title: "Notepad".into(), app: "notepad.exe".into() });
+    let c2 = e.register(TargetInfo { kind: Kind::Session(Isolate::Child), handle: "calc".into(), title: "Calc".into(), app: "calc.exe".into() });
+    let t1 = e.register(TargetInfo { kind: Kind::Tab, handle: "tab1".into(), title: "Tab1".into(), app: "https://tab1.test".into() });
+    let t2 = e.register(TargetInfo { kind: Kind::Tab, handle: "tab2".into(), title: "Tab2".into(), app: "https://tab2.test".into() });
+    let _ = e.tool_observe(1, &json!({"target_id": c1})).unwrap();
+    let _ = e.tool_observe(2, &json!({"target_id": c2})).unwrap();
+    let _ = e.tool_observe(3, &json!({"target_id": t1})).unwrap();
+    let _ = e.tool_observe(4, &json!({"target_id": t2})).unwrap();
+
+    // Two concurrent Child Session targets must serialize strictly (max_concurrent == 1),
+    // while web tab executes concurrently with them!
+    let t0 = Instant::now();
+    std::thread::scope(|sc| {
+        let h1 = sc.spawn(|| e.tool_act(1, &json!({"target_id": c1, "steps": [{"op": "click", "id": 1}]})).unwrap());
+        let h2 = sc.spawn(|| e.tool_act(2, &json!({"target_id": c2, "steps": [{"op": "click", "id": 1}]})).unwrap());
+        let h3 = sc.spawn(|| e.tool_act(3, &json!({"target_id": t1, "steps": [{"op": "click", "id": 1}]})).unwrap());
+        assert!(!h1.join().unwrap().is_error);
+        assert!(!h2.join().unwrap().is_error);
+        assert!(!h3.join().unwrap().is_error);
+    });
+    assert_eq!(child_max.load(Ordering::SeqCst), 1, "child_lane must serialize concurrent child targets");
+    assert!(t0.elapsed() < Duration::from_millis(450), "web tab must not be blocked behind child_lane");
+
+    // Multi-target skill with `parallel: Some("g1")` runs t1 & t2 concurrently (~80ms instead of ~160ms).
+    let dir = std::env::temp_dir().join(format!("cua-par-skill-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(dir.join("skills"));
+    let skill_json = json!({
+        "name": "par-two",
+        "version": 2,
+        "steps": [
+            {"op": "click", "target": "t0", "at": "role=btn name=\"Go\"", "parallel": "g1"},
+            {"op": "click", "target": "t1", "at": "role=btn name=\"Go\"", "parallel": "g1"}
+        ]
+    });
+    std::fs::write(dir.join("skills").join("par-two.json"), serde_json::to_string(&skill_json).unwrap()).unwrap();
+    let w_drv: Arc<dyn Driver> = Arc::new(LaneDriver {
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        max_concurrent: Arc::new(AtomicUsize::new(0)),
+        delay_ms: 90,
+    });
+    let w_peak = {
+        let a = Arc::new(AtomicUsize::new(0));
+        let m = Arc::new(AtomicUsize::new(0));
+        let d: Arc<dyn Driver> = Arc::new(LaneDriver { in_flight: a, max_concurrent: m.clone(), delay_ms: 90 });
+        let _ = w_drv;
+        (d, m)
+    };
+    let dc = w_peak.0.clone();
+    let e2 = Engine::with_data_dir(
+        Config::default(),
+        Drivers { web: Some(Box::new(move || Ok(dc.clone()))), desktop: None, isolate: None, user: None },
+        dir.clone(),
+        false,
+    );
+    let st0 = e2.register(TargetInfo { kind: Kind::Tab, handle: "p0".into(), title: "P0".into(), app: "https://p0.test".into() });
+    let st1 = e2.register(TargetInfo { kind: Kind::Tab, handle: "p1".into(), title: "P1".into(), app: "https://p1.test".into() });
+    let out = crate::skill::tool(
+        &e2,
+        1,
+        None,
+        &json!({"action": "run", "name": "par-two", "target_id": st0, "params": {"target_t1": st1}}),
+    )
+    .unwrap();
+    assert!(!out.is_error, "{}", out.first_text());
+    assert_eq!(w_peak.1.load(Ordering::SeqCst), 2, "parallel skill group must run both targets concurrently");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn single_call_multi_target_observe_launch_and_parallel_act() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BatchDriver {
+        in_flight: Arc<AtomicUsize>,
+        max_concurrent: Arc<AtomicUsize>,
+        delay_ms: u64,
+        kind: Kind,
+        launched: Mutex<Vec<String>>,
+    }
+    impl Driver for BatchDriver {
+        fn list(&self, _filter: Option<&str>) -> Result<Vec<TargetInfo>, String> {
+            Ok(vec![])
+        }
+        fn close(&self, _handle: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn text(&self, handle: &str) -> Result<String, String> {
+            Ok(format!("text-{handle}"))
+        }
+        fn wait(&self, _handle: &str, _cond: &DCond, _timeout: Duration) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn settle(&self, _handle: &str, _timeout: Duration) {}
+        fn fingerprint(&self, handle: &str) -> Result<String, String> {
+            Ok(format!("fp-{handle}"))
+        }
+        fn launch(&self, app: &str, _args: &str) -> Result<TargetInfo, String> {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(self.delay_ms));
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            let mut l = self.launched.lock().unwrap();
+            l.push(app.to_string());
+            Ok(TargetInfo { kind: self.kind, handle: format!("h-{}", app), title: app.to_string(), app: app.to_string() })
+        }
+        fn snapshot(&self, handle: &str, _all: bool) -> Result<RawSnapshot, String> {
+            Ok(RawSnapshot {
+                title: format!("T-{handle}"),
+                location: format!("https://{handle}.test"),
+                elements: vec![RawElement {
+                    key: "k1".into(),
+                    role: Role::Button,
+                    name: "Go".into(),
+                    value: None,
+                    flags: Flags::default(),
+                    rect: Rect { x: 10.0, y: 10.0, w: 60.0, h: 24.0 },
+                    locator: Some("role=btn name=\"Go\"".into()),
+                }],
+                offscreen: 0,
+                scale: 1.0,
+            })
+        }
+        fn perform(&self, _handle: &str, _action: &DAction) -> Result<(), String> {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_concurrent.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(self.delay_ms));
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let web_in = Arc::new(AtomicUsize::new(0));
+    let web_max = Arc::new(AtomicUsize::new(0));
+    let web_drv: Arc<dyn Driver> = Arc::new(BatchDriver {
+        in_flight: web_in,
+        max_concurrent: web_max.clone(),
+        delay_ms: 80,
+        kind: Kind::Tab,
+        launched: Mutex::new(Vec::new()),
+    });
+    let child_in = Arc::new(AtomicUsize::new(0));
+    let child_max = Arc::new(AtomicUsize::new(0));
+    let child_drv: Arc<dyn Driver> = Arc::new(BatchDriver {
+        in_flight: child_in,
+        max_concurrent: child_max.clone(),
+        delay_ms: 80,
+        kind: Kind::Session(Isolate::Child),
+        launched: Mutex::new(Vec::new()),
+    });
+    let desk_in = Arc::new(AtomicUsize::new(0));
+    let desk_max = Arc::new(AtomicUsize::new(0));
+    let desk_drv: Arc<dyn Driver> = Arc::new(BatchDriver {
+        in_flight: desk_in,
+        max_concurrent: desk_max.clone(),
+        delay_ms: 60,
+        kind: Kind::Session(Isolate::Desktop),
+        launched: Mutex::new(Vec::new()),
+    });
+    let (w, c, d) = (web_drv.clone(), child_drv.clone(), desk_drv.clone());
+    let e = Engine::new(
+        Config::default(),
+        Drivers {
+            web: Some(Box::new(move || Ok(w.clone()))),
+            desktop: None,
+            isolate: Some(Isolation {
+                start: Box::new(move |mode| Ok(if mode == Isolate::Child { c.clone() } else { d.clone() })),
+                child_enabled: || true,
+            }),
+            user: None,
+        },
+    );
+
+    // 1. Batch launch `apps[]` in parallel on hidden desktop.
+    let sess = Session::new(e.clone(), Arc::new(NoOut));
+    let launched = e
+        .tool_target(&sess, &json!({"action": "isolate", "isolate": "desktop", "apps": ["app1.exe", "app2.exe"]}))
+        .unwrap();
+    assert!(!launched.is_error);
+    assert!(launched.first_text().contains("T-h-app1.exe") && launched.first_text().contains("T-h-app2.exe"));
+    assert_eq!(desk_max.load(Ordering::SeqCst), 2, "batch apps[] must launch concurrently");
+
+    // 2. Batch `observe target_ids[]` returns all targets cleanly in order.
+    let t1 = e.register(TargetInfo { kind: Kind::Tab, handle: "w1".into(), title: "W1".into(), app: "https://w1.test".into() });
+    let t2 = e.register(TargetInfo { kind: Kind::Tab, handle: "w2".into(), title: "W2".into(), app: "https://w2.test".into() });
+    let c1 = e.register(TargetInfo { kind: Kind::Session(Isolate::Child), handle: "c1".into(), title: "C1".into(), app: "notepad.exe".into() });
+    let c2 = e.register(TargetInfo { kind: Kind::Session(Isolate::Child), handle: "c2".into(), title: "C2".into(), app: "calc.exe".into() });
+    let obs = e.tool_observe(1, &json!({"target_ids": [t1, t2, c1]})).unwrap();
+    assert!(!obs.is_error);
+    let otxt = obs.first_text();
+    assert!(otxt.contains("T-w1") && otxt.contains("T-w2") && otxt.contains("T-c1"), "{otxt}");
+
+    // 3. Single-call `act` with `parallel: true` across 2 web tabs + 2 child targets:
+    //    web tabs run concurrently (peak == 2) while child targets serialize cleanly via child_lane (peak == 1).
+    let act_par = e
+        .tool_act(
+            1,
+            &json!({
+                "parallel": true,
+                "steps": [
+                    {"target_id": t1, "op": "click", "id": 1},
+                    {"target_id": t2, "op": "click", "id": 1},
+                    {"target_id": c1, "op": "click", "id": 1},
+                    {"target_id": c2, "op": "click", "id": 1}
+                ]
+            }),
+        )
+        .unwrap();
+    assert!(!act_par.is_error, "{}", act_par.first_text());
+    assert_eq!(web_max.load(Ordering::SeqCst), 2, "parallel act must run distinct web targets concurrently");
+    assert_eq!(child_max.load(Ordering::SeqCst), 1, "parallel act must still serialize child_lane");
+
+    // 4. Sequential multi-target `act` (`parallel: false`) executes cross-target steps in order.
+    let act_seq = e
+        .tool_act(
+            1,
+            &json!({
+                "target_id": t1,
+                "steps": [
+                    {"op": "click", "id": 1},
+                    {"target_id": t2, "op": "click", "id": 1}
+                ]
+            }),
+        )
+        .unwrap();
+    assert!(!act_seq.is_error, "{}", act_seq.first_text());
+    let stxt = act_seq.first_text();
+    assert!(stxt.contains(&format!("[{t1}]")) && stxt.contains(&format!("[{t2}]")), "{stxt}");
+}

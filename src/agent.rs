@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -40,13 +40,17 @@ type Reply = Result<(Value, Vec<u8>), String>;
 
 // ---------------- master side ----------------
 
+struct LinkState {
+    alive: bool,
+    pending: HashMap<u64, Sender<Reply>>,
+}
+
 /// A connected agent.
 pub struct Link {
     pipe: Arc<Pipe>,
     write: Mutex<()>,
-    pending: Mutex<HashMap<u64, Sender<Reply>>>,
+    state: Mutex<LinkState>,
     next: AtomicU64,
-    alive: AtomicBool,
     /// The isolation it serves; the child session's agent has real input.
     pub mode: Isolate,
     pub session: u32,
@@ -58,9 +62,8 @@ impl Link {
         Link {
             pipe,
             write: Mutex::new(()),
-            pending: Mutex::new(HashMap::new()),
+            state: Mutex::new(LinkState { alive: true, pending: HashMap::new() }),
             next: AtomicU64::new(1),
-            alive: AtomicBool::new(true),
             mode,
             session,
             pid,
@@ -72,7 +75,19 @@ impl Link {
     }
 
     fn alive(&self) -> bool {
-        self.alive.load(Ordering::SeqCst)
+        self.state.lock().unwrap().alive
+    }
+
+    /// Atomically mark this link dead and fail every pending caller.
+    fn mark_dead(&self) {
+        let drained: Vec<_> = {
+            let mut s = self.state.lock().unwrap();
+            s.alive = false;
+            s.pending.drain().collect()
+        };
+        for (_, tx) in drained {
+            let _ = tx.send(Err(AGENT_DISCONNECTED.into()));
+        }
     }
 
     /// What `cua/status` shows of it.
@@ -86,26 +101,29 @@ impl Link {
 
     /// `call` that also returns the raw bytes the reply carried after its line.
     fn call_bytes(&self, method: &str, params: Value, timeout: Duration) -> Reply {
-        if !self.alive() {
-            return Err("the session agent is gone".into());
-        }
         let id = self.next.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = channel();
-        self.pending.lock().unwrap().insert(id, tx);
         let mut line = serde_json::to_vec(&json!({"id": id, "m": method, "p": params})).map_err(|e| e.to_string())?;
         line.push(b'\n');
+        let (tx, rx) = channel();
+        {
+            let mut s = self.state.lock().unwrap();
+            if !s.alive {
+                return Err("the session agent is gone".into());
+            }
+            s.pending.insert(id, tx);
+        }
         let sent = {
             let _w = self.write.lock().unwrap();
             self.pipe.write_all(&line)
         };
         if let Err(e) = sent {
-            self.pending.lock().unwrap().remove(&id);
+            self.state.lock().unwrap().pending.remove(&id);
             return Err(format!("session agent pipe: {e}"));
         }
         match rx.recv_timeout(timeout) {
             Ok(r) => r,
             Err(_) => {
-                self.pending.lock().unwrap().remove(&id);
+                self.state.lock().unwrap().pending.remove(&id);
                 Err(format!("{NO_ANSWER} {method} in {} s", timeout.as_secs()))
             }
         }
@@ -128,14 +146,13 @@ impl Link {
                 Some(e) => Err(e.to_string()),
                 None => Ok((v.get_mut("ok").map(Value::take).unwrap_or(Value::Null), bin)),
             };
-            if let Some(tx) = self.pending.lock().unwrap().remove(&id) {
+            let tx = self.state.lock().unwrap().pending.remove(&id);
+            if let Some(tx) = tx {
                 let _ = tx.send(res);
             }
         }
-        self.alive.store(false, Ordering::SeqCst);
-        for (_, tx) in self.pending.lock().unwrap().drain() {
-            let _ = tx.send(Err(AGENT_DISCONNECTED.into()));
-        }
+        self.pipe.close_now();
+        self.mark_dead();
         crate::log!("agent pid {} (session {}) disconnected", self.pid, self.session);
     }
 }
@@ -178,7 +195,10 @@ impl Links {
     /// A newly admitted agent takes the place of the one of its own mode only.
     fn admit(&self, link: Arc<Link>) {
         let mode = link.mode;
-        *self.slots.lock().unwrap().of(mode) = Some(link);
+        let old = self.slots.lock().unwrap().of(mode).replace(link);
+        if let Some(old) = old {
+            old.pipe.close_now();
+        }
         self.arrived.notify_all();
     }
 
@@ -484,7 +504,10 @@ fn capture_call(link: &Link, handle: &str) -> Result<Frame, String> {
 fn raw_frame(v: &Value, bgra: Vec<u8>) -> Result<Frame, String> {
     let side = |k: &str| v[k].as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("session agent reply to capture_raw: {v}"));
     let (width, height) = (side("w")?, side("h")?);
-    if bgra.len() as u64 != u64::from(width) * u64::from(height) * 4 {
+    let expected = u64::from(width)
+        .checked_mul(u64::from(height))
+        .and_then(|px| px.checked_mul(4));
+    if expected != Some(bgra.len() as u64) {
         return Err(format!("session agent sent {} bytes for a {width}x{height} frame", bgra.len()));
     }
     Ok(Frame { width, height, bgra })
@@ -677,6 +700,11 @@ pub fn run_agent(inst: &Instance, mode: AgentMode) -> i32 {
     // A hidden-desktop agent sits in a kill-on-close job whose only handle it holds: the apps it
     // starts, and all they start, are born in the job and end with the agent, which ends with its
     // master.
+    if mode == AgentMode::Hidden {
+        let cfg = crate::config::Config::load();
+        crate::workers::POOL.set_base_limit(cfg.workers_limit);
+        crate::workers::POOL.set_game_cap(crate::hud::foreground_blocker(&cfg.games).is_some());
+    }
     if mode == AgentMode::Hidden
         && let Err(e) = crate::win::kill_on_close_job().and_then(crate::win::join_job)
     {
@@ -726,6 +754,11 @@ fn serve(p: Pipe, session: u32) -> Served {
     let server = p.server_pid().ok().and_then(|pid| pipe::process_path(pid).ok());
     if !server.as_deref().is_some_and(|s| pipe::same_path(s, &me)) {
         crate::log!("agent: pipe server is {server:?}, not this executable");
+        // If this agent binary was hot-swapped out (*.old.* or removed), exit immediately instead
+        // of spamming reconnect attempts against the newly upgraded master.
+        if me.to_ascii_lowercase().contains(".old") || !std::path::Path::new(&me).exists() {
+            return Served::Refused;
+        }
         return Served::Ended;
     }
     let hello = format!(
@@ -763,22 +796,45 @@ fn serve(p: Pipe, session: u32) -> Served {
             Ok(_) => {}
         }
         let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
+        let req_id = req["id"].clone();
         let (d, out, w) = (driver.clone(), p.clone(), write.clone());
         // Control calls answer at once, even while every slot runs a driver call.
         let control = matches!(req["m"].as_str(), Some("ping" | "logoff" | "alive"));
         let call = move || {
-            let bytes = answer(&*d, &req, |m, p| handle(&d, m, p));
-            let _g = w.lock().unwrap();
-            let _ = out.write_all(&bytes);
+            let bytes = answer_catching(&*d, &req, |m, p| handle(&d, m, p));
+            send_reply(&out, &w, &bytes);
         };
         if control {
             call();
         } else if let Err(e) = crate::workers::POOL.spawn("agent-call", call) {
             crate::log!("agent: no thread for a call: {e}");
+            let err_bytes = reply_line(req_id, Err(format!("agent worker pool error: {e}"))).into_bytes();
+            send_reply(&p, &write, &err_bytes);
         }
     }
     crate::log!("agent: master went away");
     Served::Ended
+}
+
+fn send_reply(out: &Pipe, write: &Mutex<()>, bytes: &[u8]) {
+    let _g = write.lock().unwrap();
+    if out.write_all(bytes).is_err() {
+        out.close_now();
+    }
+}
+
+fn answer_catching(d: &dyn Driver, req: &Value, dispatch: impl FnOnce(&str, &Value) -> Result<Value, String>) -> Vec<u8> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(d, req, dispatch))) {
+        Ok(bytes) => bytes,
+        Err(payload) => {
+            let msg = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("unknown panic");
+            reply_line(req["id"].clone(), Err(format!("agent call panicked: {msg}"))).into_bytes()
+        }
+    }
 }
 
 fn arg<T: DeserializeOwned>(p: &Value, k: &str) -> Result<T, String> {
@@ -918,6 +974,7 @@ mod tests {
                 button: Button::Left,
                 mods: crate::steps::Mods::default(),
                 duration_ms: Some(300),
+                human: false,
             },
             DAction::MouseDown { at: crate::engine::Pointer::Pixel(5.0, 6.0), button: Button::Back, mods: crate::steps::Mods::default() },
             DAction::MouseUp { at: crate::engine::Pointer::Pixel(15.0, 16.0), button: Button::Forward, mods: crate::steps::Mods::default() },
@@ -970,7 +1027,7 @@ mod tests {
         assert_eq!((pid(links.current(Isolate::Desktop)), pid(links.current(Isolate::Child))), (Some(1), Some(2)));
         links.admit(link(Isolate::Desktop, 3));
         assert_eq!((pid(links.current(Isolate::Desktop)), pid(links.current(Isolate::Child))), (Some(3), Some(2)), "a new agent replaces only its own mode's");
-        links.current(Isolate::Child).unwrap().alive.store(false, Ordering::SeqCst);
+        links.current(Isolate::Child).unwrap().mark_dead();
         assert_eq!(pid(links.current(Isolate::Child)), None, "a disconnected agent is not current");
         assert_eq!(pid(links.current(Isolate::Desktop)), Some(3));
     }
@@ -1009,7 +1066,7 @@ mod tests {
         assert!(window_alive(None, "h", t, false), "no agent, but its apps outlive it (child session)");
         let busy = link(Isolate::Desktop, 31);
         assert!(window_alive(Some(busy.clone()), "h", t, true), "no answer in time: it may still be there");
-        busy.alive.store(false, Ordering::SeqCst);
+        busy.mark_dead();
         assert!(!window_alive(Some(busy.clone()), "h", t, true), "its agent disconnected and took its apps along");
         assert!(window_alive(Some(busy), "h", t, false));
         assert!(apps_die_with_agent(Isolate::Desktop) != std::env::var_os("CUA_AGENT_TEST").is_some());
@@ -1335,5 +1392,37 @@ mod tests {
         assert_eq!(d.close("dead"), Ok(()));
         d.forget("dead");
         assert!(t0.elapsed() < Duration::from_millis(500), "took {:?}", t0.elapsed());
+    }
+
+    #[test]
+    fn raw_frame_rejects_dimension_multiplication_overflow() {
+        let err = raw_frame(&json!({"w": u32::MAX, "h": u32::MAX}), Vec::new()).unwrap_err();
+        assert!(err.contains("0 bytes"), "{err}");
+    }
+
+    #[test]
+    fn answer_catching_turns_panics_into_error_replies() {
+        let p = blank_painted();
+        let req = json!({"id": 7, "m": "boom", "p": {}});
+        let bytes = answer_catching(p.as_ref(), &req, |_, _| panic!("handler crashed"));
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["id"], 7);
+        assert!(v["err"].as_str().is_some_and(|e| e.contains("handler crashed")), "{v}");
+    }
+
+    #[test]
+    fn replacing_link_closes_old_pipe_and_dead_link_refuses_calls() {
+        let links = Links::new();
+        let first = wired(blank_painted());
+        links.admit(first.clone());
+        links.admit(link(Isolate::Desktop, 99));
+        // Closing the replaced link's pipe wakes its reader thread, marking it dead promptly.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while first.alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!first.alive(), "replaced link must be closed and marked dead");
+        assert!(first.call("ping", Value::Null, Duration::from_millis(50)).is_err());
+        assert!(first.state.lock().unwrap().pending.is_empty());
     }
 }

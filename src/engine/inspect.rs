@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use super::{Content, Driver, Engine, Kind, TEXT_MAX, TargetInfo, ToolOutput, arg_str};
+use super::{Content, Driver, Engine, Kind, TEXT_MAX, TargetInfo, ToolOutput, arg_str, lock_or_recover};
 use crate::model::{self, Snapshot};
 use crate::session::Session;
 
@@ -13,11 +13,75 @@ impl Engine {
     // ---------- observe ----------
 
     pub(super) fn tool_observe(&self, session: u64, args: &Value) -> Result<ToolOutput, String> {
-        let id = arg_str(args, "target_id").ok_or("observe needs target_id")?;
+        let ids = super::target_ops::arg_str_list(args, "target_ids", "target_id", "observe")?;
+        if ids.len() > 12 {
+            return Err("observe accepts at most 12 targets in one batch".into());
+        }
+        if ids.len() == 1 {
+            return self.observe_one(session, &ids[0], args);
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let out_slots: std::sync::Mutex<Vec<Option<Result<ToolOutput, String>>>> =
+            std::sync::Mutex::new((0..ids.len()).map(|_| None).collect());
+        let workers = ids.len().min(crate::workers::POOL.effective_limit().max(2));
+        crate::workers::without_slot(|| {
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let next = &next;
+                    let out_slots = &out_slots;
+                    let ids = &ids;
+                    s.spawn(move || loop {
+                        let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= ids.len() {
+                            break;
+                        }
+                        let res = self.observe_one(session, &ids[idx], args);
+                        lock_or_recover(out_slots)[idx] = Some(res);
+                    });
+                }
+            });
+        });
+        let results: Vec<Result<ToolOutput, String>> = out_slots
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner())
+            .into_iter()
+            .map(|r| r.unwrap_or_else(|| Err("observe worker panicked".into())))
+            .collect();
+        let mut combined = String::new();
+        let mut images = Vec::new();
+        let mut ok_count = 0usize;
+        for (i, r) in results.into_iter().enumerate() {
+            if i > 0 {
+                combined.push_str("\n---\n");
+            }
+            match r {
+                Ok(o) => {
+                    ok_count += 1;
+                    for c in o.content {
+                        match c {
+                            Content::Text(t) => combined.push_str(t.trim_end()),
+                            Content::Image { data, mime } => images.push(Content::Image { data, mime }),
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = write!(combined, "error observing {}: {e}", ids[i]);
+                }
+            }
+        }
+        if ok_count == 0 {
+            return Err(combined);
+        }
+        let mut content = vec![Content::Text(combined)];
+        content.extend(images);
+        Ok(ToolOutput { content, is_error: false })
+    }
+
+    fn observe_one(&self, session: u64, id: &str, args: &Value) -> Result<ToolOutput, String> {
         let (info, d) = self.resolve(id)?;
         self.touch_target(Some(session), id, true);
         let lock = self.op_lock(id);
-        let _g = lock.lock().unwrap();
+        let _g = lock_or_recover(&lock);
         let mode = arg_str(args, "mode").unwrap_or("auto");
         if mode == "text" {
             let t = d.text(&info.handle)?;
@@ -57,7 +121,8 @@ impl Engine {
             }
             return Ok(ToolOutput::text(out));
         }
-        let mut rendered = self.render_for(session, id, rev, &snap, mode == "full" || mode == "all");
+        let budget = if mode == "all" { Some(12_000) } else { Some(model::FULL_BUDGET_CHARS) };
+        let mut rendered = self.render_for_budget(session, id, rev, &snap, mode == "full" || mode == "all", budget);
         let errs = self.take_errors_for(session, id, d.as_ref(), &info.handle);
         if !errs.is_empty() {
             let _ = writeln!(rendered, "errors: {}", errs.join(" | "));
@@ -68,7 +133,7 @@ impl Engine {
         }
         let mut content = Vec::new();
         if matches!(info.kind, Kind::Tab | Kind::User | Kind::AppCdp)
-            && let Some((summary, data, mime)) = self.captcha_crop(&info, d.as_ref(), &snap)
+            && let Some((summary, data, mime)) = self.captcha_crop(&info, d.as_ref(), &snap, false)
         {
             let _ = writeln!(rendered, "{summary}");
             content.push(Content::Text(rendered));
@@ -81,13 +146,13 @@ impl Engine {
     /// When a CAPTCHA image challenge is visible (either DOM tile grid `tile ...` or canvas-based
     /// challenge iframe such as modern hCaptcha), capture a tight JPEG crop (with Set-of-Mark `[id]`
     /// badges on tiles when present) so the model solves it in one turn without calling `vision`.
-    pub(super) fn captcha_crop(&self, info: &TargetInfo, d: &dyn Driver, snap: &Snapshot) -> Option<(String, String, String)> {
+    pub(super) fn captcha_crop(&self, info: &TargetInfo, d: &dyn Driver, snap: &Snapshot, had_captcha_action: bool) -> Option<(String, String, String)> {
         let tiles: Vec<&model::Element> = snap
             .elements
             .iter()
             .filter(|e| e.role == model::Role::Button && e.name.starts_with("tile "))
             .collect();
-        let iframe_region = d.captcha_challenge_region(&info.handle);
+        let iframe_region = d.captcha_challenge_region(&info.handle, had_captcha_action);
         if tiles.len() < 4 && iframe_region.is_none() {
             return None;
         }
@@ -114,27 +179,6 @@ impl Engine {
             w: region.w.min(frame.width.saturating_sub(region.x.saturating_sub(ox))).max(1),
             h: region.h.min(frame.height.saturating_sub(region.y.saturating_sub(oy))).max(1),
         };
-        let boxes: Vec<(u32, model::Rect, bool)> = tiles
-            .iter()
-            .map(|t| {
-                (
-                    t.id,
-                    model::Rect { x: t.rect.x - ox as f64, y: t.rect.y - oy as f64, w: t.rect.w, h: t.rect.h },
-                    t.flags.has(model::Flags::SELECTED),
-                )
-            })
-            .collect();
-        let (b64, mime, w, h) = crate::vision::captcha_crop_b64(&frame, local_region, &boxes).ok()?;
-        crate::log!(
-            "captcha crop {}: {}x{} {} ~{}B tiles={} cap={}ms",
-            info.handle,
-            w,
-            h,
-            mime,
-            (b64.len() / 4) * 3,
-            tiles.len(),
-            cap_ms
-        );
         let verify = snap.elements.iter().find(|e| {
             e.role == model::Role::Button && {
                 let n = e.name.to_lowercase();
@@ -148,28 +192,56 @@ impl Engine {
             }
         });
         let verify_part = verify.map_or_else(String::new, |v| format!(" | submit: [{}] \"{}\"", v.id, v.name));
-        let summary = if tiles.len() >= 4 {
+        if tiles.len() >= 4 {
+            let boxes: Vec<(u32, model::Rect, bool)> = tiles
+                .iter()
+                .map(|t| {
+                    (
+                        t.id,
+                        model::Rect { x: t.rect.x - ox as f64, y: t.rect.y - oy as f64, w: t.rect.w, h: t.rect.h },
+                        t.flags.has(model::Flags::SELECTED),
+                    )
+                })
+                .collect();
+            let (b64, mime, w, h) = crate::vision::captcha_crop_b64(&frame, local_region, &boxes).ok()?;
+            crate::log!(
+                "captcha crop {}: {}x{} {} ~{}B tiles={} cap={}ms",
+                info.handle,
+                w,
+                h,
+                mime,
+                (b64.len() / 4) * 3,
+                tiles.len(),
+                cap_ms
+            );
             let tile_list: String = tiles
                 .iter()
                 .map(|t| format!("[{}] {}", t.id, t.name))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!(
+            let summary = format!(
                 "captcha grid ({w}x{h}, ids stamped on tiles — click matching tile ids + submit in ONE act call, no vision/observe needed): {tile_list}{verify_part}"
-            )
-        } else {
-            let tx = ox + local_region.x;
-            let ty = oy + local_region.y;
-            let map_note = if w == local_region.w && h == local_region.h {
-                format!("Image pixel (px,py) = target ({tx} + px, {ty} + py)")
-            } else {
-                format!(
-                    "Image pixel (px,py) = target ({tx} + px*{}/{w}, {ty} + py*{}/{h})",
-                    local_region.w, local_region.h
-                )
-            };
-            format!("captcha challenge ({w}x{h} — click target pixels + submit in ONE act call, no vision needed; {map_note}){verify_part}")
-        };
+            );
+            return Some((summary, b64, mime.to_string()));
+        }
+        let rc = crate::vision::captcha_crop_ruled_b64(&frame, local_region, (ox, oy)).ok()?;
+        let (b64, mime, w, h, lp, tp) = (rc.b64, rc.mime, rc.width, rc.height, rc.left_pad, rc.top_pad);
+        let gap_hint = crate::vision::gap::detect_puzzle_gap(&frame, local_region, (ox, oy)).map_or_else(String::new, |g| {
+            format!(" | hint: likely 2D puzzle slot x≈{} (piece x≈{}, dx≈{:+}px, conf={:.2}; verify visually)", g.slot_x, g.piece_x, g.dx, g.confidence)
+        });
+        crate::log!(
+            "captcha crop ruled {}: {}x{} {} ~{}B cap={}ms{}",
+            info.handle,
+            w,
+            h,
+            mime,
+            (b64.len() / 4) * 3,
+            cap_ms,
+            if gap_hint.is_empty() { "" } else { " gap_hint=yes" }
+        );
+        let summary = format!(
+            "captcha challenge ({w}x{h} with outer target-px ruler — read x,y straight from the top/left ruler borders and pass directly to act click/drag, no vision needed; inner image starts at {lp},{tp}){gap_hint}{verify_part}"
+        );
         Some((summary, b64, mime.to_string()))
     }
 
@@ -181,7 +253,7 @@ impl Engine {
         let region = arg_str(args, "region").map(crate::vision::parse_region).transpose()?;
         let (info, d) = self.resolve(id)?;
         let lock = self.op_lock(id);
-        let _g = lock.lock().unwrap();
+        let _g = lock_or_recover(&lock);
         let (rev, snap) = self.snap(id, &info, d.as_ref(), false)?;
         let mut rendered_via_mirror: Option<String> = None;
         let (frame, cap_ox, cap_oy) = match if mode == "crop"
@@ -269,7 +341,14 @@ impl Engine {
                 if !self.cfg.host_allowed(&host, tab_host.as_deref()) {
                     return Err(format!("{host} is not in net_allowlist (config.json)"));
                 }
-                Ok(ToolOutput::text(body))
+                let full = arg_str(args, "filter").is_some_and(|f| f.eq_ignore_ascii_case("full"));
+                let out = if !full && body.chars().count() > 6_000 {
+                    let head: String = body.chars().take(6_000).collect();
+                    format!("{head}\n(clipped at 6000 chars; pass filter=\"full\" for up to 20000)")
+                } else {
+                    body
+                };
+                Ok(ToolOutput::text(out))
             }
             "fetch" => {
                 self.lease(sess.id, id)?;
@@ -281,11 +360,12 @@ impl Engine {
                 }
                 let body = arg_str(args, "body").unwrap_or("");
                 let headers = arg_str(args, "headers").unwrap_or("");
-                if !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") {
+                if !matches!(method.as_str(), "GET" | "HEAD" | "OPTIONS") && !self.net_write_host_allowed(&host) {
+                    let allow_hint = format!(" (or allow non-GET on this domain via: cua-mcp net allow {host})");
                     let gkey = (sess.id, host.clone(), method.clone());
                     let now = Instant::now();
                     let granted = {
-                        let mut g = self.net_write_grants.lock().unwrap();
+                        let mut g = lock_or_recover(&self.net_write_grants);
                         g.retain(|_, exp| *exp > now);
                         g.get(&gkey).is_some_and(|exp| *exp > now)
                     };
@@ -298,11 +378,11 @@ impl Engine {
                             Ok(true) => {
                                 let ttl = self.cfg.auth_grant_secs;
                                 if ttl > 0 {
-                                    self.net_write_grants.lock().unwrap().insert(gkey, Instant::now() + Duration::from_secs(ttl));
+                                    lock_or_recover(&self.net_write_grants).insert(gkey, Instant::now() + Duration::from_secs(ttl));
                                 }
                             }
-                            Ok(false) => return Err(format!("the user declined {method} {url}")),
-                            Err(e) => return Err(format!("{method} not sent: {e}")),
+                            Ok(false) => return Err(format!("the user declined {method} {url}{allow_hint}")),
+                            Err(e) => return Err(format!("{method} not sent: {e}{allow_hint}")),
                         }
                     }
                 }

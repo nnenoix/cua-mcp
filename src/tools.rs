@@ -22,21 +22,22 @@ pub fn list() -> Value {
     json!([
         {
             "name": "target",
-            "description": "Manage targets: t* (agent Chrome), u* (user Chrome), c* (Electron/CEF CDP), w* (desktop windows), s* (isolated apps).",
+            "description": "Manage targets: t* agent Chrome, u* user Chrome, c* Electron/CEF CDP, w* desktop, s* isolated.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["list", "open_url", "launch", "close", "isolate", "resize", "user", "attach_cdp", "vfocus", "vfocus_detach", "allow_captcha"], "description": "close=own targets; vfocus=opt-in non-game w*; allow_captcha=only after user says yes in chat"},
-                    "target_id": {"type": "string", "description": "t1/u2/c3/w4/s5; with isolate, promotes unmutated desktop target to child"},
+                    "action": {"type": "string", "enum": ["list", "open_url", "launch", "close", "isolate", "resize", "user", "attach_cdp", "vfocus", "vfocus_detach", "allow_captcha"], "description": "vfocus=opt-in w*; allow_captcha=only after user chat approval"},
+                    "target_id": {"type": "string", "description": "t1/u2/c3/w4/s5; isolate promotes desktop->child"},
                     "target_ids": {"type": "array", "items": {"type": "string"}},
-                    "url": {"type": "string", "description": "open_url URL, or attach_cdp 127.0.0.1:port (omit=auto)"},
+                    "url": {"type": "string", "description": "open_url URL or attach_cdp 127.0.0.1:port"},
                     "urls": {"type": "array", "items": {"type": "string"}, "description": "Up to 12 parallel URLs"},
                     "read": {"type": "boolean", "description": "Return initial observe"},
-                    "browser": {"type": "string", "enum": ["agent", "user"], "description": "user=logged-in Chrome tab; agent=hidden Chrome"},
-                    "app": {"type": "string", "description": "exe path, name, or AppUserModelID"},
+                    "browser": {"type": "string", "enum": ["agent", "user"], "description": "user=live Chrome; agent=hidden"},
+                    "app": {"type": "string", "description": "exe, name, or AppUserModelID"},
+                    "apps": {"type": "array", "items": {"type": "string"}, "description": "Up to 8 parallel apps"},
                     "args": {"type": "string"},
-                    "isolate": {"type": "string", "enum": ["desktop", "child", "none"], "description": "child=real SendInput/hotkeys/drag/clipboard/UWP/DX; desktop=hidden"},
-                    "size": {"type": "string", "description": "\"WxH [mobile] [@2x]\" or \"reset\""},
+                    "isolate": {"type": "string", "enum": ["desktop", "child", "none"], "description": "child=SendInput/hotkeys/drag/UWP/DX; desktop=hidden"},
+                    "size": {"type": "string", "description": "\"WxH [mobile] [@2x]\" or reset"},
                     "filter": {"type": "string"}
                 },
                 "required": ["action"]
@@ -44,50 +45,53 @@ pub fn list() -> Value {
         },
         {
             "name": "observe",
-            "description": "List visible elements as [id] role \"name\" =value flags (rev N); later calls return delta (+/~/-) and errors. Skip right after act.",
+            "description": "Elements as [id] role \"name\" =val (rev N); repeats return delta+errors. Skip right after act.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_id": {"type": "string"},
-                    "mode": {"type": "string", "enum": ["auto", "full", "all", "text", "layout", "console"], "description": "auto (delta) | full | all (+offscreen) | text | layout (clip/overlap) | console (errors/HTTP)"},
-                    "find": {"type": "string", "description": "Filter by name/value"}
+                    "target_ids": {"type": "array", "items": {"type": "string"}, "description": "Up to 12 parallel targets"},
+                    "mode": {"type": "string", "enum": ["auto", "full", "all", "text", "layout", "console"], "description": "auto|full|all(+offscreen)|text|layout|console"},
+                    "find": {"type": "string", "description": "Filter name/value"}
                 },
-                "required": ["target_id"]
+                "required": []
             }
         },
         {
             "name": "act",
-            "description": "Run sequential steps without stealing focus; stops on first error, returns delta, new text, errors, downloads.",
+            "description": "Run steps without focus steal (multi-target via step target_id + parallel=true); returns delta, text, errors, downloads.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target_id": {"type": "string"},
-                    "rev": {"type": "integer", "description": "Observe rev to guard id steps"},
+                    "target_id": {"type": "string", "description": "Default target"},
+                    "rev": {"type": "integer", "description": "Guard id steps"},
+                    "parallel": {"type": "boolean", "description": "Run distinct targets concurrently"},
                     "steps": {
                         "type": "array",
-                        "description": "5-15 steps. Ex: [{\"op\":\"type\",\"name\":\"Email\",\"text\":\"a@b.com\",\"key\":\"clear+Tab\"},{\"op\":\"click\",\"name\":\"Sign in\",\"expect\":\"text:Welcome\"}]",
+                        "description": "5-15 steps, e.g. [{\"op\":\"type\",\"name\":\"Email\",\"text\":\"a@b.com\",\"key\":\"clear+Enter\"}]",
                         "items": {
                             "type": "object",
                             "properties": {
                                 "op": {"type": "string", "enum": Op::ALL},
-                                "id": {"type": "integer", "description": "Observe id (valid until re-render)"},
-                                "name": {"type": "string", "description": "Label resolved at step time (waits 2s; survives screens)"},
-                                "x": {"type": "number", "description": "Client px X or wheel dx"},
-                                "y": {"type": "number", "description": "Client px Y or wheel dy (>0 down)"},
+                                "target_id": {"type": "string", "description": "Step target override"},
+                                "id": {"type": "integer", "description": "Observe id"},
+                                "name": {"type": "string", "description": "Resolved at step time (waits 2s)"},
+                                "x": {"type": "number", "description": "Px X or wheel dx"},
+                                "y": {"type": "number", "description": "Px Y or wheel dy (>0 down)"},
                                 "to_id": {"type": "integer"},
                                 "to_name": {"type": "string"},
-                                "to_x": {"type": "number", "description": "Drag dest X or scroll dx"},
-                                "to_y": {"type": "number", "description": "Drag dest Y or scroll dy"},
-                                "text": {"type": "string", "description": "Type text, select option, file path, navigate URL|back|forward|reload, or read label"},
-                                "key": {"type": "string", "description": "key: chords/seqs/key*N (Ctrl+S, Down*5, F1-F24, Numpad*); type: clear|keys|gen_password|saved_password|paste_file|drop_file|Enter; click: mods|triple|back|forward; scroll: Ctrl; clipboard: paste"},
-                                "timeout_ms": {"type": "integer", "description": "Wait ms (or smooth drag ms)"},
-                                "expect": {"type": "string", "description": "text:, notext:, url:, title:, exists:<id>, gone:<id>, value:<id>=, changed, pixel_changed, pixel:x,y,w,h"}
+                                "to_x": {"type": "number", "description": "Drag X or scroll dx"},
+                                "to_y": {"type": "number", "description": "Drag Y or scroll dy"},
+                                "text": {"type": "string", "description": "Text, option, file path, URL|back|forward|reload, or read label"},
+                                "key": {"type": "string", "description": "key: Ctrl+S/Down*5/F1-24/Numpad*; type: clear|keys|gen_password|saved_password|paste_file|drop_file|Enter; click: mods|triple|back|forward; clipboard: paste"},
+                                "timeout_ms": {"type": "integer", "description": "Wait or drag ms"},
+                                "expect": {"type": "string", "description": "text:,notext:,url:,title:,exists:<id>,gone:<id>,value:<id>=,changed,pixel_changed,pixel:x,y,w,h"}
                             },
                             "required": ["op"]
                         }
                     }
                 },
-                "required": ["target_id", "steps"]
+                "required": ["steps"]
             }
         },
         {

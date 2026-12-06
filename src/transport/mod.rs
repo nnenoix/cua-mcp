@@ -1,6 +1,7 @@
 //! Transports carrying MCP sessions: stdio (direct), named pipe (master/proxy), Streamable HTTP.
 
 pub mod http;
+#[cfg_attr(unix, path = "pipe_unix.rs")]
 pub mod pipe;
 pub mod stdio;
 

@@ -41,13 +41,16 @@ pub fn parse_cdp_port(spec: &str) -> Result<u16, String> {
     if let Ok(p) = raw.parse::<u16>() {
         return (p > 0).then_some(p).ok_or_else(|| "port must be > 0".into());
     }
-    let stripped = raw
-        .strip_prefix("http://")
-        .or_else(|| raw.strip_prefix("https://"))
-        .or_else(|| raw.strip_prefix("ws://"))
-        .or_else(|| raw.strip_prefix("cdp://"))
-        .unwrap_or(raw);
-    let authority = stripped.split('/').next().unwrap_or("");
+    let stripped = match raw.find("://") {
+        Some(i) if matches!(raw[..i].to_ascii_lowercase().as_str(), "http" | "https" | "ws" | "cdp") => {
+            &raw[i + 3..]
+        }
+        Some(i) => {
+            return Err(format!("unsupported CDP scheme '{}' in '{spec}'", &raw[..i]));
+        }
+        None => raw,
+    };
+    let authority = stripped.split(['/', '?', '#']).next().unwrap_or("");
     let (host, port_s) = authority
         .rsplit_once(':')
         .ok_or_else(|| format!("invalid CDP endpoint '{spec}'; use a port or 127.0.0.1:<port>"))?;
@@ -64,7 +67,7 @@ pub fn parse_cdp_port(spec: &str) -> Result<u16, String> {
 }
 
 /// Extract a loopback CDP port from a process command line (`--remote-debugging-port=N`,
-/// `--remote-debugging-port N`, or Steam's `-cef-enable-debugging` -> 8080).
+/// `--remote-debugging-port N`, or Steam's `-cef-enable-debugging` -> 8080). Last occurrence wins.
 pub fn extract_cmdline_port(exe: &str, cmdline: &str) -> Option<u16> {
     let lower = cmdline.to_ascii_lowercase();
     // Skip cua-mcp's own agent browser profile.
@@ -72,24 +75,13 @@ pub fn extract_cmdline_port(exe: &str, cmdline: &str) -> Option<u16> {
         return None;
     }
     let tokens = cmdline_args(cmdline);
-    for (i, t) in tokens.iter().enumerate() {
-        let tl = t.to_ascii_lowercase();
-        if let Some(rest) = tl.strip_prefix("--remote-debugging-port=") {
-            if let Ok(p) = rest.parse::<u16>()
-                && p > 0
-            {
-                return Some(p);
-            }
-        } else if tl == "--remote-debugging-port"
-            && let Some(next) = tokens.get(i + 1)
-            && let Ok(p) = next.parse::<u16>()
-            && p > 0
-        {
-            return Some(p);
-        }
+    if let Some(val) = switch_value(&tokens, "remote-debugging-port") {
+        return val.parse::<u16>().ok().filter(|&p| p > 0);
     }
     let exe_l = exe.to_ascii_lowercase();
-    if (exe_l == "steam.exe" || exe_l == "steamwebhelper.exe") && lower.contains("-cef-enable-debugging") {
+    if matches!(exe_l.as_str(), "steam.exe" | "steamwebhelper.exe" | "steam" | "steamwebhelper")
+        && lower.contains("-cef-enable-debugging")
+    {
         return Some(8080);
     }
     None
@@ -124,20 +116,60 @@ fn cmdline_args(cmdline: &str) -> Vec<String> {
     out
 }
 
-/// Value of a `name=value` switch as Chromium reads it: `--`, `-` or `/` prefix, the last one wins.
+/// Value of a `name=value` or `name value` switch as Chromium reads it: `--`, `-` or `/` prefix,
+/// the last occurrence wins.
 fn switch_value<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
-    args.iter().rev().find_map(|a| {
-        let bare = a.strip_prefix("--").or_else(|| a.strip_prefix(['-', '/']))?;
-        let (k, v) = bare.split_once('=')?;
-        k.eq_ignore_ascii_case(name).then_some(v)
-    })
+    let mut found: Option<&'a str> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(bare) = a.strip_prefix("--").or_else(|| a.strip_prefix(['-', '/'])) {
+            if let Some((k, v)) = bare.split_once('=') {
+                if k.eq_ignore_ascii_case(name) {
+                    found = Some(v);
+                }
+            } else if bare.eq_ignore_ascii_case(name)
+                && let Some(next) = args.get(i + 1)
+            {
+                found = Some(next.as_str());
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    found
 }
 
-/// True when `dir` lies strictly below `root` (case-insensitive, no `..` steps out of it).
+fn lexical_parts(p: &Path) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => return None,
+            Component::CurDir => {}
+            Component::Prefix(pre) => {
+                let s = pre.as_os_str().to_string_lossy().to_ascii_lowercase();
+                parts.push(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
+            }
+            Component::RootDir => parts.push("\\".into()),
+            Component::Normal(s) => parts.push(s.to_string_lossy().to_ascii_lowercase()),
+        }
+    }
+    Some(parts)
+}
+
+/// True when `dir` lies strictly below `root` (case-insensitive, no `..`, ignoring `.` segments).
 fn is_inside(dir: &Path, root: &Path) -> bool {
-    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
-    !dir.components().any(|c| c == Component::ParentDir)
-        && norm(dir).strip_prefix(&norm(root)).is_some_and(|rest| rest.starts_with('\\'))
+    let (Some(d), Some(r)) = (lexical_parts(dir), lexical_parts(root)) else {
+        return false;
+    };
+    d.len() > r.len() && d.starts_with(&r)
+}
+
+fn is_canonically_inside(path: &Path, root: &Path) -> bool {
+    let (Ok(canon_root), Ok(canon_path)) = (std::fs::canonicalize(root), std::fs::canonicalize(path)) else {
+        return false;
+    };
+    is_inside(&canon_path, &canon_root)
 }
 
 /// Where a process's loopback DevTools port is read from.
@@ -172,20 +204,60 @@ pub fn parse_ws_url(ws_url: &str, expected_port: u16) -> Result<String, String> 
     Ok(format!("/{path_rest}"))
 }
 
+fn parse_content_length(headers: &str) -> Option<usize> {
+    headers.lines().skip(1).find_map(|line| {
+        let (k, v) = line.split_once(':')?;
+        k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse::<usize>().ok()).flatten()
+    })
+}
+
+fn parse_http_ok_body(port: u16, buf: &[u8], header_end: Option<usize>, content_len: Option<usize>) -> Result<String, String> {
+    let end = header_end.ok_or_else(|| format!("127.0.0.1:{port}: invalid HTTP response"))?;
+    let head = String::from_utf8_lossy(&buf[..end - 4]);
+    let status_line = head.lines().next().unwrap_or("");
+    let status_ok = status_line.split_whitespace().nth(1) == Some("200");
+    if !status_ok {
+        return Err(format!("127.0.0.1:{port}: unexpected HTTP status '{status_line}'"));
+    }
+    let mut body = &buf[end..];
+    if let Some(cl) = content_len {
+        if body.len() < cl {
+            return Err(format!("127.0.0.1:{port}: truncated HTTP body ({} of {cl} bytes)", body.len()));
+        }
+        body = &body[..cl];
+    }
+    Ok(String::from_utf8_lossy(body).into_owned())
+}
+
 fn http_get_loopback(port: u16, path: &str) -> Result<String, String> {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
     let mut s = TcpStream::connect_timeout(&addr, PROBE_TIMEOUT).map_err(|e| format!("127.0.0.1:{port}: {e}"))?;
     let _ = s.set_read_timeout(Some(PROBE_TIMEOUT));
     let _ = s.set_write_timeout(Some(PROBE_TIMEOUT));
+    // Chromium 126+ (Steam CEF, Electron 31+) drops HTTP/1.0 DevTools requests with 0 bytes.
     let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
     s.write_all(req.as_bytes()).map_err(|e| format!("127.0.0.1:{port} write: {e}"))?;
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut content_len: Option<usize> = None;
     loop {
         match s.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    header_end = Some(pos + 4);
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    content_len = parse_content_length(&head);
+                }
+                if let (Some(end), Some(cl)) = (header_end, content_len)
+                    && buf.len() >= end.saturating_add(cl)
+                {
+                    break;
+                }
                 if buf.len() > 512 * 1024 {
                     break;
                 }
@@ -194,9 +266,7 @@ fn http_get_loopback(port: u16, path: &str) -> Result<String, String> {
             Err(e) => return Err(format!("127.0.0.1:{port} read: {e}")),
         }
     }
-    let text = String::from_utf8_lossy(&buf);
-    let (_, body) = text.split_once("\r\n\r\n").ok_or_else(|| format!("127.0.0.1:{port}: invalid HTTP response"))?;
-    Ok(body.to_string())
+    parse_http_ok_body(port, &buf, header_end, content_len)
 }
 
 /// Probe `http://127.0.0.1:<port>/json/version` (strictly loopback, 300ms timeout).
@@ -213,7 +283,8 @@ pub fn probe_loopback(port: u16, source_exe: &str) -> Result<DiscoveredEndpoint,
 
 /// The endpoint a live browser wrote to its DevToolsActivePort; the browser path must match, so a stale file's reused port is refused.
 pub fn endpoint_from_port_file(file: &Path, exe: &str) -> Option<DiscoveredEndpoint> {
-    let (port, ws_path) = std::fs::read_to_string(file).ok().as_deref().and_then(super::chrome::parse_port_file)?;
+    let canon = std::fs::canonicalize(file).ok()?;
+    let (port, ws_path) = std::fs::read_to_string(&canon).ok().as_deref().and_then(super::chrome::parse_port_file)?;
     probe_loopback(port, exe).ok().filter(|ep| ep.ws_path == ws_path)
 }
 
@@ -230,7 +301,11 @@ fn endpoints_of(procs: impl IntoIterator<Item = (String, String)>, iso_root: &Pa
         .into_iter()
         .filter_map(|(src, exe)| match src {
             PortSource::Fixed(p) => probe_loopback(p, &exe).ok(),
-            PortSource::File(f) => endpoint_from_port_file(&f, &exe),
+            PortSource::File(f) => {
+                let dir_ok = f.parent().is_some_and(|dir| is_canonically_inside(dir, iso_root));
+                let file_ok = is_canonically_inside(&f, iso_root);
+                (dir_ok && file_ok).then(|| endpoint_from_port_file(&f, &exe)).flatten()
+            }
         })
         .filter(|ep| ports.insert(ep.port))
         .collect()
@@ -274,16 +349,21 @@ impl AppCdpDriver {
     }
 
     fn attach_endpoint(&self, ep: &DiscoveredEndpoint) -> Result<Vec<TargetInfo>, String> {
-        let drv = {
-            let mut g = self.endpoints.lock().unwrap();
-            if let Some(existing) = g.get(&ep.port)
-                && existing.is_connected()
-            {
-                existing.clone()
-            } else {
+        let existing = {
+            let g = self.endpoints.lock().unwrap();
+            g.get(&ep.port).filter(|d| d.is_connected()).cloned()
+        };
+        let drv = match existing {
+            Some(d) => d,
+            None => {
                 let d = WebDriver::app_cdp(self.cfg.clone(), ep.port, ep.ws_path.clone())?;
-                g.insert(ep.port, d.clone());
-                d
+                let mut g = self.endpoints.lock().unwrap();
+                if let Some(prev) = g.get(&ep.port).filter(|p| p.is_connected()) {
+                    prev.clone()
+                } else {
+                    g.insert(ep.port, d.clone());
+                    d
+                }
             }
         };
         let mut items = drv.list(None)?;
@@ -496,7 +576,10 @@ mod tests {
         assert_eq!(parse_cdp_port("127.0.0.1:9222").unwrap(), 9222);
         assert_eq!(parse_cdp_port("localhost:9223").unwrap(), 9223);
         assert_eq!(parse_cdp_port("http://127.0.0.1:9333/json").unwrap(), 9333);
+        assert_eq!(parse_cdp_port("HTTP://127.0.0.1:9334?v=1").unwrap(), 9334);
+        assert_eq!(parse_cdp_port("WS://localhost:9335#frag").unwrap(), 9335);
         assert_eq!(parse_cdp_port("cdp://[::1]:9444").unwrap(), 9444);
+        assert!(parse_cdp_port("ftp://127.0.0.1:9222").is_err());
         assert!(parse_cdp_port("0").is_err());
         assert!(parse_cdp_port("192.168.1.5:9222").is_err());
         assert!(parse_cdp_port("example.com:9222").is_err());
@@ -506,6 +589,8 @@ mod tests {
     fn cmdline_port_extraction_handles_electron_and_steam_and_skips_agent_chrome() {
         assert_eq!(extract_cmdline_port("Code.exe", r#""Code.exe" --remote-debugging-port=9222"#), Some(9222));
         assert_eq!(extract_cmdline_port("claude.exe", r#""claude.exe" --remote-debugging-port 9229"#), Some(9229));
+        assert_eq!(extract_cmdline_port("Code.exe", r#""Code.exe" --remote-debugging-port=9222 --remote-debugging-port 9333"#), Some(9333));
+        assert_eq!(extract_cmdline_port("Code.exe", r#""Code.exe" --remote-debugging-port=9222 --remote-debugging-port=0"#), None);
         assert_eq!(extract_cmdline_port("steam.exe", r#""steam.exe" -cef-enable-debugging"#), Some(8080));
         assert_eq!(extract_cmdline_port("chrome.exe", r#""chrome.exe" --remote-debugging-port=0 --user-data-dir=C:\cua-mcp\chrome-profile"#), None);
         assert_eq!(extract_cmdline_port("chrome.exe", r#""chrome.exe" --remote-debugging-port=9222 --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\chrome-profile"#), None);
@@ -583,25 +668,75 @@ mod tests {
 
     #[test]
     fn only_our_isolated_profiles_are_read_for_a_port_zero_app() {
-        let iso = Path::new(r"C:\Users\x\AppData\Local\cua-mcp\iso-profiles");
-        let src = |cmd: &str| port_source("chrome.exe", cmd, iso);
+        let base = if cfg!(windows) { PathBuf::from(r"C:\Users\x\AppData\Local") } else { PathBuf::from("/home/x/.local/share") };
+        let iso = base.join("cua-mcp").join("iso-profiles");
+        let prof = iso.join("chrome").join("user-data");
+        let other_agent = base.join("cua-mcp").join("chrome-profile");
+        let chrome_real = base.join("Google").join("Chrome").join("User Data");
+        let traversal = iso.join("..").join("..").join("Google").join("Chrome").join("User Data");
+        let evil = base.join("cua-mcp").join("iso-profiles-evil").join("x");
+        let dot = iso.join(".");
+        let mine = if cfg!(windows) { r"D:\mine" } else { "/tmp/mine" };
+        let (iso_s, prof_s) = (iso.display().to_string(), prof.display().to_string());
+        let src = |cmd: &str| port_source("chrome.exe", cmd, &iso);
         assert_eq!(
-            src(r#""chrome.exe" "--user-data-dir=C:\Users\x\AppData\Local\cua-mcp\iso-profiles\chrome\user-data" --remote-debugging-port=0"#),
-            Some(PortSource::File(iso.join(r"chrome\user-data\DevToolsActivePort")))
+            src(&format!(r#""chrome.exe" "--user-data-dir={prof_s}" --remote-debugging-port=0"#)),
+            Some(PortSource::File(prof.join(DEVTOOLS_ACTIVE_PORT)))
         );
-        assert_eq!(src(r#""chrome.exe" --remote-debugging-port=9333 --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\iso-profiles\chrome\user-data"#), Some(PortSource::Fixed(9333)));
+        assert_eq!(
+            src(&format!(r#""chrome.exe" --user-data-dir "{prof_s}" --remote-debugging-port 0"#)),
+            Some(PortSource::File(prof.join(DEVTOOLS_ACTIVE_PORT)))
+        );
+        assert_eq!(src(&format!(r#""chrome.exe" --remote-debugging-port=9333 --user-data-dir={prof_s}"#)), Some(PortSource::Fixed(9333)));
         for excluded in [
-            r#""chrome.exe" --remote-debugging-port=0 --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\chrome-profile"#,
-            r#""chrome.exe" --remote-debugging-port=0 --user-data-dir="C:\Users\x\AppData\Local\Google\Chrome\User Data""#,
-            r#""chrome.exe" --remote-debugging-port=0"#,
-            r#""chrome.exe" --remote-debugging-port=0 --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\iso-profiles\..\..\Google\Chrome\User Data"#,
-            r#""chrome.exe" --remote-debugging-port=0 --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\iso-profiles-evil\x"#,
-            r#""chrome.exe" --remote-debugging-port=0 --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\iso-profiles"#,
-            r#""chrome.exe" --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\iso-profiles\chrome\user-data"#,
-            r#""chrome.exe" --user-data-dir=C:\Users\x\AppData\Local\cua-mcp\iso-profiles\chrome\user-data --remote-debugging-port=0 /user-data-dir=D:\mine"#,
+            format!(r#""chrome.exe" --remote-debugging-port=0 --user-data-dir={}"#, other_agent.display()),
+            format!(r#""chrome.exe" --remote-debugging-port=0 --user-data-dir="{}""#, chrome_real.display()),
+            r#""chrome.exe" --remote-debugging-port=0"#.to_string(),
+            format!(r#""chrome.exe" --remote-debugging-port=0 --user-data-dir={}"#, traversal.display()),
+            format!(r#""chrome.exe" --remote-debugging-port=0 --user-data-dir={}"#, evil.display()),
+            format!(r#""chrome.exe" --remote-debugging-port=0 --user-data-dir={iso_s}"#),
+            format!(r#""chrome.exe" --remote-debugging-port=0 --user-data-dir={}"#, dot.display()),
+            format!(r#""chrome.exe" --user-data-dir={prof_s}"#),
+            format!(r#""chrome.exe" --user-data-dir={prof_s} --remote-debugging-port=0 /user-data-dir={mine}"#),
         ] {
-            assert_eq!(src(excluded), None, "{excluded}");
+            assert_eq!(src(&excluded), None, "{excluded}");
         }
+    }
+
+    #[test]
+    fn http_get_loopback_returns_immediately_on_content_length_and_rejects_non_200() {
+        let l1 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port1 = l1.local_addr().unwrap().port();
+        let body = r#"{"ok":true}"#;
+        let s1 = std::thread::spawn(move || {
+            // 200 OK with Content-Length, socket kept open for 500ms to prove no stall; require HTTP/1.1 like Chromium 126+.
+            if let Ok((mut s, _)) = l1.accept() {
+                let mut req = [0u8; 512];
+                let n = s.read(&mut req).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req[..n]);
+                assert!(req_str.starts_with("GET /json/version HTTP/1.1\r\n"), "got: {req_str}");
+                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length:{}\r\n\r\n{body}", body.len());
+                let _ = s.flush();
+                std::thread::sleep(Duration::from_millis(500));
+            }
+        });
+        let t0 = std::time::Instant::now();
+        assert_eq!(http_get_loopback(port1, "/json/version").unwrap(), body);
+        assert!(t0.elapsed() < Duration::from_millis(200), "stalled {:?}", t0.elapsed());
+
+        let l2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port2 = l2.local_addr().unwrap().port();
+        let s2 = std::thread::spawn(move || {
+            if let Ok((mut s, _)) = l2.accept() {
+                let mut req = [0u8; 512];
+                let _ = s.read(&mut req);
+                let _ = write!(s, "HTTP/1.0 404 Not Found\r\nContent-Length: 2\r\n\r\nno");
+            }
+        });
+        let err = http_get_loopback(port2, "/json/version").unwrap_err();
+        assert!(err.contains("404"), "{err}");
+        let _ = s1.join();
+        let _ = s2.join();
     }
 
     #[test]

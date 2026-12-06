@@ -138,11 +138,57 @@ pub fn mouse_up(x: i32, y: i32, button: Button, mods: Mods) -> Result<(), String
     })
 }
 
-pub fn drag(x1: i32, y1: i32, x2: i32, y2: i32, button: Button, mods: Mods, duration_ms: Option<u64>) -> Result<(), String> {
+pub fn drag(from: (i32, i32), to: (i32, i32), button: Button, mods: Mods, duration_ms: Option<u64>, human: bool) -> Result<(), String> {
+    let ((x1, y1), (x2, y2)) = (from, to);
     with_mods(mods, || {
         move_to(x1, y1)?;
         let (down, up, data) = button_flags(button);
         send(&[mouse(down, 0, 0, data)])?;
+        let dist = (((x2 - x1) as f64).hypot((y2 - y1) as f64)).max(1.0);
+        let (vx, vy, vw, vh) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN),
+                GetSystemMetrics(SM_YVIRTUALSCREEN),
+                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2),
+                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2),
+            )
+        };
+        if human && dist >= 24.0 {
+            let total_ms = duration_ms.unwrap_or_else(|| (dist * 1.4).clamp(240.0, 520.0).round() as u64);
+            let ux = (x2 - x1) as f64 / dist;
+            let uy = (y2 - y1) as f64 / dist;
+            let seed = ((x1 as u64).wrapping_mul(31) ^ (y1 as u64).wrapping_mul(131) ^ (x2 as u64).wrapping_mul(17))
+                .wrapping_add(11);
+            let frac = 0.07 + ((seed % 7) as f64) * 0.01;
+            let over = (dist * frac).clamp(8.0, 28.0);
+            let ox = ((x2 as f64 + ux * over).round() as i32).clamp(vx, vx + vw - 1);
+            let oy = ((y2 as f64 + uy * over).round() as i32).clamp(vy, vy + vh - 1);
+            let perp_sign = if seed & 1 == 0 { 1.0 } else { -1.0 };
+            let perp_amp = 1.0 + ((seed >> 3) % 3) as f64;
+            let fwd_steps = (total_ms / 16).clamp(12, 40) as i32;
+            let fwd_pause = ((total_ms as f64 * 0.72) / fwd_steps as f64).round().max(4.0) as u64;
+            for i in 1..=fwd_steps {
+                let u = i as f64 / fwd_steps as f64;
+                let s = u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
+                let drift = (std::f64::consts::PI * u).sin() * perp_amp * perp_sign;
+                let ix = (x1 as f64 + (ox - x1) as f64 * s - uy * drift).round() as i32;
+                let iy = (y1 as f64 + (oy - y1) as f64 * s + ux * drift).round() as i32;
+                sleep_precise(std::time::Duration::from_millis(fwd_pause));
+                move_to(ix.clamp(vx, vx + vw - 1), iy.clamp(vy, vy + vh - 1))?;
+            }
+            let back_steps = 5i32;
+            let back_pause = ((total_ms as f64 * 0.22) / back_steps as f64).round().max(5.0) as u64;
+            for i in 1..=back_steps {
+                let u = i as f64 / back_steps as f64;
+                let s = u * u * (3.0 - 2.0 * u);
+                let ix = (ox as f64 + (x2 - ox) as f64 * s).round() as i32;
+                let iy = (oy as f64 + (y2 - oy) as f64 * s).round() as i32;
+                sleep_precise(std::time::Duration::from_millis(back_pause));
+                move_to(ix.clamp(vx, vx + vw - 1), iy.clamp(vy, vy + vh - 1))?;
+            }
+            sleep_precise(std::time::Duration::from_millis(55));
+            return send(&[mouse(up, 0, 0, data)]);
+        }
         let (steps, pause_ms) = match duration_ms {
             Some(ms) => {
                 let s = (ms / 12).clamp(10, 120) as i32;
@@ -151,9 +197,10 @@ pub fn drag(x1: i32, y1: i32, x2: i32, y2: i32, button: Button, mods: Mods, dura
             None => (10, 6),
         };
         for i in 1..=steps {
-            let t = i as f64 / steps as f64;
-            let ix = x1 + ((x2 - x1) as f64 * t).round() as i32;
-            let iy = y1 + ((y2 - y1) as f64 * t).round() as i32;
+            let u = i as f64 / steps as f64;
+            let s = u * u * (3.0 - 2.0 * u);
+            let ix = x1 + ((x2 - x1) as f64 * s).round() as i32;
+            let iy = y1 + ((y2 - y1) as f64 * s).round() as i32;
             sleep_precise(std::time::Duration::from_millis(pause_ms));
             move_to(ix, iy)?;
         }

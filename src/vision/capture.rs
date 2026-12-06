@@ -79,11 +79,18 @@ pub fn encode_frame(f: &Frame) -> Vec<u8> {
 fn decode_frame(b: &[u8]) -> Result<Frame, String> {
     let word = |i: usize| b.get(i..i + 4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
     let (Some(width), Some(height)) = (word(0), word(4)) else { return Err("wgc helper: no frame header".into()) };
-    let bgra = b[8..].to_vec();
-    if bgra.len() != width as usize * height as usize * 4 {
-        return Err(format!("wgc helper: {} bytes for a {width}x{height} frame", bgra.len()));
+    if width == 0 || height == 0 {
+        return Err(format!("wgc helper: empty {width}x{height} frame"));
     }
-    Ok(Frame { width, height, bgra })
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| format!("wgc helper: {width}x{height} frame size overflow"))?;
+    let pixels = &b[8..];
+    if pixels.len() != expected {
+        return Err(format!("wgc helper: {} bytes for a {width}x{height} frame", pixels.len()));
+    }
+    Ok(Frame { width, height, bgra: pixels.to_vec() })
 }
 
 // ---------- the serving helper's pipe protocol ----------
@@ -673,6 +680,9 @@ fn wgc_with(gpu: &Gpu, h: HWND) -> Result<Frame, String> {
     let oy = (cy - fb.top).clamp(0, fh as i32) as u32;
     let w = (cw.max(0) as u32).min(fw - ox);
     let ht = (ch.max(0) as u32).min(fh - oy);
+    if w == 0 || ht == 0 {
+        return Err("the window has no client area".into());
+    }
     let mut out = vec![0u8; (w * ht * 4) as usize];
     for y in 0..ht {
         let s = (((oy + y) * fw + ox) * 4) as usize;
@@ -715,6 +725,9 @@ fn read_frame(gpu: &Gpu, frame: &windows::Graphics::Capture::Direct3D11CaptureFr
 /// do not read as UI edges.
 fn fill_transparent(f: &mut Frame) {
     let w = f.width as usize;
+    if w == 0 {
+        return;
+    }
     for row in f.bgra.chunks_exact_mut(w * 4) {
         let Some(first) = row.chunks_exact(4).position(|p| p[3] > 0) else { continue };
         let last = row.chunks_exact(4).rposition(|p| p[3] > 0).unwrap_or(first);
@@ -792,6 +805,8 @@ mod tests {
         let mut f = Frame { width: 4, height: 1, bgra: vec![0, 0, 0, 0, 7, 7, 7, 255, 8, 8, 8, 255, 0, 0, 0, 0] };
         fill_transparent(&mut f);
         assert_eq!(f.bgra, vec![7, 7, 7, 255, 7, 7, 7, 255, 8, 8, 8, 255, 8, 8, 8, 255]);
+        let mut empty = Frame { width: 0, height: 0, bgra: Vec::new() };
+        fill_transparent(&mut empty);
     }
 
     fn frame(w: u32, h: u32, v: u8) -> Frame {
@@ -983,5 +998,8 @@ mod tests {
         assert_eq!((back.width, back.height, back.bgra), (2, 1, f.bgra.clone()));
         assert!(decode_frame(&encode_frame(&f)[..9]).is_err(), "a cut stream is an error, not a short frame");
         assert!(decode_frame(&[]).is_err());
+        assert!(decode_frame(&[0, 0, 0, 0, 1, 0, 0, 0]).is_err(), "zero width rejected");
+        assert!(decode_frame(&[1, 0, 0, 0, 0, 0, 0, 0]).is_err(), "zero height rejected");
+        assert!(decode_frame(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).is_err(), "overflow rejected");
     }
 }

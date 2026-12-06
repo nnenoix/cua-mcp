@@ -58,6 +58,10 @@ pub struct SkillStep {
     /// If true, failure of this step is skipped instead of aborting the skill (e.g. optional cookie banner).
     #[serde(default, skip_serializing_if = "is_false")]
     pub optional: bool,
+    /// Optional parallel group name: contiguous steps sharing this name across distinct target aliases
+    /// run concurrently in per-target lanes (respecting Engine's `child_lane` and `op_lock`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -233,15 +237,32 @@ fn to_skill_step(step: &Step, locate: &dyn Fn(u32) -> Option<String>) -> SkillSt
                     s.y = Some(*y);
                 }
             }
-            if matches!(button, crate::steps::Button::Back | crate::steps::Button::Forward) {
+            let default_button = match step.op {
+                crate::steps::Op::RClick => crate::steps::Button::Right,
+                crate::steps::Op::MClick => crate::steps::Button::Middle,
+                _ => crate::steps::Button::Left,
+            };
+            let default_count = if step.op == crate::steps::Op::DblClick { 2 } else { 1 };
+            if *button != default_button {
+                if matches!(step.op, crate::steps::Op::RClick | crate::steps::Op::MClick) {
+                    s.op = "click".into();
+                }
                 s.text = btn_text(*button);
             }
             let mut kparts = Vec::new();
             if !mods.is_empty() {
                 kparts.push(mods.format());
             }
-            if *count == 3 {
-                kparts.push("triple".to_string());
+            if *count != default_count {
+                if matches!(step.op, crate::steps::Op::RClick | crate::steps::Op::MClick) {
+                    s.op = "click".into();
+                    s.text = btn_text(*button);
+                }
+                match *count {
+                    2 => kparts.push("double".to_string()),
+                    3 => kparts.push("triple".to_string()),
+                    _ => {}
+                }
             }
             if !kparts.is_empty() {
                 s.key = Some(kparts.join("+"));
@@ -389,20 +410,35 @@ fn expect_to_skill(e: &Expect, locate: &dyn Fn(u32) -> Option<String>) -> (Strin
     }
 }
 
-/// Replace literal values with `{{name}}` placeholders in value fields (never key chords or expect prefixes).
+/// Replace literal values with `{{name}}` placeholders in value fields (never key chords or expect prefixes)
+/// in a single non-overlapping left-to-right pass so an earlier placeholder is never rewritten by a later param.
 fn parametrize(steps: &mut [SkillStep], params: &HashMap<String, String>) -> Vec<String> {
     let mut used = Vec::new();
     let mut pairs: Vec<(&String, &String)> = params.iter().filter(|(_, v)| !v.is_empty()).collect();
-    pairs.sort_by_key(|(_, v)| std::cmp::Reverse(v.len()));
+    pairs.sort_by(|(na, va), (nb, vb)| vb.len().cmp(&va.len()).then_with(|| na.cmp(nb)));
+    if pairs.is_empty() {
+        return used;
+    }
     let replace_in = |s: &mut String, used: &mut Vec<String>| {
-        for (name, value) in &pairs {
-            if s.contains(value.as_str()) {
-                *s = s.replace(value.as_str(), &format!("{{{{{name}}}}}"));
+        let mut out = String::with_capacity(s.len());
+        let mut pos = 0;
+        while pos < s.len() {
+            let rest = &s[pos..];
+            if let Some((name, val)) = pairs.iter().find(|(_, v)| rest.starts_with(v.as_str())) {
+                out.push_str("{{");
+                out.push_str(name);
+                out.push_str("}}");
                 if !used.contains(*name) {
                     used.push((*name).clone());
                 }
+                pos += val.len();
+            } else {
+                let ch = rest.chars().next().unwrap();
+                out.push(ch);
+                pos += ch.len_utf8();
             }
         }
+        *s = out;
     };
     for s in steps.iter_mut() {
         if let Some(t) = s.text.as_mut() {
@@ -481,8 +517,17 @@ pub fn locate(snap: &Snapshot, loc: &str) -> Option<u32> {
         return Some(id);
     }
     // Fallback: role + name written as `role=btn name="Save"` inside richer locators, or a bare name.
-    let role = loc.split_whitespace().find_map(|p| p.strip_prefix("role="));
-    let name = loc.split_once("name=\"").and_then(|(_, r)| r.rsplit_once('"')).map(|(n, _)| n)?;
+    // Extract from the right so CSS `[name="..."]` attributes never shadow the trailing `name="..."`.
+    let trimmed = loc.trim_end();
+    let (before_name, raw_name) = if let Some((before, after)) = trimmed.rsplit_once(" name=\"") {
+        (before, after)
+    } else if let Some(after) = trimmed.strip_prefix("name=\"") {
+        ("", after)
+    } else {
+        return None;
+    };
+    let name = raw_name.strip_suffix('"')?;
+    let role = before_name.split_whitespace().rev().find_map(|p| p.strip_prefix("role="));
     snap.elements.iter().find(|e| role.is_none_or(|r| e.role.code() == r) && e.name == name).map(|e| e.id)
 }
 
@@ -520,16 +565,21 @@ fn skill_step_to_json(s: &SkillStep, find: &dyn Fn(&str) -> Option<u32>, params:
     }
     if let Some(e) = &s.expect {
         let mut e = substitute(e, params)?;
+        let mut keep_expect = true;
         if e.contains('@')
-            && let Some(loc) = &s.expect_at {
-                let id = find(loc);
-                match (e.split(':').next(), id) {
-                    (Some("gone"), None) => return Ok(Value::Null), // already gone: nothing to wait for
-                    (_, Some(id)) => e = e.replacen('@', &id.to_string(), 1),
-                    (_, None) => return Err(format!("element not found: {loc}")),
-                }
+            && let Some(loc) = &s.expect_at
+        {
+            let id = find(loc);
+            match (e.split(':').next(), id) {
+                (Some("gone"), None) if matches!(s.op.as_str(), "wait_for" | "assert") => return Ok(Value::Null),
+                (Some("gone"), None) => keep_expect = false,
+                (_, Some(id)) => e = e.replacen('@', &id.to_string(), 1),
+                (_, None) => return Err(format!("element not found: {loc}")),
             }
-        m.insert("expect".into(), Value::from(e));
+        }
+        if keep_expect {
+            m.insert("expect".into(), Value::from(e));
+        }
     }
     Ok(Value::Object(m))
 }
@@ -560,29 +610,35 @@ pub fn tool(engine: &Engine, session: u64, elicit: Option<&crate::session::Sessi
             Ok(ToolOutput::text("recording dropped"))
         }
         "save" => {
-            let mut rec = skills.rec.lock().unwrap().remove(&session).ok_or("not recording; skill record first")?;
-            if rec.steps.is_empty() {
-                return Err("nothing recorded yet".into());
-            }
+            let _ = skills.path(name)?;
             let params = parse_params(args)?;
-            let used = parametrize(&mut rec.steps, &params);
-            let version = if !rec.targets.is_empty()
-                || rec.steps.iter().any(|s| s.if_text.is_some() || s.if_not_text.is_some() || s.optional)
+            let (mut steps, start, targets) = {
+                let g = skills.rec.lock().unwrap();
+                let rec = g.get(&session).ok_or("not recording; skill record first")?;
+                if rec.steps.is_empty() {
+                    return Err("nothing recorded yet".into());
+                }
+                (rec.steps.clone(), rec.start.clone(), rec.targets.clone())
+            };
+            let used = parametrize(&mut steps, &params);
+            let version = if !targets.is_empty()
+                || steps.iter().any(|s| s.if_text.is_some() || s.if_not_text.is_some() || s.optional || s.parallel.is_some())
             {
                 2
             } else {
                 1
             };
-            let target_count = 1 + rec.targets.len();
+            let target_count = 1 + targets.len();
             let f = SkillFile {
                 name: name.to_string(),
                 version,
-                start: rec.start,
-                targets: rec.targets,
+                start,
+                targets,
                 params: used,
-                steps: rec.steps,
+                steps,
             };
             let p = skills.save(&f)?;
+            skills.rec.lock().unwrap().remove(&session);
             let targets_note = if target_count > 1 { format!(", {target_count} targets") } else { String::new() };
             Ok(ToolOutput::text(format!(
                 "saved skill {name}: {} steps{targets_note}, params [{}] -> {}",
@@ -656,79 +712,148 @@ fn run(engine: &Engine, session: u64, elicit: Option<&crate::session::Session>, 
     let total = f.steps.len();
     let mut skipped = 0usize;
     let mut last_target = primary.clone();
-    for (i, s) in f.steps.iter().enumerate() {
-        let alias = s.target.as_deref().unwrap_or("t0");
-        let target = if let Some(existing) = live_targets.get(alias) {
-            existing.clone()
-        } else if let Some(bound) = vars.get(&format!("target_{alias}")).filter(|v| !v.is_empty()) {
-            live_targets.insert(alias.to_string(), bound.clone());
-            bound.clone()
-        } else if let Some(st) = f.targets.get(alias) {
-            let opened = engine.open_for_skill(session, st)?;
-            live_targets.insert(alias.to_string(), opened.clone());
-            opened
-        } else {
-            return Ok(stopped(
-                engine,
-                session,
-                name,
-                &last_target,
-                i,
-                total,
-                s,
-                &format!("no target definition for alias '{alias}'; pass params {{\"target_{alias}\":\"...\"}}"),
-            ));
-        };
-        last_target = target.clone();
-        let (info, d) = engine.resolve(&target)?;
-        if s.if_text.is_some() || s.if_not_text.is_some() {
-            let vis = d.text(&info.handle).unwrap_or_default().to_lowercase();
-            if let Some(need) = &s.if_text {
-                let need = substitute(need, &vars)?.to_lowercase();
-                if !vis.contains(&need) {
-                    skipped += 1;
-                    continue;
-                }
-            }
-            if let Some(forbid) = &s.if_not_text {
-                let forbid = substitute(forbid, &vars)?.to_lowercase();
-                if vis.contains(&forbid) {
-                    skipped += 1;
-                    continue;
-                }
-            }
+
+    let resolve_alias = |alias: &str, live: &mut HashMap<String, String>, vars: &HashMap<String, String>| -> Result<String, String> {
+        if let Some(existing) = live.get(alias) {
+            return Ok(existing.clone());
         }
-        let (_, snap) = engine.snap(&target, &info, d.as_ref(), false)?;
-        let find = |loc: &str| find_element(&snap, loc, |l| engine.id_by_locator(&target, l).ok().flatten());
-        let step_json = match skill_step_to_json(s, &find, &vars) {
-            Ok(Value::Null) => continue,
-            Ok(v) => v,
-            Err(e) if s.optional => {
-                skipped += 1;
-                let _ = e;
+        if let Some(bound) = vars.get(&format!("target_{alias}")).filter(|v| !v.is_empty()) {
+            live.insert(alias.to_string(), bound.clone());
+            return Ok(bound.clone());
+        }
+        if let Some(st) = f.targets.get(alias) {
+            let opened = engine.open_for_skill(session, st)?;
+            live.insert(alias.to_string(), opened.clone());
+            return Ok(opened);
+        }
+        Err(format!("no target definition for alias '{alias}'; pass params {{\"target_{alias}\":\"...\"}}"))
+    };
+
+    let mut i = 0usize;
+    while i < total {
+        // Fan out a contiguous parallel group across distinct target lanes concurrently.
+        if let Some(grp) = f.steps[i].parallel.as_deref().filter(|g| !g.is_empty()) {
+            let mut j = i + 1;
+            while j < total && f.steps[j].parallel.as_deref() == Some(grp) {
+                j += 1;
+            }
+            let mut lanes: Vec<(String, Vec<usize>)> = Vec::new();
+            for idx in i..j {
+                let alias = f.steps[idx].target.as_deref().unwrap_or("t0");
+                let target = match resolve_alias(alias, &mut live_targets, &vars) {
+                    Ok(t) => t,
+                    Err(e) => return Ok(stopped(engine, session, name, &last_target, idx, total, &f.steps[idx], &e)),
+                };
+                last_target = target.clone();
+                if let Some((_, list)) = lanes.iter_mut().find(|(t, _)| *t == target) {
+                    list.push(idx);
+                } else {
+                    lanes.push((target, vec![idx]));
+                }
+            }
+            if lanes.len() >= 2 {
+                let base_vars = vars.clone();
+                let next_lane = std::sync::atomic::AtomicUsize::new(0);
+                let lane_workers = lanes.len().min(crate::workers::POOL.effective_limit().max(2));
+                let results: std::sync::Mutex<Vec<Option<LaneOutcome>>> = std::sync::Mutex::new((0..lanes.len()).map(|_| None).collect());
+                crate::workers::without_slot(|| {
+                    std::thread::scope(|sc| {
+                        for _ in 0..lane_workers {
+                            let step_slice = &f.steps;
+                            let bv = &base_vars;
+                            let lanes_ref = &lanes;
+                            let next_ref = &next_lane;
+                            let res_ref = &results;
+                            sc.spawn(move || loop {
+                                let li = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if li >= lanes_ref.len() {
+                                    break;
+                                }
+                                let (target, indices) = &lanes_ref[li];
+                                let mut local_vars = bv.clone();
+                                let mut lane_skipped = 0usize;
+                                let mut lane_captured: Vec<(usize, Vec<(String, String)>)> = Vec::new();
+                                let mut lane_err = None;
+                                for &idx in indices {
+                                    match run_single_skill_step(engine, session, elicit, name, target, idx, &step_slice[idx], &local_vars) {
+                                        StepOutcome::Ok(caps) => {
+                                            if !caps.is_empty() {
+                                                for (k, v) in &caps {
+                                                    local_vars.insert("last_read".into(), v.clone());
+                                                    local_vars.insert(k.clone(), v.clone());
+                                                }
+                                                lane_captured.push((idx, caps));
+                                            }
+                                        }
+                                        StepOutcome::Skipped => lane_skipped += 1,
+                                        StepOutcome::Failed(why) => {
+                                            lane_err = Some((idx, target.clone(), why));
+                                            break;
+                                        }
+                                    }
+                                }
+                                let out = LaneOutcome { skipped: lane_skipped, captured: lane_captured, err: lane_err };
+                                res_ref.lock().unwrap_or_else(|e| e.into_inner())[li] = Some(out);
+                            });
+                        }
+                    });
+                });
+                let lane_results: Vec<LaneOutcome> = results
+                    .into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .into_iter()
+                    .map(|o| {
+                        o.unwrap_or_else(|| LaneOutcome {
+                            skipped: 0,
+                            captured: Vec::new(),
+                            err: Some((i, last_target.clone(), "parallel skill lane panicked".into())),
+                        })
+                    })
+                    .collect();
+                let mut first_err: Option<(usize, String, String)> = None;
+                let mut all_caps: Vec<(usize, Vec<(String, String)>)> = Vec::new();
+                for lr in lane_results {
+                    skipped += lr.skipped;
+                    all_caps.extend(lr.captured);
+                    if let Some(e) = lr.err
+                        && first_err.as_ref().is_none_or(|cur| e.0 < cur.0)
+                    {
+                        first_err = Some(e);
+                    }
+                }
+                all_caps.sort_by_key(|(idx, _)| *idx);
+                for (_, caps) in all_caps {
+                    for (k, v) in caps {
+                        vars.insert("last_read".into(), v.clone());
+                        vars.insert(k, v);
+                    }
+                }
+                if let Some((idx, target, why)) = first_err {
+                    return Ok(stopped(engine, session, name, &target, idx, total, &f.steps[idx], &why));
+                }
+                i = j;
                 continue;
             }
-            Err(e) => return Ok(stopped(engine, session, name, &target, i, total, s, &e)),
+        }
+
+        let s = &f.steps[i];
+        let alias = s.target.as_deref().unwrap_or("t0");
+        let target = match resolve_alias(alias, &mut live_targets, &vars) {
+            Ok(t) => t,
+            Err(e) => return Ok(stopped(engine, session, name, &last_target, i, total, s, &e)),
         };
-        let step = steps::parse_step(&step_json).map_err(|e| format!("skill {name} step {}: {e}", i + 1))?;
-        match engine.run_steps(session, elicit, &target, None, std::slice::from_ref(&step), false) {
-            Ok(o) if o.failed.is_none() => {
-                for (k, v) in o.captured {
+        last_target = target.clone();
+        match run_single_skill_step(engine, session, elicit, name, &target, i, s, &vars) {
+            StepOutcome::Ok(caps) => {
+                for (k, v) in caps {
                     vars.insert("last_read".into(), v.clone());
                     vars.insert(k, v);
                 }
             }
-            Ok(o) if s.optional => {
-                skipped += 1;
-                let _ = o;
-            }
-            Err(e) if s.optional => {
-                skipped += 1;
-                let _ = e;
-            }
-            Ok(o) => return Ok(stopped(engine, session, name, &target, i, total, s, o.failed.as_deref().unwrap_or(""))),
-            Err(e) => return Ok(stopped(engine, session, name, &target, i, total, s, &e)),
+            StepOutcome::Skipped => skipped += 1,
+            StepOutcome::Failed(why) => return Ok(stopped(engine, session, name, &target, i, total, s, &why)),
         }
+        i += 1;
     }
     let (info, d) = engine.resolve(&last_target)?;
     let (rev, snap) = engine.snap(&last_target, &info, d.as_ref(), false)?;
@@ -743,6 +868,78 @@ fn run(engine: &Engine, session: u64, elicit: Option<&crate::session::Session>, 
     );
     out.push_str(&engine.render_for(session, &last_target, rev, &snap, false));
     Ok(ToolOutput::text(out))
+}
+
+struct LaneOutcome {
+    skipped: usize,
+    captured: Vec<(usize, Vec<(String, String)>)>,
+    err: Option<(usize, String, String)>,
+}
+
+enum StepOutcome {
+    Ok(Vec<(String, String)>),
+    Skipped,
+    Failed(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_skill_step(
+    engine: &Engine,
+    session: u64,
+    elicit: Option<&crate::session::Session>,
+    name: &str,
+    target: &str,
+    i: usize,
+    s: &SkillStep,
+    vars: &HashMap<String, String>,
+) -> StepOutcome {
+    let (info, d) = match engine.resolve(target) {
+        Ok(v) => v,
+        Err(e) => return if s.optional { StepOutcome::Skipped } else { StepOutcome::Failed(e) },
+    };
+    if s.if_text.is_some() || s.if_not_text.is_some() {
+        let vis = d.text(&info.handle).unwrap_or_default().to_lowercase();
+        if let Some(need) = &s.if_text {
+            let need = match substitute(need, vars) {
+                Ok(v) => v.to_lowercase(),
+                Err(e) => return StepOutcome::Failed(e),
+            };
+            if !vis.contains(&need) {
+                return StepOutcome::Skipped;
+            }
+        }
+        if let Some(forbid) = &s.if_not_text {
+            let forbid = match substitute(forbid, vars) {
+                Ok(v) => v.to_lowercase(),
+                Err(e) => return StepOutcome::Failed(e),
+            };
+            if vis.contains(&forbid) {
+                return StepOutcome::Skipped;
+            }
+        }
+    }
+    let (_, snap) = match engine.snap(target, &info, d.as_ref(), false) {
+        Ok(v) => v,
+        Err(e) => return if s.optional { StepOutcome::Skipped } else { StepOutcome::Failed(e) },
+    };
+    let find = |loc: &str| find_element(&snap, loc, |l| engine.id_by_locator(target, l).ok().flatten());
+    let step_json = match skill_step_to_json(s, &find, vars) {
+        Ok(Value::Null) => return StepOutcome::Ok(Vec::new()),
+        Ok(v) => v,
+        Err(_) if s.optional => return StepOutcome::Skipped,
+        Err(e) => return StepOutcome::Failed(e),
+    };
+    let step = match steps::parse_step(&step_json) {
+        Ok(st) => st,
+        Err(e) => return StepOutcome::Failed(format!("skill {name} step {}: {e}", i + 1)),
+    };
+    match engine.run_steps(session, elicit, target, None, std::slice::from_ref(&step), false) {
+        Ok(o) if o.failed.is_none() => StepOutcome::Ok(o.captured),
+        Ok(_) if s.optional => StepOutcome::Skipped,
+        Err(_) if s.optional => StepOutcome::Skipped,
+        Ok(o) => StepOutcome::Failed(o.failed.unwrap_or_default()),
+        Err(e) => StepOutcome::Failed(e),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -876,5 +1073,115 @@ mod tests {
         assert_eq!(steps[0].key.as_deref(), Some("Ctrl+a Backspace"));
         assert_eq!(steps[1].text.as_deref(), Some("{{letter}}"));
         assert_eq!(steps[1].expect.as_deref(), Some("text:{{letter}}"));
+    }
+
+    #[test]
+    fn parametrize_is_single_pass_and_never_rewrites_earlier_placeholders() {
+        let mut steps = vec![SkillStep {
+            op: "type".into(),
+            text: Some("Hello Alice and name".into()),
+            ..Default::default()
+        }];
+        let mut params = HashMap::new();
+        params.insert("name".into(), "Alice".into());
+        params.insert("sub".into(), "name".into());
+        let used = parametrize(&mut steps, &params);
+        assert_eq!(used, vec!["name".to_string(), "sub".to_string()]);
+        assert_eq!(steps[0].text.as_deref(), Some("Hello {{name}} and {{sub}}"));
+    }
+
+    #[test]
+    fn locate_handles_css_name_attribute_and_bare_name() {
+        let snap = Snapshot {
+            elements: vec![
+                el(10, Role::Input, "Email", "other"),
+                el(11, Role::Button, "Save", "other2"),
+            ],
+            ..Snapshot::default()
+        };
+        assert_eq!(locate(&snap, r#"css=input[name="email"] role=input name="Email""#), Some(10));
+        assert_eq!(locate(&snap, r#"name="Save""#), Some(11));
+    }
+
+    #[test]
+    fn gone_expect_skips_only_wait_or_assert_and_keeps_action_steps() {
+        let snap = Snapshot { elements: vec![el(1, Role::Button, "Submit", "css=#go")], ..Snapshot::default() };
+        let find = |l: &str| locate(&snap, l);
+
+        let wait_step = SkillStep {
+            op: "wait_for".into(),
+            expect: Some("gone:@".into()),
+            expect_at: Some("css=#spinner".into()),
+            ..Default::default()
+        };
+        assert_eq!(skill_step_to_json(&wait_step, &find, &HashMap::new()).unwrap(), Value::Null);
+
+        let assert_step = SkillStep {
+            op: "assert".into(),
+            expect: Some("gone:@".into()),
+            expect_at: Some("css=#spinner".into()),
+            ..Default::default()
+        };
+        assert_eq!(skill_step_to_json(&assert_step, &find, &HashMap::new()).unwrap(), Value::Null);
+
+        let click_step = SkillStep {
+            op: "click".into(),
+            at: Some("css=#go".into()),
+            expect: Some("gone:@".into()),
+            expect_at: Some("css=#spinner".into()),
+            ..Default::default()
+        };
+        let v = skill_step_to_json(&click_step, &find, &HashMap::new()).unwrap();
+        assert_eq!(v, json!({"op": "click", "id": 1}));
+    }
+
+    #[test]
+    fn to_skill_step_preserves_right_middle_and_double_click() {
+        for raw in [
+            json!({"op": "click", "id": 1, "text": "right"}),
+            json!({"op": "click", "id": 1, "text": "middle"}),
+            json!({"op": "click", "id": 1, "key": "Ctrl+double"}),
+            json!({"op": "dblclick", "id": 1}),
+            json!({"op": "rclick", "id": 1}),
+            json!({"op": "mclick", "id": 1}),
+        ] {
+            let orig = steps::parse_step(&raw).unwrap();
+            let ss = to_skill_step(&orig, &|_| Some("css=#b".into()));
+            let snap = Snapshot { elements: vec![el(1, Role::Button, "B", "css=#b")], ..Snapshot::default() };
+            let replayed_json = skill_step_to_json(&ss, &|l| locate(&snap, l), &HashMap::new()).unwrap();
+            let replayed = steps::parse_step(&replayed_json).unwrap();
+            assert_eq!(replayed.action, orig.action, "round-trip failed for {raw}");
+        }
+    }
+
+    #[test]
+    fn save_validates_before_dropping_recording() {
+        let dir = std::env::temp_dir().join(format!("cua-skill-save-val-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Engine::with_skills(
+            crate::config::Config::default(),
+            crate::engine::Drivers { web: None, desktop: None, isolate: None, user: None },
+            Skills::with_dir(dir.clone()),
+        );
+        tool(&engine, 1, None, &json!({"action": "record"})).unwrap();
+        // Empty save error must not drop recording state.
+        assert!(tool(&engine, 1, None, &json!({"action": "save", "name": "ok"})).is_err());
+        assert!(engine.skills.is_recording(1));
+
+        let step = steps::parse_step(&json!({"op": "click", "id": 1})).unwrap();
+        let info = TargetInfo { kind: Kind::Window, handle: "h".into(), title: "T".into(), app: "app.exe".into() };
+        engine.skills.record_step(1, "w1", &info, &step, &|_| Some("aid=btn".into()));
+
+        // Invalid name and invalid params must not lose the recorded steps.
+        assert!(tool(&engine, 1, None, &json!({"action": "save", "name": "../bad"})).is_err());
+        assert!(engine.skills.is_recording(1));
+        assert!(tool(&engine, 1, None, &json!({"action": "save", "name": "ok", "params": "not-json"})).is_err());
+        assert!(engine.skills.is_recording(1));
+
+        // Now a valid save succeeds and clears recording.
+        assert!(tool(&engine, 1, None, &json!({"action": "save", "name": "ok"})).is_ok());
+        assert!(!engine.skills.is_recording(1));
+        assert_eq!(engine.skills.load("ok").unwrap().steps.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

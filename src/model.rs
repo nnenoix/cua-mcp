@@ -335,8 +335,14 @@ pub fn format_element(e: &Element, out: &mut String) {
     e.flags.write(out);
 }
 
+pub const FULL_BUDGET_CHARS: usize = 4_000;
+
 pub fn format_full(target: &str, rev: u64, s: &Snapshot) -> String {
-    let mut out = String::with_capacity(64 + s.elements.len() * 32);
+    format_full_budget(target, rev, s, Some(FULL_BUDGET_CHARS))
+}
+
+pub fn format_full_budget(target: &str, rev: u64, s: &Snapshot, max_chars: Option<usize>) -> String {
+    let mut out = String::with_capacity(64 + s.elements.len().min(120) * 32);
     let _ = write!(out, "{target} rev {rev} ");
     quote(&clip(&s.title, 80), &mut out);
     if !s.location.is_empty() {
@@ -344,9 +350,23 @@ pub fn format_full(target: &str, rev: u64, s: &Snapshot) -> String {
         out.push_str(&clip(&s.location, 120));
     }
     out.push('\n');
+    let mut shown = 0usize;
     for e in &s.elements {
+        let before = out.len();
         format_element(e, &mut out);
         out.push('\n');
+        if let Some(limit) = max_chars
+            && shown > 0
+            && out.len() > limit
+        {
+            out.truncate(before);
+            break;
+        }
+        shown += 1;
+    }
+    let clipped = s.elements.len().saturating_sub(shown);
+    if clipped > 0 {
+        let _ = writeln!(out, "(+{clipped} more elements clipped; use observe find=\"...\" or mode=all)");
     }
     if s.elements.is_empty() {
         out.push_str("(no interactive elements visible)\n");
@@ -802,5 +822,19 @@ mod tests {
         assert!(report.contains("1 issues"), "{report}");
         assert!(report.contains("Save") && report.contains("Cancel"), "{report}");
         assert!(!report.contains("Row"), "nested elements are not flagged as overlap: {report}");
+    }
+
+    #[test]
+    fn format_full_budget_clips_dense_pages_with_hint() {
+        let mut v = TargetView::default();
+        let els: Vec<RawElement> = (0..250)
+            .map(|i| raw(&format!("k{i}"), Role::Button, &format!("Interactive button number {i} with label")))
+            .collect();
+        let (rev, s) = v.ingest(snap(els));
+        let compact = format_full("u1", rev, &s);
+        assert!(compact.len() <= FULL_BUDGET_CHARS + 120, "len={}", compact.len());
+        assert!(compact.contains("more elements clipped; use observe find="), "{compact}");
+        let wide = format_full_budget("u1", rev, &s, None);
+        assert!(wide.len() > FULL_BUDGET_CHARS * 2);
     }
 }

@@ -54,6 +54,17 @@ pub struct SubFrame {
     pub initialized: bool,
     /// True for same-site cross-origin iframes sharing the parent page's CDP session (no OOPIF target).
     pub in_process: bool,
+    /// Temporarily skip hidden/0x0/unresponsive non-captcha iframes so snapshots stay fast.
+    pub skip_until: Option<Instant>,
+}
+
+/// Preserved network & console history for a tab whose MV3 debugger session was idle-detached.
+#[derive(Clone, Debug, Default)]
+pub struct ArchivedPage {
+    pub net: VecDeque<NetEntry>,
+    pub net_seq: u64,
+    pub errors: VecDeque<PageError>,
+    pub err_seq: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -96,6 +107,10 @@ pub struct PageData {
     pub contexts_epoch: u64,
     /// Last `(loads, dom_loads, contexts_epoch)` at which closed Shadow DOM roots were synced.
     pub shadow_synced: Option<(u64, u64, u64)>,
+    /// Timestamp of the last closed Shadow DOM sync (debounces repeated `mode=all` walks).
+    pub shadow_synced_at: Option<Instant>,
+    /// True when the child frame tree may have changed and `sync_inproc_subframes` should refresh it.
+    pub frames_dirty: bool,
     pub inflight: HashMap<String, Instant>,
     pub last_net_activity: Option<Instant>,
     pub net: VecDeque<NetEntry>,
@@ -164,6 +179,58 @@ impl PageData {
         }
         out
     }
+
+    pub fn archive(&self) -> ArchivedPage {
+        ArchivedPage {
+            net: self.net.clone(),
+            net_seq: self.net_seq,
+            errors: self.errors.clone(),
+            err_seq: self.err_seq,
+        }
+    }
+
+    pub fn restore(&mut self, a: ArchivedPage) {
+        if self.net.is_empty() && self.net_seq == 0 {
+            self.net = a.net;
+            self.net_seq = a.net_seq;
+        }
+        if self.errors.is_empty() && self.err_seq == 0 {
+            self.errors = a.errors;
+            self.err_seq = a.err_seq;
+        }
+    }
+}
+
+impl ArchivedPage {
+    pub fn errors_since(&self, since: u64) -> (u64, Vec<String>) {
+        let matching: Vec<String> = self
+            .errors
+            .iter()
+            .filter(|e| e.seq > since && e.is_error)
+            .map(|e| format!("[{}] {}", e.kind, e.text))
+            .collect();
+        let total = matching.len();
+        let lines = if total <= 5 {
+            matching
+        } else {
+            let mut out: Vec<String> = matching.into_iter().rev().take(5).collect();
+            out.reverse();
+            out.push(format!("(+{} earlier errors; observe mode=console for full log)", total - 5));
+            out
+        };
+        (self.err_seq, lines)
+    }
+
+    pub fn format_console(&self) -> String {
+        if self.errors.is_empty() {
+            return "(no console errors, warnings, or failed requests)".into();
+        }
+        let mut out = format!("{} entries:\n", self.errors.len());
+        for e in &self.errors {
+            out.push_str(&format!("#{} [{}] {}\n", e.seq, e.kind, e.text));
+        }
+        out
+    }
 }
 
 pub struct PageState {
@@ -194,14 +261,24 @@ pub const TAB_CLOSED: &str = "the tab was closed";
 type Reply = Sender<Result<Value, String>>;
 
 /// Calls waiting for their answer, with the page session each one went to.
-#[derive(Default)]
 struct Calls {
+    alive: bool,
     waiting: HashMap<u64, (Option<String>, Reply)>,
 }
 
+impl Default for Calls {
+    fn default() -> Self {
+        Self { alive: true, waiting: HashMap::new() }
+    }
+}
+
 impl Calls {
-    fn add(&mut self, id: u64, session: Option<&str>, tx: Reply) {
+    fn try_add(&mut self, id: u64, session: Option<&str>, tx: Reply) -> bool {
+        if !self.alive {
+            return false;
+        }
         self.waiting.insert(id, (session.map(str::to_string), tx));
+        true
     }
 
     fn take(&mut self, id: u64) -> Option<Reply> {
@@ -219,9 +296,41 @@ impl Calls {
     }
 
     fn fail_all(&mut self, why: &str) {
+        self.alive = false;
         for (_, (_, tx)) in self.waiting.drain() {
             let _ = tx.send(Err(why.to_string()));
         }
+    }
+}
+
+/// Wraps the reader's `TcpStream`: allows writes during the WebSocket handshake, then suppresses
+/// tungstenite's implicit Pong/Close writes during `read()` so every outbound frame is serialized
+/// through the single `Transport::Ws` writer mutex.
+#[derive(Debug)]
+struct ReaderStream {
+    stream: TcpStream,
+    suppress_writes: bool,
+}
+
+impl std::io::Read for ReaderStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+
+impl std::io::Write for ReaderStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.suppress_writes {
+            return Ok(buf.len());
+        }
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if self.suppress_writes {
+            return Ok(());
+        }
+        self.stream.flush()
     }
 }
 
@@ -241,6 +350,12 @@ impl Transport {
             Transport::Bridge(link) => link.send_cdp_raw(msg),
         }
     }
+
+    fn send_control(&self, msg: Message) {
+        if let Transport::Ws(w) = self {
+            let _ = w.lock().unwrap().send(msg);
+        }
+    }
 }
 
 pub struct Cdp {
@@ -253,7 +368,6 @@ pub struct Cdp {
     downloads: Mutex<VecDeque<DownloadEntry>>,
     download_seq: AtomicU64,
     download_dir: Mutex<Option<String>>,
-    alive: Mutex<bool>,
 }
 
 pub const NET_KEEP: usize = 300;
@@ -267,10 +381,12 @@ impl Cdp {
         let _ = stream.set_read_timeout(Some(handshake));
         let url = format!("ws://127.0.0.1:{port}{path}");
         let cfg = WebSocketConfig::default().max_message_size(Some(256 << 20)).max_frame_size(Some(256 << 20));
-        let (reader, _) = tungstenite::client::client_with_config(url.as_str(), stream, Some(cfg))
+        let rs = ReaderStream { stream, suppress_writes: false };
+        let (mut reader, _) = tungstenite::client::client_with_config(url.as_str(), rs, Some(cfg))
             .map_err(|e| format!("devtools handshake: {e}"))?;
-        let _ = reader.get_ref().set_read_timeout(None);
-        let wstream = reader.get_ref().try_clone().map_err(|e| e.to_string())?;
+        let _ = reader.get_ref().stream.set_read_timeout(None);
+        reader.get_mut().suppress_writes = true;
+        let wstream = reader.get_ref().stream.try_clone().map_err(|e| e.to_string())?;
         let writer = WebSocket::from_raw_socket(wstream, Role::Client, Some(cfg));
         let cdp = Arc::new(Cdp {
             transport: Transport::Ws(Box::new(Mutex::new(writer))),
@@ -281,7 +397,6 @@ impl Cdp {
             downloads: Mutex::new(VecDeque::new()),
             download_seq: AtomicU64::new(0),
             download_dir: Mutex::new(None),
-            alive: Mutex::new(true),
         });
         let c = cdp.clone();
         std::thread::Builder::new()
@@ -304,7 +419,6 @@ impl Cdp {
             downloads: Mutex::new(VecDeque::new()),
             download_seq: AtomicU64::new(0),
             download_dir: Mutex::new(None),
-            alive: Mutex::new(true),
         });
         let c = cdp.clone();
         std::thread::Builder::new()
@@ -315,7 +429,7 @@ impl Cdp {
     }
 
     pub fn alive(&self) -> bool {
-        *self.alive.lock().unwrap()
+        self.pending.lock().unwrap().alive
     }
 
     fn handle_message(&self, v: &Value) {
@@ -333,7 +447,6 @@ impl Cdp {
     }
 
     fn on_disconnect(&self) {
-        *self.alive.lock().unwrap() = false;
         self.pending.lock().unwrap().fail_all("browser connection closed");
         for p in self.pages.lock().unwrap().values() {
             p.data.lock().unwrap().closed = true;
@@ -342,11 +455,19 @@ impl Cdp {
         crate::log!("cdp: connection closed");
     }
 
-    fn read_loop(self: Arc<Self>, mut ws: WebSocket<TcpStream>) {
+    fn read_loop(self: Arc<Self>, mut ws: WebSocket<ReaderStream>) {
         loop {
             let msg = match ws.read() {
                 Ok(Message::Text(t)) => t,
-                Ok(Message::Close(_)) | Err(_) => break,
+                Ok(Message::Ping(payload)) => {
+                    self.transport.send_control(Message::Pong(payload));
+                    continue;
+                }
+                Ok(Message::Close(frame)) => {
+                    self.transport.send_control(Message::Close(frame));
+                    break;
+                }
+                Err(_) => break,
                 Ok(_) => continue,
             };
             let Ok(v) = serde_json::from_str::<Value>(msg.as_str()) else { continue };
@@ -375,23 +496,22 @@ impl Cdp {
         }
         if method == "Target.detachedFromTarget" {
             if let Some(s) = p.get("sessionId").and_then(Value::as_str) {
-                self.pending.lock().unwrap().fail_session(s, TAB_CLOSED);
                 if let Some((parent_sid, frame_id)) = self.child_to_parent.lock().unwrap().remove(s) {
+                    self.pending.lock().unwrap().fail_session(s, TAB_CLOSED);
                     if let Some(ps) = self.pages.lock().unwrap().get(&parent_sid).cloned() {
                         let mut d = ps.data.lock().unwrap();
                         if d.subframes.get(&frame_id).is_some_and(|sf| sf.session_id == s) {
                             d.subframes.remove(&frame_id);
+                        }
+                        if d.file_chooser.as_ref().is_some_and(|fc| fc.session_id.as_deref() == Some(s)) {
+                            d.file_chooser = None;
                         }
                         drop(d);
                         ps.cv.notify_all();
                     }
                     return;
                 }
-                self.child_to_parent.lock().unwrap().retain(|_, (parent, _)| parent != s);
-                if let Some(ps) = self.pages.lock().unwrap().remove(s) {
-                    ps.data.lock().unwrap().closed = true;
-                    ps.cv.notify_all();
-                }
+                self.forget_session(s);
             }
             return;
         }
@@ -423,6 +543,9 @@ impl Cdp {
                     {
                         sf.url = f["url"].as_str().unwrap_or("").to_string();
                         sf.context = None;
+                        if d.file_chooser.as_ref().is_some_and(|fc| fc.session_id.as_deref() == Some(sid)) {
+                            d.file_chooser = None;
+                        }
                     }
                 }
                 "Page.fileChooserOpened" => {
@@ -461,8 +584,10 @@ impl Cdp {
                             context: None,
                             initialized: false,
                             in_process: false,
+                            skip_until: None,
                         },
                     );
+                    d.frames_dirty = true;
                     let mut c2p = self.child_to_parent.lock().unwrap();
                     if let Some(old) = replaced
                         && old.session_id != child_sid
@@ -472,7 +597,11 @@ impl Cdp {
                     c2p.insert(child_sid.to_string(), (sid.to_string(), frame_id.to_string()));
                 }
             }
+            "Page.frameAttached" => {
+                d.frames_dirty = true;
+            }
             "Page.frameNavigated" => {
+                d.frames_dirty = true;
                 let f = &p["frame"];
                 if f.get("parentId").is_none() {
                     d.main_frame = f["id"].as_str().unwrap_or("").to_string();
@@ -481,20 +610,33 @@ impl Cdp {
                     d.context = None;
                     d.contexts_epoch += 1;
                     d.file_chooser = None;
+                    d.inflight.clear();
                     d.subframes.retain(|_, sf| !sf.in_process);
-                } else if let Some(fid) = f["id"].as_str()
-                    && let Some(sf) = d.subframes.get_mut(fid)
-                    && sf.in_process
-                {
-                    sf.url = f["url"].as_str().unwrap_or("").to_string();
-                    sf.context = None;
+                    for sf in d.subframes.values_mut() {
+                        sf.skip_until = None;
+                    }
+                } else if let Some(fid) = f["id"].as_str() {
+                    if let Some(sf) = d.subframes.get_mut(fid)
+                        && sf.in_process
+                    {
+                        sf.url = f["url"].as_str().unwrap_or("").to_string();
+                        sf.context = None;
+                        sf.skip_until = None;
+                    }
+                    if d.file_chooser.as_ref().is_some_and(|fc| fc.session_id.is_none() && fc.frame_id == fid) {
+                        d.file_chooser = None;
+                    }
                 }
             }
             "Page.frameDetached" => {
-                if let Some(fid) = p["frameId"].as_str()
-                    && d.subframes.get(fid).is_some_and(|sf| sf.in_process)
-                {
-                    d.subframes.remove(fid);
+                d.frames_dirty = true;
+                if let Some(fid) = p["frameId"].as_str() {
+                    if d.subframes.get(fid).is_some_and(|sf| sf.in_process) {
+                        d.subframes.remove(fid);
+                    }
+                    if d.file_chooser.as_ref().is_some_and(|fc| fc.session_id.is_none() && fc.frame_id == fid) {
+                        d.file_chooser = None;
+                    }
                 }
             }
             "Page.fileChooserOpened" => {
@@ -519,10 +661,12 @@ impl Cdp {
             }
             "Page.domContentEventFired" => {
                 d.dom_loads += 1;
+                d.frames_dirty = true;
             }
             "Page.loadEventFired" => {
                 d.loads += 1;
                 d.loading = false;
+                d.frames_dirty = true;
             }
             "Page.navigatedWithinDocument" => {
                 if p["frameId"].as_str() == Some(d.main_frame.as_str()) {
@@ -568,6 +712,7 @@ impl Cdp {
                 let rid = p["requestId"].as_str().unwrap_or("").to_string();
                 let kind = p["type"].as_str().unwrap_or("").to_string();
                 if matches!(kind.as_str(), "XHR" | "Fetch" | "EventSource") {
+                    d.inflight.retain(|_, t| now.saturating_duration_since(*t) <= Duration::from_secs(180));
                     d.inflight.insert(rid.clone(), now);
                 }
                 d.net_seq += 1;
@@ -679,12 +824,11 @@ impl Cdp {
     }
 
     pub fn call(&self, session: Option<&str>, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
-        if !self.alive() {
-            return Err("browser connection closed".into());
-        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        self.pending.lock().unwrap().add(id, session, tx);
+        if !self.pending.lock().unwrap().try_add(id, session, tx) {
+            return Err("browser connection closed".into());
+        }
         let mut msg = json!({"id": id, "method": method, "params": params});
         if let Some(s) = session {
             msg["sessionId"] = Value::from(s);
@@ -712,12 +856,11 @@ impl Cdp {
         timeout: Duration,
         abort: impl Fn() -> bool,
     ) -> Result<Option<Value>, String> {
-        if !self.alive() {
-            return Err("browser connection closed".into());
-        }
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
-        self.pending.lock().unwrap().add(id, session, tx);
+        if !self.pending.lock().unwrap().try_add(id, session, tx) {
+            return Err("browser connection closed".into());
+        }
         let mut msg = json!({"id": id, "method": method, "params": params});
         if let Some(s) = session {
             msg["sessionId"] = Value::from(s);
@@ -745,16 +888,25 @@ impl Cdp {
         }
     }
 
+    pub fn forget_session(&self, session: &str) {
+        self.pending.lock().unwrap().fail_session(session, TAB_CLOSED);
+        self.child_to_parent.lock().unwrap().retain(|_, (parent, _)| parent != session);
+        if let Some(ps) = self.pages.lock().unwrap().remove(session) {
+            ps.data.lock().unwrap().closed = true;
+            ps.cv.notify_all();
+        }
+    }
+
     pub fn page(&self, session: &str) -> Option<Arc<PageState>> {
         self.pages.lock().unwrap().get(session).cloned()
     }
 
     pub fn add_page(&self, session: &str, target_id: &str) -> Arc<PageState> {
         let ps = Arc::new(PageState {
-            data: Mutex::new(PageData { target_id: target_id.to_string(), ..PageData::default() }),
+            data: Mutex::new(PageData { target_id: target_id.to_string(), frames_dirty: true, ..PageData::default() }),
             cv: Condvar::new(),
         });
-        self.pages.lock().unwrap().insert(session.to_string(), ps.clone());
+        self.pages.lock().unwrap_or_else(|e| e.into_inner()).insert(session.to_string(), ps.clone());
         ps
     }
 
@@ -949,14 +1101,99 @@ mod tests {
         let (a1, r1) = mpsc::channel();
         let (a2, r2) = mpsc::channel();
         let (b, rb) = mpsc::channel();
-        calls.add(1, Some("A"), a1);
-        calls.add(2, Some("A"), a2);
-        calls.add(3, Some("B"), b);
+        assert!(calls.try_add(1, Some("A"), a1));
+        assert!(calls.try_add(2, Some("A"), a2));
+        assert!(calls.try_add(3, Some("B"), b));
         calls.fail_session("A", TAB_CLOSED);
         assert_eq!(r1.try_recv().unwrap(), Err(TAB_CLOSED.to_string()));
         assert_eq!(r2.try_recv().unwrap(), Err(TAB_CLOSED.to_string()));
         assert!(rb.try_recv().is_err(), "the other tab's call still waits");
         assert!(calls.take(3).is_some());
+
+        calls.fail_all("closed");
+        let (late, _) = mpsc::channel();
+        assert!(!calls.try_add(4, None, late), "dead Calls must reject new waiters atomically");
+    }
+
+    #[test]
+    fn oopif_detach_navigate_and_main_navigate_clear_stale_state() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let ws = WebSocket::from_raw_socket(s, Role::Client, None);
+        let cdp = Cdp {
+            transport: Transport::Ws(Box::new(Mutex::new(ws))),
+            next: AtomicU64::new(1),
+            pending: Mutex::new(Calls::default()),
+            pages: Mutex::new(HashMap::new()),
+            child_to_parent: Mutex::new(HashMap::new()),
+            downloads: Mutex::new(VecDeque::new()),
+            download_seq: AtomicU64::new(0),
+            download_dir: Mutex::new(None),
+        };
+        let ps = cdp.add_page("tab:1:1", "1");
+        cdp.on_event(&json!({
+            "sessionId": "tab:1:1",
+            "method": "Target.attachedToTarget",
+            "params": {"sessionId": "child-1", "targetInfo": {"type": "iframe", "targetId": "frame-1", "url": "https://frame.test"}}
+        }));
+        cdp.on_event(&json!({
+            "sessionId": "child-1",
+            "method": "Page.fileChooserOpened",
+            "params": {"backendNodeId": 77, "frameId": "frame-1", "mode": "selectSingle"}
+        }));
+        assert!(ps.data.lock().unwrap().file_chooser.is_some());
+        // Navigating the OOPIF clears its pending file chooser.
+        cdp.on_event(&json!({
+            "sessionId": "child-1",
+            "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "frame-1", "url": "https://frame.test/next"}}
+        }));
+        assert!(ps.data.lock().unwrap().file_chooser.is_none());
+
+        // Re-open chooser and detach OOPIF -> chooser and subframe are cleared.
+        cdp.on_event(&json!({
+            "sessionId": "child-1",
+            "method": "Page.fileChooserOpened",
+            "params": {"backendNodeId": 78, "frameId": "frame-1", "mode": "selectSingle"}
+        }));
+        cdp.on_event(&json!({
+            "method": "Target.detachedFromTarget",
+            "params": {"sessionId": "child-1"}
+        }));
+        assert!(ps.data.lock().unwrap().file_chooser.is_none());
+        assert!(ps.data.lock().unwrap().subframes.is_empty());
+
+        // Stale inflight entry (>180s) is pruned on new XHR; main-frame navigation clears all inflight.
+        if let Some(old_ts) = Instant::now().checked_sub(Duration::from_secs(200)) {
+            ps.data.lock().unwrap().inflight.insert("old".into(), old_ts);
+        }
+        cdp.on_event(&json!({
+            "sessionId": "tab:1:1",
+            "method": "Network.requestWillBeSent",
+            "params": {"requestId": "fresh", "type": "Fetch", "request": {"method": "GET", "url": "https://a.test/api"}}
+        }));
+        {
+            let d = ps.data.lock().unwrap();
+            assert!(!d.inflight.contains_key("old"));
+            assert!(d.inflight.contains_key("fresh"));
+        }
+        cdp.on_event(&json!({
+            "sessionId": "tab:1:1",
+            "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "main-1", "url": "https://a.test/new"}}
+        }));
+        assert!(ps.data.lock().unwrap().inflight.is_empty());
+
+        // forget_session removes page and child mappings immediately.
+        cdp.on_event(&json!({
+            "sessionId": "tab:1:1",
+            "method": "Target.attachedToTarget",
+            "params": {"sessionId": "child-2", "targetInfo": {"type": "iframe", "targetId": "frame-2", "url": "https://b.test"}}
+        }));
+        cdp.forget_session("tab:1:1");
+        assert!(cdp.page("tab:1:1").is_none());
+        assert!(cdp.child_to_parent.lock().unwrap().is_empty());
+        assert!(ps.data.lock().unwrap().closed);
     }
 
     #[test]
@@ -981,5 +1218,21 @@ mod tests {
         assert!(is_noisy_favicon("http://127.0.0.1:8080/favicon.ico?v=2"));
         assert!(!is_noisy_favicon("http://127.0.0.1:8080/api/orders"));
         assert_eq!(strip_query("https://a.test/api?key=secret#frag"), "https://a.test/api");
+    }
+
+    #[test]
+    fn archived_page_preserves_net_and_console_across_detach() {
+        let mut d = PageData { net_seq: 2, ..PageData::default() };
+        d.net.push_back(NetEntry { n: 1, method: "GET".into(), url: "https://a.test/api".into(), status: 200, ..NetEntry::default() });
+        d.push_error("console.error", "boom".into(), true);
+        let arch = d.archive();
+        assert_eq!(arch.errors_since(0).1.len(), 1);
+        assert!(arch.format_console().contains("boom"));
+        let mut fresh = PageData::default();
+        fresh.restore(arch);
+        assert_eq!(fresh.net.len(), 1);
+        assert_eq!(fresh.net_seq, 2);
+        assert_eq!(fresh.errors.len(), 1);
+        assert_eq!(fresh.err_seq, 1);
     }
 }

@@ -32,9 +32,16 @@ pub const USAGE: &str = "usage: cua-mcp [stdio | serve-stdio | master | restart 
   auth allow <host>   allow password entry/generation on <host> without elicitation (config.json)
   auth remove <host>  remove <host> from auth_allowlist
   auth list           show auth_allowlist and saved hosts in passwords.json
+  upload allow <dir>  allow uploading files from <dir> without elicitation (config.json)
+  upload remove <dir> remove <dir> from upload_allowlist
+  upload list         show upload_allowlist
+  net allow <host>    allow non-GET net fetch on <host> without elicitation (config.json)
+  net remove <host>   remove <host> from net_write_allowlist
+  net list            show net_write_allowlist
   captcha allow [id]  allow CAPTCHA interaction for the whole lifetime of live session(s)
   captcha revoke [id] revoke CAPTCHA permission from live session(s)
   captcha list        show live sessions and their CAPTCHA permission state
+  workers [1..12]     show or set concurrent workers_limit in config.json (hot-reloaded within 2s; auto-capped to 2 during games)
   uiaccess            print current process integrity level and UIAccess status
   session-agent       helper where target isolate runs apps (hidden desktop or child session)
   native-host         Chrome Native Messaging host (also started automatically by Chrome)
@@ -44,7 +51,7 @@ env (read by the client, passed on to the master it starts): CUA_INSTANCE (pipe 
      CUA_NET_ALLOW=a.com,b.org, CUA_SESSION_SYNC_ALLOW=localhost,myadmin.com, CUA_HUD=0|1,
      CUA_HUD_STYLE=blue|violet|amber, CUA_GAMES=x.exe,y.exe, CUA_CAPTURE=print|gdi|wgc,
      CUA_ISOLATE=desktop|child, CUA_LAUNCH_ISOLATED=0|1, CUA_CHILD_APPS=a.exe,b.exe, CUA_CHILD_IDLE_SECS=300,
-     CUA_CHILD_SIZE=1600x900, CUA_CHILD_SCALE=100, CUA_STEALTH=0|1, CUA_BRIDGE_DETACH_SECS=60, CUA_AUTH_GRANT_SECS=600";
+     CUA_CHILD_SIZE=1600x900, CUA_CHILD_SCALE=100, CUA_STEALTH=0|1, CUA_BRIDGE_DETACH_SECS=60, CUA_AUTH_GRANT_SECS=600, CUA_WORKERS_LIMIT=2";
 
 /// `session`: the master instance whose agent pipe serves `target isolate` (both modes); None without a master.
 pub fn build_engine(cfg: Config, session: Option<Instance>) -> Arc<Engine> {
@@ -105,6 +112,7 @@ fn first_positional<'a>(args: &'a [String], sub: &str) -> Option<&'a str> {
 }
 
 /// After `child login` signed in: start the agent there, report what runs, hold the connection if asked.
+#[cfg(windows)]
 fn signed_in_child(session: u32, inst: &Instance, hold: Option<std::time::Duration>, before: windows::Win32::Foundation::HWND) -> i32 {
     use std::time::{Duration, Instant};
     crate::child_logon::forget_agent_task(inst);
@@ -132,6 +140,7 @@ fn signed_in_child(session: u32, inst: &Instance, hold: Option<std::time::Durati
     0
 }
 
+#[cfg(windows)]
 fn child(args: &[String], inst: &Instance) -> i32 {
     match args.first().map(String::as_str) {
         Some("status") | None => {
@@ -281,6 +290,7 @@ fn instance_from(args: &[String]) -> Instance {
 
 /// `wgc-capture <hwnd>`: one Windows.Graphics.Capture frame of the window to stdout, then exit,
 /// which gives back the GPU memory the capture leaves behind.
+#[cfg(windows)]
 fn wgc_capture(hwnd: &str) -> i32 {
     use std::io::Write;
     let Ok(h) = hwnd.parse::<isize>() else {
@@ -303,6 +313,7 @@ fn wgc_capture(hwnd: &str) -> i32 {
 }
 
 pub fn run(args: Vec<String>) -> i32 {
+    #[cfg(windows)]
     crate::win::hold_mta();
     let inst = instance_from(&args);
     // Chrome launches Native Messaging hosts with `chrome-extension://<id>/` as argv[1].
@@ -412,7 +423,17 @@ pub fn run(args: Vec<String>) -> i32 {
             };
             crate::agent::run_agent(&inst, mode)
         }
-        Some("child") => child(&args[1..], &inst),
+        Some("child") => {
+            #[cfg(windows)]
+            {
+                child(&args[1..], &inst)
+            }
+            #[cfg(not(windows))]
+            {
+                println!("Linux uses private Xvfb displays directly for `target isolate` — Windows Child Session setup is not needed.");
+                0
+            }
+        }
         Some("auth") => {
             let dir = crate::config::data_dir();
             match args.get(1).map(String::as_str) {
@@ -466,6 +487,100 @@ pub fn run(args: Vec<String>) -> i32 {
                 }
                 Some(other) => {
                     eprintln!("unknown auth command '{other}' (use allow, remove, list)");
+                    2
+                }
+            }
+        }
+        Some("upload") => {
+            let dir = crate::config::data_dir();
+            match args.get(1).map(String::as_str) {
+                Some("allow") => match args.get(2) {
+                    Some(folder) => match crate::config::update_upload_allowlist(&dir, folder, true) {
+                        Ok(list) => {
+                            println!("upload_allowlist: {}", list.join("; "));
+                            println!("config: {}", dir.join("config.json").display());
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            1
+                        }
+                    },
+                    None => {
+                        eprintln!("usage: cua-mcp upload allow <dir>");
+                        2
+                    }
+                },
+                Some("remove") => match args.get(2) {
+                    Some(folder) => match crate::config::update_upload_allowlist(&dir, folder, false) {
+                        Ok(list) => {
+                            println!("upload_allowlist: {}", if list.is_empty() { "(empty)".into() } else { list.join("; ") });
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            1
+                        }
+                    },
+                    None => {
+                        eprintln!("usage: cua-mcp upload remove <dir>");
+                        2
+                    }
+                },
+                Some("list") | None => {
+                    let list = crate::config::read_string_list(&dir, "upload_allowlist");
+                    println!("upload_allowlist: {}", if list.is_empty() { "(empty)".into() } else { list.join("; ") });
+                    0
+                }
+                Some(other) => {
+                    eprintln!("unknown upload command '{other}' (use allow, remove, list)");
+                    2
+                }
+            }
+        }
+        Some("net") => {
+            let dir = crate::config::data_dir();
+            match args.get(1).map(String::as_str) {
+                Some("allow") => match args.get(2) {
+                    Some(host) => match crate::config::update_host_allowlist(&dir, "net_write_allowlist", host, true) {
+                        Ok(list) => {
+                            println!("net_write_allowlist: {}", list.join(", "));
+                            println!("config: {}", dir.join("config.json").display());
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            1
+                        }
+                    },
+                    None => {
+                        eprintln!("usage: cua-mcp net allow <domain>");
+                        2
+                    }
+                },
+                Some("remove") => match args.get(2) {
+                    Some(host) => match crate::config::update_host_allowlist(&dir, "net_write_allowlist", host, false) {
+                        Ok(list) => {
+                            println!("net_write_allowlist: {}", if list.is_empty() { "(empty)".into() } else { list.join(", ") });
+                            0
+                        }
+                        Err(e) => {
+                            eprintln!("{e}");
+                            1
+                        }
+                    },
+                    None => {
+                        eprintln!("usage: cua-mcp net remove <domain>");
+                        2
+                    }
+                },
+                Some("list") | None => {
+                    let list = crate::config::read_string_list(&dir, "net_write_allowlist");
+                    println!("net_write_allowlist: {}", if list.is_empty() { "(empty)".into() } else { list.join(", ") });
+                    0
+                }
+                Some(other) => {
+                    eprintln!("unknown net command '{other}' (use allow, remove, list)");
                     2
                 }
             }
@@ -569,6 +684,50 @@ pub fn run(args: Vec<String>) -> i32 {
             }
             0
         }
+        Some("workers") => {
+            use std::io::BufRead as _;
+            let dir = crate::config::data_dir();
+            if let Some(raw) = args.get(1) {
+                let n: usize = match raw.parse() {
+                    Ok(v) => v,
+                    Err(_) => {
+                        eprintln!("usage: cua-mcp workers [1..12]");
+                        return 2;
+                    }
+                };
+                match crate::config::update_workers_limit(&dir, n) {
+                    Ok(v) => {
+                        println!("workers_limit set to {v} in config.json (live master applies within 2s; auto-capped to 2 during games)");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        2
+                    }
+                }
+            } else {
+                let cfg_lim = crate::config::effective_workers_limit_from_disk(&dir);
+                println!("configured workers_limit: {cfg_lim} (auto-capped to 2 during active games/fullscreen)");
+                if let Ok(pipe) = crate::transport::pipe::Pipe::connect(&inst.pipe(), std::time::Duration::from_secs(2))
+                    && pipe
+                        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"cua/status\",\"params\":{}}\n")
+                        .is_ok()
+                {
+                    let mut reader = std::io::BufReader::new(&pipe);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).is_ok()
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
+                    {
+                        let w = &v["result"]["workers"];
+                        println!(
+                            "live master workers: active={} limit={} peak={} queued={}",
+                            w["active"], w["limit"], w["peak"], w["queued"]
+                        );
+                    }
+                }
+                0
+            }
+        }
         Some("uiaccess") => {
             let lvl = crate::security::own_integrity().map(crate::security::level_name).unwrap_or("unknown");
             let uia = crate::security::own_uiaccess().unwrap_or(false);
@@ -588,10 +747,18 @@ pub fn run(args: Vec<String>) -> i32 {
             }
             0
         }
-        Some("wgc-capture") => match args.get(1).map(String::as_str) {
-            Some("--serve") => crate::vision::capture::wgc_serve(),
-            hwnd => wgc_capture(hwnd.unwrap_or("")),
-        },
+        Some("wgc-capture") => {
+            #[cfg(windows)]
+            match args.get(1).map(String::as_str) {
+                Some("--serve") => crate::vision::capture::wgc_serve(),
+                hwnd => wgc_capture(hwnd.unwrap_or("")),
+            }
+            #[cfg(not(windows))]
+            {
+                eprintln!("wgc-capture is Windows-only");
+                1
+            }
+        }
         Some("onnx-detect") => crate::vision::detect::serve(&args[1..]),
         Some("doctor") => run_doctor(&inst),
         Some("logs") => show_logs(&args[1..]),
@@ -728,20 +895,55 @@ fn run_doctor(inst: &Instance) -> i32 {
         println!("extension:  MISS not installed; run `cua-mcp extension install` and load unpacked in chrome://extensions");
     }
 
-    let child_on = crate::child::enabled();
-    let child_gpu = crate::child::gpu_policy().hardware_enabled();
-    let child_sid = crate::child::session_id();
-    println!(
-        "child:      {} (gpu_policy={}, active_session={})",
-        if child_on { "OK  enabled" } else { "OFF run `cua-mcp child enable` for real-input / UWP / OpenGL isolation" },
-        child_gpu,
-        child_sid.map_or_else(|| "none".into(), |s| s.to_string())
-    );
+    #[cfg(windows)]
+    {
+        let child_on = crate::child::enabled();
+        let child_gpu = crate::child::gpu_policy().hardware_enabled();
+        let child_sid = crate::child::session_id();
+        println!(
+            "child:      {} (gpu_policy={}, active_session={})",
+            if child_on { "OK  enabled" } else { "OFF run `cua-mcp child enable` for real-input / UWP / OpenGL isolation" },
+            child_gpu,
+            child_sid.map_or_else(|| "none".into(), |s| s.to_string())
+        );
 
-    let vfocus_dll = exe.as_ref().and_then(|p| p.parent()).map(|d| d.join("cua_vfocus.dll"));
-    match vfocus_dll {
-        Some(p) if p.exists() => println!("vfocus:     OK  {}", p.display()),
-        _ => println!("vfocus:     OPT cua_vfocus.dll not next to binary (only needed for opt-in target vfocus)"),
+        let vfocus_dll = exe.as_ref().and_then(|p| p.parent()).map(|d| d.join("cua_vfocus.dll"));
+        match vfocus_dll {
+            Some(p) if p.exists() => println!("vfocus:     OK  {}", p.display()),
+            _ => println!("vfocus:     OPT cua_vfocus.dll not next to binary (only needed for opt-in target vfocus)"),
+        }
+    }
+    #[cfg(unix)]
+    {
+        let has_bin = |b: &str| {
+            std::env::var_os("PATH")
+                .map(|p| std::env::split_paths(&p).any(|d| d.join(b).is_file()))
+                .unwrap_or(false)
+        };
+        println!(
+            "isolation:  {} (Xvfb={} dbus-daemon={} tesseract={})",
+            if has_bin("Xvfb") { "OK  private Xvfb + x11rb" } else { "WARN install Xvfb for hidden GUI & parked Chrome" },
+            if has_bin("Xvfb") { "ok" } else { "missing" },
+            if has_bin("dbus-daemon") { "ok" } else { "missing" },
+            if has_bin("tesseract") { "ok" } else { "optional" }
+        );
+    }
+    {
+        let ort = crate::vision::detect::ort::find_runtime_lib();
+        let model = crate::vision::detect::model_path();
+        let mb = std::fs::metadata(&model).map(|m| m.len() as f64 / 1_048_576.0).ok();
+        let ready = crate::vision::detect::model_installed();
+        let rt = ort.map_or_else(
+            || if cfg!(windows) { "WinML".into() } else { "missing".into() },
+            |p| p.display().to_string(),
+        );
+        let ms = mb.map_or_else(|| "missing".into(), |v| format!("{v:.1}MB"));
+        println!(
+            "onnx:       {} (runtime={} model={})",
+            if ready { "OK  vision detect ready" } else { "OPT optional local vision detect" },
+            rt,
+            ms
+        );
     }
 
     let pipe_name = inst.pipe();
