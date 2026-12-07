@@ -6,8 +6,10 @@ pub mod cache;
 pub mod capture;
 pub mod cv;
 pub mod detect;
+pub mod diff;
 pub mod encode;
 pub mod gap;
+pub mod ground;
 #[cfg_attr(unix, path = "ocr_unix.rs")]
 pub mod ocr;
 
@@ -30,7 +32,16 @@ pub fn forget(id: &str) {
     CACHE.forget(id);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Cached OCR lines (with per-word boxes) for region `r` of target `id`'s frame.
+pub fn ocr_cached(id: &str, frame: &Frame, r: Region, hint: &str) -> Result<Vec<ocr::Line>, String> {
+    let r = r.clamp(frame).ok_or_else(|| format!("region is outside the {}x{} frame", frame.width, frame.height))?;
+    match CACHE.read(id, Look::Ocr, frame, r, hint)? {
+        (Found::Lines(lines), _) => Ok(lines),
+        _ => Ok(Vec::new()),
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
     pub x: u32,
     pub y: u32,

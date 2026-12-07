@@ -69,6 +69,8 @@ pub struct DesktopDriver {
     launch_notes: Mutex<HashMap<String, String>>,
     /// Opt-in virtual-focus hook clients attached to specific unprotected Session 1 windows.
     vfocus: Mutex<HashMap<String, Arc<vfocus::VFocusClient>>>,
+    /// Per-window concise feedback from the last `perform` (e.g. UIA scroll percentage telemetry).
+    action_notes: Mutex<HashMap<String, String>>,
 }
 
 struct Reach {
@@ -152,6 +154,7 @@ impl DesktopDriver {
             launched_packages: Mutex::new(HashMap::new()),
             launch_notes: Mutex::new(HashMap::new()),
             vfocus: Mutex::new(HashMap::new()),
+            action_notes: Mutex::new(HashMap::new()),
         })
     }
 
@@ -238,6 +241,7 @@ impl Driver for DesktopDriver {
         self.guarded.lock().unwrap().remove(handle);
         self.launched_packages.lock().unwrap().remove(handle);
         self.launch_notes.lock().unwrap().remove(handle);
+        self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
         let vf = self.vfocus.lock().unwrap().remove(handle);
         if let Some(vf) = vf {
             let _ = vf.detach();
@@ -341,7 +345,16 @@ impl Driver for DesktopDriver {
         self.text_of(handle)
     }
 
+    fn text_at(&self, handle: &str, at: &Pointer) -> Result<String, String> {
+        self.text_at_uia(handle, at)
+    }
+
+    fn take_action_note(&self, handle: &str) -> Option<String> {
+        self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle)
+    }
+
     fn perform(&self, handle: &str, action: &DAction) -> Result<(), String> {
+        self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
         let h = win::hwnd_from(handle);
         // Input to a higher integrity level is dropped without an error; say why instead.
         if let Some((why, _)) = h.and_then(|h| self.refusal(handle, h)) {
@@ -442,7 +455,7 @@ impl Driver for DesktopDriver {
     fn find(&self, handle: &str, locator: &str) -> Result<Option<String>, String> {
         let h = hwnd(handle)?;
         let aid = locator.split_whitespace().find_map(|p| p.strip_prefix("aid="));
-        for (k, el) in self.elements_of(handle, true)? {
+        for (k, el) in self.elements_of(handle, true)?.0 {
             let raw = self.raw_element(h, &k, &el);
             let Some(l) = &raw.locator else { continue };
             if l == locator || aid.is_some_and(|a| l.split_whitespace().any(|p| p.strip_prefix("aid=") == Some(a))) {
@@ -618,7 +631,15 @@ impl DesktopDriver {
                             looked = Some(v);
                         }
                     }
-                    let until = events::quiet_until(last, start, SETTLE_FIRST, SETTLE_QUIET);
+                    // Opening hotkeys pass timeout >= 2s so slow Electron/Qt modals (e.g. VS Code
+                    // Ctrl+Shift+P Command Palette) get up to 240 ms for their first WinEvent and a
+                    // 40 ms quiet window so background UIA ticks don't cut off modal mount.
+                    let (first_wait, quiet_wait) = if timeout >= Duration::from_millis(2_000) {
+                        (Duration::from_millis(240), Duration::from_millis(40))
+                    } else {
+                        (SETTLE_FIRST, SETTLE_QUIET)
+                    };
+                    let until = events::quiet_until(last, start, first_wait, quiet_wait);
                     let now = Instant::now();
                     if now >= until || now >= deadline {
                         return;

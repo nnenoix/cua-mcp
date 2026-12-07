@@ -466,7 +466,9 @@ fn capture_own(h: HWND) -> Result<Frame, String> {
         return Err("the window is minimized; restore it (parked windows are never minimized)".into());
     }
     if unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(h) }.as_bool() {
-        return Err("the window is not responding".into());
+        // Never send synchronous WM_PRINT to a hung/busy UI thread (e.g. shader compilation);
+        // WGC reads directly from DWM's last composed surface without blocking on the app thread.
+        return wgc(h).map_err(|e| format!("the window is not responding ({e})"));
     }
     match std::env::var("CUA_CAPTURE").as_deref() {
         Ok("wgc") => return wgc(h),

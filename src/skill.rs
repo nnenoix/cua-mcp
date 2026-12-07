@@ -378,7 +378,19 @@ fn to_skill_step(step: &Step, locate: &dyn Fn(u32) -> Option<String>) -> SkillSt
             s.expect = Some(e);
             s.expect_at = ea;
         }
-        Action::Read { label } => s.text = label.clone(),
+        Action::WaitSettle { ms } => s.timeout_ms = Some(*ms),
+        Action::Read { label, at: target } => {
+            s.text = label.clone();
+            match target {
+                Some(Point::Element(id)) => s.at = at(*id),
+                Some(Point::Named(n)) => s.at = by_ref(&ElemRef::Name(n.clone())),
+                Some(Point::Pixel(px, py)) => {
+                    s.x = Some(*px);
+                    s.y = Some(*py);
+                }
+                None => {}
+            }
+        }
         Action::Clipboard { text, paste } => {
             s.text = text.clone();
             if *paste {

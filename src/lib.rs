@@ -21,6 +21,7 @@ pub mod model;
 pub mod net;
 #[cfg_attr(unix, path = "passwords_unix.rs")]
 pub mod passwords;
+pub mod profile;
 pub mod protocol;
 #[cfg(windows)]
 pub mod saved_login;

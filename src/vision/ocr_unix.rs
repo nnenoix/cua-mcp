@@ -11,12 +11,22 @@ use crate::engine::Frame;
 const OCR_PIXEL_BUDGET: f64 = 2.0e6;
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct Word {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     pub text: String,
     pub x: f64,
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    pub words: Vec<Word>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -138,6 +148,7 @@ fn encode_crop_png(frame: &Frame, r: Region, w: u32, h: u32) -> Result<Vec<u8>, 
 
 struct LineAcc {
     words: Vec<String>,
+    word_boxes: Vec<Word>,
     x0: f64,
     y0: f64,
     x1: f64,
@@ -169,10 +180,22 @@ fn parse_tsv(tsv: &str, r: Region, sx: f64, sy: f64) -> Vec<Line> {
         if width <= 0.0 || height <= 0.0 {
             continue;
         }
-        let e = groups
-            .entry((block, par, lnum))
-            .or_insert_with(|| LineAcc { words: Vec::new(), x0: f64::MAX, y0: f64::MAX, x1: f64::MIN, y1: f64::MIN });
+        let e = groups.entry((block, par, lnum)).or_insert_with(|| LineAcc {
+            words: Vec::new(),
+            word_boxes: Vec::new(),
+            x0: f64::MAX,
+            y0: f64::MAX,
+            x1: f64::MIN,
+            y1: f64::MIN,
+        });
         e.words.push(txt.to_string());
+        e.word_boxes.push(Word {
+            text: txt.to_string(),
+            x: r.x as f64 + left * sx,
+            y: r.y as f64 + top * sy,
+            w: width * sx,
+            h: height * sy,
+        });
         e.x0 = e.x0.min(left);
         e.y0 = e.y0.min(top);
         e.x1 = e.x1.max(left + width);
@@ -187,6 +210,7 @@ fn parse_tsv(tsv: &str, r: Region, sx: f64, sy: f64) -> Vec<Line> {
             y: r.y as f64 + g.y0 * sy,
             w: (g.x1 - g.x0) * sx,
             h: (g.y1 - g.y0) * sy,
+            words: g.word_boxes,
         })
         .collect();
     out.sort_by(|a, b| (a.y / 8.0).floor().total_cmp(&(b.y / 8.0).floor()).then(a.x.total_cmp(&b.x)));

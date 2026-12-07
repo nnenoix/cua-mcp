@@ -439,9 +439,19 @@ impl Driver for AppCdpDriver {
         self.drv_for(port)?.text(tid)
     }
 
+    fn text_at(&self, handle: &str, at: &crate::engine::Pointer) -> Result<String, String> {
+        let (port, tid) = Self::split(handle)?;
+        self.drv_for(port)?.text_at(tid, at)
+    }
+
     fn perform(&self, handle: &str, action: &DAction) -> Result<(), String> {
         let (port, tid) = Self::split(handle)?;
         self.drv_for(port)?.perform(tid, action)
+    }
+
+    fn take_action_note(&self, handle: &str) -> Option<String> {
+        let (port, tid) = Self::split(handle).ok()?;
+        self.drv_for(port).ok()?.take_action_note(tid)
     }
 
     fn wait(&self, handle: &str, cond: &DCond, timeout: Duration) -> Result<bool, String> {
@@ -465,6 +475,21 @@ impl Driver for AppCdpDriver {
     fn capture(&self, handle: &str) -> Result<Frame, String> {
         let (port, tid) = Self::split(handle)?;
         self.drv_for(port)?.capture(tid)
+    }
+
+    fn capture_region(&self, handle: &str, region: crate::vision::Region) -> Result<(Frame, u32, u32), String> {
+        let (port, tid) = Self::split(handle)?;
+        self.drv_for(port)?.capture_region(tid, region)
+    }
+
+    fn capture_crop_encoded(
+        &self,
+        handle: &str,
+        region: Option<crate::vision::Region>,
+        max_side: u32,
+    ) -> Option<Result<crate::engine::EncodedCrop, String>> {
+        let (port, tid) = Self::split(handle).ok()?;
+        Some(self.drv_for(port).ok()?.capture_crop_encoded(tid, region, max_side))
     }
 
     fn net_list(&self, handle: &str, filter: Option<&str>) -> Result<String, String> {

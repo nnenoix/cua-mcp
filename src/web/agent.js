@@ -30,17 +30,46 @@
     }
     return false;
   };
+  const SEL = 'a[href],button,input,select,textarea,summary,[role],[tabindex],[contenteditable=""],[contenteditable="true"],[onclick],.rc-imageselect-tile,.task-image';
+  const hotRate = new WeakMap();
+  const isAmbientHot = (r) => {
+    const t = r.target;
+    if (!t) return false;
+    const host = t.nodeType === 3 ? (t.parentNode || t) : t;
+    const now = performance.now();
+    let st = hotRate.get(host);
+    if (!st || now - st.t0 > 500) {
+      st = { t0: now, n: 1, hotUntil: st && st.hotUntil > now ? st.hotUntil : 0 };
+      hotRate.set(host, st);
+    } else {
+      st.n++;
+      if (st.n >= 6) st.hotUntil = now + 900;
+    }
+    if (st.hotUntil <= now) return false;
+    if (r.type === 'childList') {
+      for (const n of r.addedNodes) {
+        if (n.nodeType === 1 && n.matches && (n.matches(SEL) || n.querySelector(SEL))) return false;
+      }
+      for (const n of r.removedNodes) {
+        if (n.nodeType === 1 && n.matches && (n.matches(SEL) || n.querySelector(SEL))) return false;
+      }
+    }
+    return true;
+  };
   const mo = new MutationObserver((recs) => {
     for (const r of recs) {
       if (isOverlayRec(r)) continue;
       muts++;
+      const hot = isAmbientHot(r);
       if (r.type === 'childList') {
-        structMuts++;
-        quietMuts++;
+        if (!hot) {
+          structMuts++;
+          quietMuts++;
+        }
       } else if (r.type === 'characterData') {
-        quietMuts++;
+        if (!hot) quietMuts++;
       } else if (r.type === 'attributes' && QUIET_ATTRS.has(r.attributeName)) {
-        quietMuts++;
+        if (!hot) quietMuts++;
       }
     }
   });
@@ -69,7 +98,6 @@
   const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
   const text = (el) => clean(el.innerText !== undefined ? el.innerText : el.textContent);
 
-  const SEL = 'a[href],button,input,select,textarea,summary,[role],[tabindex],[contenteditable=""],[contenteditable="true"],[onclick],.rc-imageselect-tile,.task-image';
   const ROLE = {
     button: 'btn', link: 'link', checkbox: 'check', switch: 'switch', radio: 'radio', combobox: 'combo', listbox: 'combo',
     option: 'opt', tab: 'tab', menuitem: 'menu', menuitemcheckbox: 'menu', menuitemradio: 'menu', treeitem: 'item',
@@ -406,14 +434,82 @@
     return null;
   };
 
-  const findScroller = (el) => {
+  const isScrollable = (p, axis = 'any') => {
+    if (!p || p.nodeType !== 1) return false;
+    const win = (p.ownerDocument && p.ownerDocument.defaultView) || window;
+    const cs = win.getComputedStyle(p);
+    const oy = cs.overflowY, ox = cs.overflowX;
+    const canY = (oy === 'auto' || oy === 'scroll' || oy === 'overlay') && p.scrollHeight > p.clientHeight + 4;
+    const canX = (ox === 'auto' || ox === 'scroll' || ox === 'overlay') && p.scrollWidth > p.clientWidth + 4;
+    if (axis === 'y') return canY;
+    if (axis === 'x') return canX;
+    return canY || canX;
+  };
+
+  const findScroller = (el, axis = 'y') => {
+    const doc = (el && el.ownerDocument) || document;
     let p = el.parentElement;
-    while (p && p !== document.body && p !== document.documentElement) {
-      const cs = getComputedStyle(p);
-      if ((cs.overflowY === 'auto' || cs.overflowY === 'scroll') && p.scrollHeight > p.clientHeight + 2) return p;
+    while (p && p !== doc.body && p !== doc.documentElement) {
+      if (isScrollable(p, axis)) return p;
       p = p.parentElement;
     }
     return null;
+  };
+
+  const findScrollerOrSelf = (el, axis = 'any', minHeight = 0) => {
+    const doc = (el && el.ownerDocument) || document;
+    let p = el;
+    while (p && p !== doc.body && p !== doc.documentElement) {
+      if (isScrollable(p, axis) && (minHeight <= 0 || p.clientHeight >= minHeight)) return p;
+      p = p.parentElement || (p.getRootNode && p.getRootNode().host) || null;
+    }
+    return null;
+  };
+
+  const scrollTargetAt = (x, y, axis = 'y') => {
+    const cx = typeof x === 'number' && Number.isFinite(x) ? x : innerWidth / 2;
+    const cy = typeof y === 'number' && Number.isFinite(y) ? y : innerHeight / 2;
+    const hit = deepElementFromPoint(cx, cy);
+    const el = hit ? hit.el : null;
+    const doc = (el && el.ownerDocument) || document;
+    const inner = el ? (findScrollerOrSelf(el, axis) || (axis !== 'any' ? findScrollerOrSelf(el, 'any') : null)) : null;
+    const sc = inner || doc.scrollingElement || doc.documentElement;
+    return { sc, inner: !!inner };
+  };
+
+  const scrollInfo = (x, y, axis = 'y') => {
+    const { sc, inner } = scrollTargetAt(x, y, axis);
+    if (!sc) return { top: 0, max: 0, left: 0, maxX: 0, ch: Math.round(innerHeight), sh: Math.round(innerHeight), found: false };
+    const top = Math.round(sc.scrollTop || 0);
+    const max = Math.max(0, Math.round((sc.scrollHeight || 0) - (sc.clientHeight || 0)));
+    const left = Math.round(sc.scrollLeft || 0);
+    const maxX = Math.max(0, Math.round((sc.scrollWidth || 0) - (sc.clientWidth || 0)));
+    const hasAxis = axis === 'x' ? maxX > 0 : max > 0;
+    return {
+      top,
+      max,
+      left,
+      maxX,
+      ch: Math.round(sc.clientHeight || 0),
+      sh: Math.round(sc.scrollHeight || 0),
+      found: inner ? hasAxis : (max > 0 || maxX > 0),
+    };
+  };
+
+  // Synchronous scrollTop/scrollLeft nudge to wake edge-pinned virtual scrollers without smooth-wheel momentum.
+  const scrollNudge = (x, y, dy, dx = 0) => {
+    const axis = Math.abs(dy) >= Math.abs(dx) ? 'y' : 'x';
+    const { sc } = scrollTargetAt(x, y, axis);
+    if (!sc) return false;
+    if (dy) {
+      const max = Math.max(0, (sc.scrollHeight || 0) - (sc.clientHeight || 0));
+      sc.scrollTop = Math.max(0, Math.min(max, (sc.scrollTop || 0) + dy));
+    }
+    if (dx) {
+      const maxX = Math.max(0, (sc.scrollWidth || 0) - (sc.clientWidth || 0));
+      sc.scrollLeft = Math.max(0, Math.min(maxX, (sc.scrollLeft || 0) + dx));
+    }
+    return true;
   };
 
   const point = (k) => {
@@ -563,6 +659,146 @@
       if (!best && t.includes(want)) best = key(e);
     }
     return best;
+  };
+
+  const SKIP_TEXT_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'META', 'LINK', 'SVG', 'AUDIO']);
+  const BLOCK_TEXT_TAGS = new Set([
+    'DIV', 'P', 'LI', 'TR', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6',
+    'ARTICLE', 'SECTION', 'MAIN', 'HEADER', 'FOOTER', 'ASIDE', 'NAV',
+    'BLOCKQUOTE', 'PRE', 'DD', 'DT', 'FIGCAPTION', 'TABLE', 'UL', 'OL', 'HR',
+  ]);
+
+  const visibleTextOf = (root) => {
+    if (!root) return '';
+    const doc = root.ownerDocument || document;
+    const win = doc.defaultView || window;
+    const vw = win.innerWidth || innerWidth;
+    const vh = win.innerHeight || innerHeight;
+    const rr = root.getBoundingClientRect ? root.getBoundingClientRect() : null;
+    const clip = rr && (rr.width > 0 || rr.height > 0)
+      ? {
+          left: Math.max(0, rr.left),
+          top: Math.max(0, rr.top),
+          right: Math.min(vw, rr.right),
+          bottom: Math.min(vh, rr.bottom),
+        }
+      : { left: 0, top: 0, right: vw, bottom: vh };
+    if (clip.right <= clip.left || clip.bottom <= clip.top) {
+      return (root.innerText || '').slice(0, 60000);
+    }
+    const out = [];
+    const range = doc.createRange();
+    let chars = 0;
+    const LIMIT = 60000;
+    const stripPua = (s) => s.replace(/[\uE000-\uF8FF]/g, '');
+    const pushNewline = () => {
+      if (out.length > 0 && out[out.length - 1] !== '\n') out.push('\n');
+    };
+    const pushStr = (s) => {
+      s = stripPua(s).replace(/\s+/g, ' ').trim();
+      if (!s) return;
+      if (out.length > 0 && out[out.length - 1] !== '\n' && !/\s$/.test(out[out.length - 1]) && !/^[,.;:!?)\]]/.test(s)) {
+        out.push(' ');
+      }
+      out.push(s);
+      chars += s.length;
+    };
+    const walk = (node, insideClip) => {
+      if (!node || chars >= LIMIT) return;
+      const nt = node.nodeType;
+      if (nt === 3) {
+        const raw = node.nodeValue;
+        if (!raw || !/\S/.test(raw)) return;
+        if (!insideClip) {
+          try {
+            range.selectNodeContents(node);
+            const tr = range.getBoundingClientRect();
+            if ((tr.width === 0 && tr.height === 0) || tr.bottom < clip.top - 2 || tr.top > clip.bottom + 2 || tr.right < clip.left - 2 || tr.left > clip.right + 2) {
+              return;
+            }
+          } catch {}
+        }
+        pushStr(raw);
+        return;
+      }
+      if (nt !== 1 && nt !== 11) return;
+      if (nt === 1) {
+        if (node.hasAttribute && node.hasAttribute('data-cua-overlay')) return;
+        const tag = node.tagName;
+        if (SKIP_TEXT_TAGS.has(tag)) return;
+        const cs = win.getComputedStyle(node);
+        if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || parseFloat(cs.opacity || '1') === 0) return;
+        if (tag === 'BR') { pushNewline(); return; }
+        const r = node.getBoundingClientRect();
+        const clipsOverflow = cs.overflow === 'hidden' || cs.overflow === 'clip' || cs.overflowY === 'hidden' || cs.overflowY === 'clip' || cs.overflowX === 'hidden' || cs.overflowX === 'clip';
+        // Prune collapsed accordions (height:0 / width:0 with overflow hidden) and .sr-only 1x1 clipped nodes.
+        if (clipsOverflow && (r.width <= 0 || r.height <= 0)) return;
+        if (r.width <= 1 && r.height <= 1 && (clipsOverflow || (cs.clip && cs.clip !== 'auto') || (cs.clipPath && cs.clipPath !== 'none'))) return;
+        let nextInside = insideClip;
+        if (r.width > 0 && r.height > 0) {
+          if (r.bottom < clip.top - 2 || r.top > clip.bottom + 2 || r.right < clip.left - 2 || r.left > clip.right + 2) {
+            return;
+          }
+          nextInside = r.top >= clip.top - 1 && r.bottom <= clip.bottom + 1 && r.left >= clip.left - 1 && r.right <= clip.right + 1;
+        }
+        if (tag === 'IMG') {
+          if (r.width >= 48 && r.height >= 48) {
+            const alt = clean(node.getAttribute('alt'));
+            pushStr(alt ? '[img: ' + alt.slice(0, 60) + ']' : '[img]');
+          }
+          return;
+        }
+        if (tag === 'VIDEO') {
+          if (r.width >= 48 && r.height >= 48) pushStr('[video]');
+          return;
+        }
+        const isBlock = BLOCK_TEXT_TAGS.has(tag) || cs.display === 'block' || cs.display === 'flex' || cs.display === 'grid' || cs.display === 'list-item' || cs.display === 'table-row';
+        if (isBlock) pushNewline();
+        const sr = node.shadowRoot || closedByHost.get(node);
+        if (sr) walk(sr, nextInside);
+        for (let c = node.firstChild; c && chars < LIMIT; c = c.nextSibling) {
+          walk(c, nextInside);
+        }
+        if (isBlock) pushNewline();
+        return;
+      }
+      for (let c = node.firstChild; c && chars < LIMIT; c = c.nextSibling) {
+        walk(c, insideClip);
+      }
+    };
+    walk(root, false);
+    const joined = out.join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
+    return joined || stripPua(root.innerText || '').slice(0, 60000);
+  };
+
+  const textIn = (k, x, y) => {
+    let el = null;
+    if (k != null) {
+      el = find(k);
+    } else if (typeof x === 'number' && typeof y === 'number' && Number.isFinite(x) && Number.isFinite(y)) {
+      const hit = deepElementFromPoint(x, y);
+      el = hit ? hit.el : null;
+    }
+    if (!el) return bodyText().slice(0, 60000);
+    const doc = el.ownerDocument || document;
+    // Prefer a real vertical scroll container (min 100px tall) so horizontally scrollable <pre>/tables
+    // or tiny widgets inside a chat/article never hijack container-scoped reading.
+    let root = findScrollerOrSelf(el, 'y', 100) || (k != null ? findScrollerOrSelf(el, 'any') : null);
+    if (!root) {
+      let p = el.parentElement;
+      while (p && p !== doc.body && p !== doc.documentElement) {
+        const role = (p.getAttribute('role') || '').toLowerCase();
+        if (['MAIN', 'ARTICLE', 'SECTION', 'DIALOG'].includes(p.tagName) || ['main', 'feed', 'log', 'dialog'].includes(role)) {
+          root = p;
+          break;
+        }
+        p = p.parentElement;
+      }
+      if (!root && k != null && (el.innerText || '').trim().length >= 80) {
+        root = el;
+      }
+    }
+    return visibleTextOf(root || doc.body || document.body).slice(0, 60000);
   };
 
   const bodyText = () => {
@@ -938,20 +1174,16 @@
     return { ok: true };
   };
 
-  const actWheel = (dx, dy) => {
+  const actWheel = (dx, dy, x, y) => {
     const dpr = devicePixelRatio || 1;
     const lx = dx / dpr, ly = dy / dpr;
-    const hit = deepElementFromPoint(innerWidth / 2, innerHeight / 2);
-    let p = hit ? hit.el : null;
-    while (p && p !== document.body && p !== document.documentElement) {
-      const cs = getComputedStyle(p);
-      const canY = ly !== 0 && (cs.overflowY === 'auto' || cs.overflowY === 'scroll') && p.scrollHeight > p.clientHeight + 2;
-      const canX = lx !== 0 && (cs.overflowX === 'auto' || cs.overflowX === 'scroll') && p.scrollWidth > p.clientWidth + 2;
-      if (canY || canX) {
-        p.scrollBy({ left: lx, top: ly, behavior: 'instant' });
-        return { ok: true };
-      }
-      p = p.parentElement;
+    const cx = typeof x === 'number' && Number.isFinite(x) ? x / dpr : innerWidth / 2;
+    const cy = typeof y === 'number' && Number.isFinite(y) ? y / dpr : innerHeight / 2;
+    const hit = deepElementFromPoint(cx, cy);
+    const p = hit ? findScrollerOrSelf(hit.el) : null;
+    if (p) {
+      p.scrollBy({ left: lx, top: ly, behavior: 'instant' });
+      return { ok: true };
     }
     window.scrollBy({ left: lx, top: ly, behavior: 'instant' });
     return { ok: true };
@@ -1269,7 +1501,7 @@
     snap, point, box, view, focus, setValue, valueNow, select, findOption, check, wait, settle, loc, findLoc, el: find,
     deepActive, deepElementFromPoint,
     addShadowRoot, actClick, actHover, actDrag, actMouse, actType, actKey, actWheel, exportStorage, layout, captchaState, hudInit, hudMove, hudKey, hudOff,
-    text: () => bodyText().slice(0, 60000), fp: () => location.href + '#' + muts, waitQuiet,
+    text: () => bodyText().slice(0, 60000), textIn, scrollInfo, scrollNudge, fp: () => location.href + '#' + muts, waitQuiet,
     selection: () => String(window.getSelection ? window.getSelection() : ''),
   };
   return 'installed';

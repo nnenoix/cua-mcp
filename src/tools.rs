@@ -52,7 +52,7 @@ pub fn list() -> Value {
                     "target_id": {"type": "string"},
                     "target_ids": {"type": "array", "items": {"type": "string"}, "description": "Up to 12 parallel targets"},
                     "mode": {"type": "string", "enum": ["auto", "full", "all", "text", "layout", "console"], "description": "auto|full|all(+offscreen)|text|layout|console"},
-                    "find": {"type": "string", "description": "Filter name/value"}
+                    "find": {"type": "string", "description": "Filter name/value (or text scope name/\"x,y\")"}
                 },
                 "required": []
             }
@@ -80,10 +80,11 @@ pub fn list() -> Value {
                                 "y": {"type": "number", "description": "Px Y or wheel dy (>0 down)"},
                                 "to_id": {"type": "integer"},
                                 "to_name": {"type": "string"},
-                                "to_x": {"type": "number", "description": "Drag X or scroll dx"},
-                                "to_y": {"type": "number", "description": "Drag Y or scroll dy"},
+                                "to_x": {"type": "number", "description": "Drag X (or signed dx with key:\"rel\") or scroll dx"},
+                                "to_y": {"type": "number", "description": "Drag Y (or signed dy with key:\"rel\") or scroll dy"},
+                                "path": {"type": "array", "description": "Drag polyline [[x,y], ...] (2..256 pts) for strokes/curves", "items": {"type": "array", "items": {"type": "number"}}},
                                 "text": {"type": "string", "description": "Text, option, file path, URL|back|forward|reload, or read label"},
-                                "key": {"type": "string", "description": "key: Ctrl+S/Down*5/F1-24/Numpad*; type: clear|keys|gen_password|saved_password|paste_file|drop_file|Enter; click: mods|triple|back|forward; clipboard: paste"},
+                                "key": {"type": "string", "description": "key: Ctrl+S/Down*5/F1-24/Numpad*; type: clear|keys|gen_password|saved_password|paste_file|drop_file|Enter; click: mods|triple|back|forward; drag: mods|rel; clipboard: paste"},
                                 "timeout_ms": {"type": "integer", "description": "Wait or drag ms"},
                                 "expect": {"type": "string", "description": "text:,notext:,url:,title:,exists:<id>,gone:<id>,value:<id>=,changed,pixel_changed,pixel:x,y,w,h"}
                             },

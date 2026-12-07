@@ -84,9 +84,25 @@ impl Engine {
         let _g = lock_or_recover(&lock);
         let mode = arg_str(args, "mode").unwrap_or("auto");
         if mode == "text" {
-            let t = d.text(&info.handle)?;
-            let clipped = model::clip(&t, TEXT_MAX);
-            let more = if t.chars().count() > TEXT_MAX { "\n(text clipped)" } else { "" };
+            let t = if let Some(find) = arg_str(args, "find") {
+                if let Some((px, py)) = parse_xy_find(find) {
+                    d.text_at(&info.handle, &super::Pointer::Pixel(px, py))?
+                } else {
+                    let (_, snap) = self.snap(id, &info, d.as_ref(), false)?;
+                    let needle = find.to_lowercase();
+                    if let Some(el) = snap.elements.iter().find(|e| e.name.to_lowercase().contains(&needle))
+                        && let Ok(key) = self.key_of(id, el.id)
+                    {
+                        d.text_at(&info.handle, &super::Pointer::Key(key))?
+                    } else {
+                        filter_text_by_find(&d.text(&info.handle)?, &needle)
+                    }
+                }
+            } else {
+                d.text(&info.handle)?
+            };
+            let clipped = model::clip_lines(&t, TEXT_MAX);
+            let more = if clipped.ends_with('…') && !t.trim_end().ends_with('…') { "\n(text clipped)" } else { "" };
             return Ok(ToolOutput::text(format!("{id} text:\n{clipped}{more}")));
         }
         if mode == "console" {
@@ -254,9 +270,55 @@ impl Engine {
         let (info, d) = self.resolve(id)?;
         let lock = self.op_lock(id);
         let _g = lock_or_recover(&lock);
-        let (rev, snap) = self.snap(id, &info, d.as_ref(), false)?;
+        // Decouple pixel capture from UIA/DOM: desktop/isolated windows never block vision on a
+        // busy UI thread (e.g. OpenGL shader compilation); web tabs reuse cached snapshot when present.
+        let (rev, cached_snap): (u64, Option<std::sync::Arc<Snapshot>>) = {
+            let cached = self.views.lock().unwrap().get(id).and_then(|v| v.latest());
+            match cached {
+                Some((r, s)) => (r, Some(s)),
+                None if matches!(info.kind, Kind::Window | Kind::Session(_)) => (0, None),
+                None => match self.snap(id, &info, d.as_ref(), false) {
+                    Ok((r, s)) => (r, Some(s)),
+                    Err(_) => (0, None),
+                },
+            }
+        };
         let mut rendered_via_mirror: Option<String> = None;
-        let (frame, cap_ox, cap_oy) = match if mode == "crop"
+        let mut mirror_err: Option<String> = None;
+        if mode == "crop"
+            && let Some(fast) = d.capture_crop_encoded(&info.handle, region, crate::vision::CROP_MAX_SIDE)
+        {
+            match fast {
+                Ok(ec) => {
+                    let fmt = ec.mime.strip_prefix("image/").unwrap_or(ec.mime);
+                    let note = if ec.out_w == ec.tw && ec.out_h == ec.th {
+                        format!(
+                            "{id} rev {rev} crop {},{} {}x{} ({} bytes {fmt}). Image pixel (px,py) = target ({} + px, {} + py)",
+                            ec.tx, ec.ty, ec.tw, ec.th, ec.byte_len, ec.tx, ec.ty
+                        )
+                    } else {
+                        format!(
+                            "{id} rev {rev} crop {},{} {}x{} -> {}x{} ({} bytes {fmt}). Image pixel (px,py) = target ({} + px*{}/{}, {} + py*{}/{})",
+                            ec.tx, ec.ty, ec.tw, ec.th, ec.out_w, ec.out_h, ec.byte_len, ec.tx, ec.tw, ec.out_w, ec.ty, ec.th, ec.out_h
+                        )
+                    };
+                    return Ok(ToolOutput {
+                        content: vec![
+                            Content::Text(note),
+                            Content::Image { data: ec.data_b64, mime: ec.mime.into() },
+                        ],
+                        is_error: false,
+                    });
+                }
+                Err(e) if info.kind == Kind::User && (e.contains("BACKGROUND_TAB") || e.contains("background tabs")) => {
+                    mirror_err = Some(e);
+                }
+                Err(_) => {}
+            }
+        }
+        let (frame, cap_ox, cap_oy) = match if let Some(e) = mirror_err {
+            Err(e)
+        } else if mode == "crop"
             && let Some(r) = region
         {
             d.capture_region(&info.handle, r)
@@ -299,9 +361,11 @@ impl Engine {
             Err(e) => return Err(e),
         };
         let mut hint = info.title.clone();
-        for e in snap.elements.iter().take(60) {
-            hint.push(' ');
-            hint.push_str(&e.name);
+        if let Some(snap) = cached_snap.as_ref() {
+            for e in snap.elements.iter().take(60) {
+                hint.push(' ');
+                hint.push_str(&e.name);
+            }
         }
         let mut out = if cap_ox != 0 || cap_oy != 0 {
             let req = region.unwrap();
@@ -395,5 +459,36 @@ impl Engine {
             }
             other => Err(format!("unknown net action '{other}'")),
         }
+    }
+}
+
+fn parse_xy_find(s: &str) -> Option<(f64, f64)> {
+    let (xs, ys) = s.trim().split_once(',')?;
+    let x: f64 = xs.trim().parse().ok()?;
+    let y: f64 = ys.trim().parse().ok()?;
+    (x.is_finite() && y.is_finite() && x >= 0.0 && y >= 0.0).then_some((x, y))
+}
+
+fn filter_text_by_find(full: &str, needle: &str) -> String {
+    let lines: Vec<&str> = full.lines().collect();
+    let mut keep = vec![false; lines.len()];
+    for (i, line) in lines.iter().enumerate() {
+        if line.to_lowercase().contains(needle) {
+            let start = i.saturating_sub(2);
+            let end = (i + 2).min(lines.len().saturating_sub(1));
+            for slot in &mut keep[start..=end] {
+                *slot = true;
+            }
+        }
+    }
+    let out: Vec<&str> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(i, l)| keep[i].then_some(*l))
+        .collect();
+    if out.is_empty() {
+        format!("(no lines matching \"{needle}\")")
+    } else {
+        out.join("\n")
     }
 }

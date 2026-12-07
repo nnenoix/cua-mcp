@@ -375,7 +375,7 @@ pub enum TypeMode {
 pub enum Action {
     Click { at: Point, button: Button, count: u8, mods: Mods },
     Hover { at: Point },
-    Drag { from: Point, to: Point, button: Button, mods: Mods, duration_ms: Option<u64> },
+    Drag { from: Point, to: Point, button: Button, mods: Mods, duration_ms: Option<u64>, relative: bool, path: Vec<(f64, f64)> },
     MouseDown { at: Point, button: Button, mods: Mods },
     MouseUp { at: Point, button: Button, mods: Mods },
     /// `into: None` types at the current focus.
@@ -390,9 +390,11 @@ pub enum Action {
     Select { at: ElemRef, option: String },
     Navigate { url: String },
     WaitFor { cond: Expect },
+    /// Bounded settle / pause when `wait_for` is called with only `timeout_ms`.
+    WaitSettle { ms: u64 },
     Assert { cond: Expect },
-    /// Capture compact visible text of the current view mid-batch (optional label via `text`).
-    Read { label: Option<String> },
+    /// Capture compact visible text of the current view (or a scoped container) mid-batch.
+    Read { label: Option<String>, at: Option<Point> },
     /// Read (`text: None`) or write (`text: Some(...)`) the isolated session clipboard (with optional `paste`).
     Clipboard { text: Option<String>, paste: bool },
 }
@@ -425,7 +427,8 @@ impl Step {
             | Action::Hover { at: Point::Element(id) }
             | Action::MouseDown { at: Point::Element(id), .. }
             | Action::MouseUp { at: Point::Element(id), .. }
-            | Action::Wheel { at: Some(Point::Element(id)), .. } => v.push(*id),
+            | Action::Wheel { at: Some(Point::Element(id)), .. }
+            | Action::Read { at: Some(Point::Element(id)), .. } => v.push(*id),
             Action::Drag { from, to, .. } => {
                 if let Point::Element(id) = from {
                     v.push(*id);
@@ -466,7 +469,8 @@ impl Step {
             | Action::Drag { from: Point::Named(n), .. }
             | Action::MouseDown { at: Point::Named(n), .. }
             | Action::MouseUp { at: Point::Named(n), .. }
-            | Action::Wheel { at: Some(Point::Named(n)), .. } => Some(n),
+            | Action::Wheel { at: Some(Point::Named(n)), .. }
+            | Action::Read { at: Some(Point::Named(n)), .. } => Some(n),
             Action::Type { into: Some(ElemRef::Name(n)), .. }
             | Action::ScrollTo { at: ElemRef::Name(n) }
             | Action::Select { at: ElemRef::Name(n), .. } => Some(n),
@@ -499,7 +503,7 @@ impl Step {
                     *at = Point::Element(id);
                 }
             }
-            Action::Wheel { at: Some(at), .. } => {
+            Action::Wheel { at: Some(at), .. } | Action::Read { at: Some(at), .. } => {
                 if matches!(at, Point::Named(_)) {
                     *at = Point::Element(id);
                 }
@@ -515,6 +519,41 @@ impl Step {
                 }
             }
             _ => {}
+        }
+        s
+    }
+
+    /// The same step with its primary name reference replaced by a pixel coordinate (pull-based OCR grounding).
+    pub fn with_pixel(&self, x: f64, y: f64) -> Step {
+        let mut s = self.clone();
+        match &mut s.action {
+            Action::Click { at, .. } | Action::Hover { at } | Action::MouseDown { at, .. } | Action::MouseUp { at, .. } => {
+                if matches!(at, Point::Named(_)) {
+                    *at = Point::Pixel(x, y);
+                }
+            }
+            Action::Wheel { at: Some(at), .. } | Action::Read { at: Some(at), .. } => {
+                if matches!(at, Point::Named(_)) {
+                    *at = Point::Pixel(x, y);
+                }
+            }
+            Action::Drag { from, .. } => {
+                if matches!(from, Point::Named(_)) {
+                    *from = Point::Pixel(x, y);
+                }
+            }
+            _ => {}
+        }
+        s
+    }
+
+    /// The same step with its drag destination name reference replaced by a pixel coordinate.
+    pub fn with_to_pixel(&self, x: f64, y: f64) -> Step {
+        let mut s = self.clone();
+        if let Action::Drag { to, .. } = &mut s.action
+            && matches!(to, Point::Named(_))
+        {
+            *to = Point::Pixel(x, y);
         }
         s
     }
@@ -615,6 +654,53 @@ fn parse_button(text: Option<&str>) -> Result<Button, String> {
         Some("forward" | "x2" | "xbutton2") => Ok(Button::Forward),
         Some(other) => Err(format!("unknown mouse button '{other}' (left, right, middle, back, forward)")),
     }
+}
+
+fn parse_drag_key(key: Option<&str>) -> Result<(Mods, bool), String> {
+    let mut mods = Mods::default();
+    let mut relative = false;
+    let Some(raw) = key.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((mods, false));
+    };
+    for part in raw.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods.ctrl = true,
+            "alt" => mods.alt = true,
+            "shift" => mods.shift = true,
+            "win" | "meta" | "cmd" | "super" => mods.meta = true,
+            "rel" | "relative" => relative = true,
+            other => return Err(format!("drag key '{raw}': unknown option '{other}' (use Ctrl, Shift, Alt, Win, rel)")),
+        }
+    }
+    Ok((mods, relative))
+}
+
+fn parse_drag_path(v: &Value) -> Result<Vec<(f64, f64)>, String> {
+    let Some(raw) = v.get("path") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = raw.as_array().ok_or("drag path must be an array of [x, y] points")?;
+    if arr.len() < 2 || arr.len() > 256 {
+        return Err("drag path must have 2..=256 points".into());
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, pt) in arr.iter().enumerate() {
+        let pair = pt.as_array().ok_or_else(|| format!("drag path[{}]: expected [x, y]", idx))?;
+        if pair.len() != 2 {
+            return Err(format!("drag path[{}]: expected [x, y]", idx));
+        }
+        let (Some(x), Some(y)) = (pair[0].as_f64(), pair[1].as_f64()) else {
+            return Err(format!("drag path[{}]: coordinates must be numbers", idx));
+        };
+        if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 {
+            return Err(format!("drag path[{}]: coordinates must be >= 0", idx));
+        }
+        out.push((x, y));
+    }
+    Ok(out)
 }
 
 /// Parse `click`'s `key` (and optional `text` button): modifiers plus optional `triple`, `back`, `forward`.
@@ -749,13 +835,34 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
         Op::RClick => Action::Click { at: point(v, &op_s)?, button: Button::Right, count: 1, mods: mods()? },
         Op::MClick => Action::Click { at: point(v, &op_s)?, button: Button::Middle, count: 1, mods: mods()? },
         Op::Hover => Action::Hover { at: point(v, &op_s)? },
-        Op::Drag => Action::Drag {
-            from: point(v, &op_s)?,
-            to: to_point(v, &op_s)?,
-            button: parse_button(text.as_deref())?,
-            mods: mods()?,
-            duration_ms: timeout_ms.filter(|_| expect.is_none()).map(|t| t.clamp(40, 3_000)),
-        },
+        Op::Drag => {
+            let (mods, relative) = parse_drag_key(key.as_deref())?;
+            let path = parse_drag_path(v)?;
+            let (from, to) = if !path.is_empty() {
+                let first = path[0];
+                let last = *path.last().unwrap();
+                (Point::Pixel(first.0, first.1), Point::Pixel(last.0, last.1))
+            } else if relative {
+                let from = point(v, &op_s)?;
+                let dx = get_num(v, "to_x").unwrap_or(0.0);
+                let dy = get_num(v, "to_y").unwrap_or(0.0);
+                if dx == 0.0 && dy == 0.0 {
+                    return Err("relative drag needs nonzero to_x or to_y delta".into());
+                }
+                (from, Point::Pixel(dx, dy))
+            } else {
+                (point(v, &op_s)?, to_point(v, &op_s)?)
+            };
+            Action::Drag {
+                from,
+                to,
+                button: parse_button(text.as_deref())?,
+                mods,
+                duration_ms: timeout_ms.filter(|_| expect.is_none()).map(|t| t.clamp(40, 3_000)),
+                relative,
+                path,
+            }
+        }
         Op::MouseDown => Action::MouseDown { at: point(v, &op_s)?, button: parse_button(text.as_deref())?, mods: mods()? },
         Op::MouseUp => Action::MouseUp { at: point(v, &op_s)?, button: parse_button(text.as_deref())?, mods: mods()? },
         Op::Type => {
@@ -830,8 +937,10 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
                 Expect::Text(t.clone())
             } else if let Some(n) = get_str(v, "name").filter(|s| !s.trim().is_empty()) {
                 Expect::Text(n)
+            } else if let Some(ms) = timeout_ms {
+                return Ok(Step { op, action: Action::WaitSettle { ms: ms.min(10_000) }, timeout_ms, expect: None, target_id });
             } else {
-                return Err("wait_for needs text, name, id or expect".into());
+                return Err("wait_for needs text, name, id, expect or timeout_ms".into());
             };
             return Ok(Step { op, action: Action::WaitFor { cond }, timeout_ms, expect: None, target_id });
         }
@@ -839,7 +948,18 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
             let cond = expect.clone().ok_or("assert needs expect")?;
             return Ok(Step { op, action: Action::Assert { cond }, timeout_ms, expect: None, target_id });
         }
-        Op::Read => Action::Read { label: text.filter(|s| !s.trim().is_empty()) },
+        Op::Read => {
+            let at = if let Some(r) = elem(v)? {
+                Some(r.point())
+            } else {
+                match (get_num(v, "x"), get_num(v, "y")) {
+                    (Some(x), Some(y)) if x >= 0.0 && y >= 0.0 => Some(Point::Pixel(x, y)),
+                    (Some(_), Some(_)) => return Err("read: x,y must be >= 0".into()),
+                    _ => None,
+                }
+            };
+            Action::Read { label: text.filter(|s| !s.trim().is_empty()), at }
+        }
         Op::Clipboard => Action::Clipboard {
             text,
             paste: key.as_deref().is_some_and(|k| k.trim().eq_ignore_ascii_case("paste")),
@@ -906,6 +1026,8 @@ mod tests {
                 button: Button::Left,
                 mods: Mods { shift: true, ..Mods::default() },
                 duration_ms: None,
+                relative: false,
+                path: Vec::new(),
             }
         );
         assert_eq!(s.ids(), vec![2, 5]);
@@ -928,8 +1050,39 @@ mod tests {
                 button: Button::Right,
                 mods: Mods::default(),
                 duration_ms: None,
+                relative: false,
+                path: Vec::new(),
             }
         );
+
+        let rel = parse_step(&json!({"op":"drag","x":500,"y":300,"to_x":-120,"to_y":40,"text":"middle","key":"Shift+rel"})).unwrap();
+        assert_eq!(
+            rel.action,
+            Action::Drag {
+                from: Point::Pixel(500.0, 300.0),
+                to: Point::Pixel(-120.0, 40.0),
+                button: Button::Middle,
+                mods: Mods { shift: true, ..Mods::default() },
+                duration_ms: None,
+                relative: true,
+                path: Vec::new(),
+            }
+        );
+
+        let poly = parse_step(&json!({"op":"drag","path":[[10,20],[50,20],[50,60]]})).unwrap();
+        assert_eq!(
+            poly.action,
+            Action::Drag {
+                from: Point::Pixel(10.0, 20.0),
+                to: Point::Pixel(50.0, 60.0),
+                button: Button::Left,
+                mods: Mods::default(),
+                duration_ms: None,
+                relative: false,
+                path: vec![(10.0, 20.0), (50.0, 20.0), (50.0, 60.0)],
+            }
+        );
+        assert!(parse_step(&json!({"op":"drag","path":[[10,20]]})).is_err());
 
         let d = parse_step(&json!({"op":"mouse_down","x":5,"y":6,"text":"x1"})).unwrap();
         let u = parse_step(&json!({"op":"mouse_up","x":50,"y":60,"text":"x2"})).unwrap();

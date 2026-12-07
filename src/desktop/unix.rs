@@ -814,7 +814,7 @@ impl Driver for DesktopDriver {
                     s.button_ev(false, b)
                 })
             }
-            DAction::Drag { from, to, button, mods, duration_ms, human } => {
+            DAction::Drag { from, to, button, mods, duration_ms, human, .. } => {
                 let (x1, y1) = Self::resolve_point(&x11, w, from)?;
                 let (x2, y2) = Self::resolve_point(&x11, w, to)?;
                 let b = x11_button(*button);

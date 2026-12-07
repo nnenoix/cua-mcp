@@ -376,7 +376,9 @@ impl Cdp {
     /// Connect to a DevTools browser endpoint; the handshake may take up to `handshake` (a user's
     /// Chrome holds it until they allow the connection).
     pub fn connect(port: u16, path: &str, handshake: Duration) -> Result<Arc<Cdp>, String> {
-        let stream = TcpStream::connect(("127.0.0.1", port)).map_err(|e| format!("devtools connect: {e}"))?;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(450))
+            .map_err(|e| format!("devtools connect: {e}"))?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(handshake));
         let url = format!("ws://127.0.0.1:{port}{path}");

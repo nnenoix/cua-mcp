@@ -133,6 +133,7 @@ impl Uia {
                 UIA_AutomationIdPropertyId,
                 UIA_ClassNamePropertyId,
                 UIA_BoundingRectanglePropertyId,
+                UIA_IsOffscreenPropertyId,
                 UIA_IsEnabledPropertyId,
                 UIA_HasKeyboardFocusPropertyId,
                 UIA_IsPasswordPropertyId,
@@ -411,15 +412,47 @@ const ELEMENTS_MAX: usize = 400;
 /// How long a refresh waits at most for the hook thread to handle the events queued to it.
 const FLUSH_MAX: Duration = Duration::from_millis(50);
 
+fn is_uia_transient(err: &str) -> bool {
+    let lo = err.to_ascii_lowercase();
+    lo.contains("0x80131505")
+        || lo.contains("0x800705b4")
+        || lo.contains("0x8001010a")
+        || lo.contains("0x8001010d")
+        || lo.contains("0x80040201")
+        || lo.contains("timeout")
+        || lo.contains("timed out")
+        || lo.contains("превышения времени")
+}
+
 impl DesktopDriver {
-    pub(super) fn elements_of(&self, handle: &str, all: bool) -> Result<Vec<(String, IUIAutomationElement)>, String> {
+    pub(super) fn elements_of(&self, handle: &str, all: bool) -> Result<(Vec<(String, IUIAutomationElement)>, bool), String> {
         ensure_mta();
         let h = hwnd(handle)?;
         let u = &self.uia.0;
         let t0 = Instant::now();
-        let root = unsafe { u.auto.ElementFromHandle(h) }.map_err(|e| format!("UIA window: {e}"))?;
+        let root = match unsafe { u.auto.ElementFromHandle(h) } {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("UIA window: {e}");
+                if is_uia_transient(&msg) && win::hwnd_from(handle).is_some() {
+                    crate::log!("uia busy on {handle} ({msg}); degrading to empty snapshot");
+                    return Ok((Vec::new(), true));
+                }
+                return Err(msg);
+            }
+        };
         let t1 = t0.elapsed();
-        let arr = unsafe { root.FindAllBuildCache(TreeScope_Descendants, &u.interactive, &u.cache) }.map_err(|e| format!("UIA find: {e}"))?;
+        let arr = match unsafe { root.FindAllBuildCache(TreeScope_Descendants, &u.interactive, &u.cache) } {
+            Ok(a) => a,
+            Err(e) => {
+                let msg = format!("UIA find: {e}");
+                if is_uia_transient(&msg) && win::hwnd_from(handle).is_some() {
+                    crate::log!("uia find busy on {handle} ({msg}); degrading to empty snapshot");
+                    return Ok((Vec::new(), true));
+                }
+                return Err(msg);
+            }
+        };
         let t2 = t0.elapsed();
         let n = unsafe { arr.Length() }.unwrap_or(0);
         if std::env::var_os("CUA_TRACE_UIA").is_some() {
@@ -438,7 +471,7 @@ impl DesktopDriver {
                 take_elements(&parr, (!all).then_some(area), &mut seen, &mut out);
             }
         }
-        Ok(out)
+        Ok((out, false))
     }
 
     /// A look at a window, and whether it was refreshed in parts rather than read whole.
@@ -471,13 +504,17 @@ impl DesktopDriver {
         // Read before the walk like the version: a child window added during it fails the next layout check.
         let layout = (trusted && !all).then(|| (children(h), frame_look(h), win::popups_over(h).is_empty()));
         let t0 = Instant::now();
-        let els = self.elements_of(handle, all)?;
+        let (els, uia_busy) = self.elements_of(handle, all)?;
         let t1 = t0.elapsed();
-        let parts = layout.and_then(|(children, root, no_popup)| {
-            let known: HashSet<isize> = children.iter().map(|c| c.hwnd).chain([h.0 as isize]).collect();
-            let owners = els.iter().map(|(k, el)| element_owner(k, el).filter(|o| known.contains(o))).collect::<Option<Vec<_>>>()?;
-            (no_popup && !children.is_empty() && els.len() <= ELEMENTS_MAX).then_some(Parts { children, root, owners })
-        });
+        let parts = if uia_busy {
+            None
+        } else {
+            layout.and_then(|(children, root, no_popup)| {
+                let known: HashSet<isize> = children.iter().map(|c| c.hwnd).chain([h.0 as isize]).collect();
+                let owners = els.iter().map(|(k, el)| element_owner(k, el).filter(|o| known.contains(o))).collect::<Option<Vec<_>>>()?;
+                (no_popup && !children.is_empty() && els.len() <= ELEMENTS_MAX).then_some(Parts { children, root, owners })
+            })
+        };
         let mut raw = Vec::with_capacity(els.len());
         let mut store = HashMap::with_capacity(els.len());
         for (k, el) in els.into_iter().take(if all { 1500 } else { ELEMENTS_MAX }) {
@@ -496,7 +533,7 @@ impl DesktopDriver {
             offscreen: 0,
             scale: 1.0,
         };
-        if trusted {
+        if trusted && !uia_busy {
             let now = Instant::now();
             self.cache.lock().unwrap().insert(handle.to_string(), Cached { version: v, at: now, full_at: now, all, snap: snap.clone(), parts });
         }
@@ -656,7 +693,7 @@ impl DesktopDriver {
             return Ok(e.0.clone());
         }
         // Not in the last snapshot: look again.
-        for (k, el) in self.elements_of(handle, true)? {
+        for (k, el) in self.elements_of(handle, true)?.0 {
             if k == key {
                 return Ok(el);
             }
@@ -721,6 +758,204 @@ impl DesktopDriver {
             }
         }
         Ok(out)
+    }
+
+    /// Resolve the UIA scrollable container at `at` (element ancestor for `Key`, smallest bounding
+    /// scroll container containing client `(x, y)` for `Pixel`, or largest visible scroller for `None`).
+    /// Works identically on occluded background windows because it queries the window's own UIA tree
+    /// instead of relying on foreground `ElementFromPoint`.
+    pub(super) fn scroll_container_at(&self, handle: &str, at: Option<&crate::engine::Pointer>) -> Option<IUIAutomationElement> {
+        ensure_mta();
+        let h = hwnd(handle).ok()?;
+        let u = &self.uia.0;
+        unsafe {
+            let root = u.auto.ElementFromHandle(h).ok()?;
+            match at {
+                Some(crate::engine::Pointer::Key(k)) => {
+                    let mut cur = self.element(handle, k).ok()?;
+                    let walker = u.auto.ControlViewWalker().ok()?;
+                    for _ in 0..16 {
+                        if cur.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId).is_ok() {
+                            return Some(cur);
+                        }
+                        if u.auto.CompareElements(&cur, &root).is_ok_and(|b| b.as_bool()) {
+                            break;
+                        }
+                        let Ok(parent) = walker.GetParentElement(&cur) else { break };
+                        cur = parent;
+                    }
+                    None
+                }
+                Some(crate::engine::Pointer::Pixel(x, y)) => {
+                    let (cx, cy, _, _) = win::client_rect_screen(h)?;
+                    let (sx, sy) = (cx + x.round() as i32, cy + y.round() as i32);
+                    let cond = u.auto.CreatePropertyCondition(UIA_IsScrollPatternAvailablePropertyId, &VARIANT::from(true)).ok()?;
+                    let arr = root.FindAllBuildCache(TreeScope_Subtree, &cond, &u.cache).ok()?;
+                    let mut best: Option<(i64, IUIAutomationElement)> = None;
+                    for i in 0..arr.Length().unwrap_or(0) {
+                        let Ok(el) = arr.GetElement(i) else { continue };
+                        let r = el.CachedBoundingRectangle().unwrap_or_default();
+                        if r.right <= r.left || r.bottom <= r.top {
+                            continue;
+                        }
+                        if sx >= r.left && sx <= r.right && sy >= r.top && sy <= r.bottom {
+                            let area = i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
+                            if best.as_ref().is_none_or(|(ba, _)| area < *ba) {
+                                best = Some((area, el));
+                            }
+                        }
+                    }
+                    best.map(|(_, el)| el)
+                }
+                None => {
+                    let cond = u.auto.CreatePropertyCondition(UIA_IsScrollPatternAvailablePropertyId, &VARIANT::from(true)).ok()?;
+                    let arr = root.FindAllBuildCache(TreeScope_Subtree, &cond, &u.cache).ok()?;
+                    let mut best: Option<(i64, IUIAutomationElement)> = None;
+                    let mut first: Option<IUIAutomationElement> = None;
+                    for i in 0..arr.Length().unwrap_or(0) {
+                        let Ok(el) = arr.GetElement(i) else { continue };
+                        if first.is_none() {
+                            first = Some(el.clone());
+                        }
+                        let r = el.CachedBoundingRectangle().unwrap_or_default();
+                        if r.right > r.left && r.bottom > r.top {
+                            let area = i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
+                            if best.as_ref().is_none_or(|(ba, _)| area > *ba) {
+                                best = Some((area, el));
+                            }
+                        }
+                    }
+                    best.map(|(_, el)| el).or(first)
+                }
+            }
+        }
+    }
+
+    /// Visible text scoped to the scrollable/pane container under `at`, skipping sidebar panes and
+    /// offscreen virtualized UIA items.
+    pub(super) fn text_at_uia(&self, handle: &str, at: &crate::engine::Pointer) -> Result<String, String> {
+        ensure_mta();
+        let h = hwnd(handle)?;
+        let u = &self.uia.0;
+        let container = self.scroll_container_at(handle, Some(at)).or_else(|| unsafe {
+            let root = u.auto.ElementFromHandle(h).ok()?;
+            match at {
+                crate::engine::Pointer::Key(k) => {
+                    let mut cur = self.element(handle, k).ok()?;
+                    let walker = u.auto.ControlViewWalker().ok()?;
+                    for _ in 0..16 {
+                        if u.auto.CompareElements(&cur, &root).is_ok_and(|b| b.as_bool()) {
+                            break;
+                        }
+                        let ct = cur.CurrentControlType().unwrap_or(UIA_CONTROLTYPE_ID(0));
+                        if matches!(
+                            ct,
+                            UIA_PaneControlTypeId
+                                | UIA_DocumentControlTypeId
+                                | UIA_ListControlTypeId
+                                | UIA_DataGridControlTypeId
+                                | UIA_TreeControlTypeId
+                                | UIA_EditControlTypeId
+                                | UIA_GroupControlTypeId
+                        ) {
+                            return Some(cur);
+                        }
+                        let Ok(parent) = walker.GetParentElement(&cur) else { break };
+                        cur = parent;
+                    }
+                    None
+                }
+                crate::engine::Pointer::Pixel(x, y) => {
+                    let (cx, cy, cw, ch) = win::client_rect_screen(h)?;
+                    let (sx, sy) = (cx + x.round() as i32, cy + y.round() as i32);
+                    let win_area = i64::from(cw.max(1)) * i64::from(ch.max(1));
+                    let mut cond: Option<IUIAutomationCondition> = None;
+                    for ct in [
+                        UIA_PaneControlTypeId,
+                        UIA_DocumentControlTypeId,
+                        UIA_ListControlTypeId,
+                        UIA_DataGridControlTypeId,
+                        UIA_TreeControlTypeId,
+                        UIA_GroupControlTypeId,
+                    ] {
+                        let c = u.auto.CreatePropertyCondition(UIA_ControlTypePropertyId, &VARIANT::from(ct.0)).ok()?;
+                        cond = Some(match cond {
+                            None => c,
+                            Some(prev) => u.auto.CreateOrCondition(&prev, &c).ok()?,
+                        });
+                    }
+                    let arr = root.FindAllBuildCache(TreeScope_Descendants, &cond?, &u.cache).ok()?;
+                    let mut best: Option<(i64, IUIAutomationElement)> = None;
+                    for i in 0..arr.Length().unwrap_or(0) {
+                        let Ok(el) = arr.GetElement(i) else { continue };
+                        let r = el.CachedBoundingRectangle().unwrap_or_default();
+                        if r.right <= r.left || r.bottom <= r.top {
+                            continue;
+                        }
+                        if sx >= r.left && sx <= r.right && sy >= r.top && sy <= r.bottom {
+                            let area = i64::from(r.right - r.left) * i64::from(r.bottom - r.top);
+                            if area * 10 < win_area * 9 && best.as_ref().is_none_or(|(ba, _)| area < *ba) {
+                                best = Some((area, el));
+                            }
+                        }
+                    }
+                    best.map(|(_, el)| el)
+                }
+            }
+        });
+        let Some(container) = container else {
+            return self.text_of(handle);
+        };
+        unsafe {
+            let win_clip = look_area(h);
+            let cr = container.CurrentBoundingRectangle().unwrap_or(win_clip);
+            let clip = RECT {
+                left: cr.left.max(win_clip.left),
+                top: cr.top.max(win_clip.top),
+                right: cr.right.min(win_clip.right),
+                bottom: cr.bottom.min(win_clip.bottom),
+            };
+            let arr = container.FindAllBuildCache(TreeScope_Descendants, &u.text_cond, &u.cache).map_err(|e| e.to_string())?;
+            let n = arr.Length().unwrap_or(0);
+            let collect = |filter_clip: bool| {
+                let mut out = String::new();
+                let mut seen = HashSet::new();
+                for i in 0..n {
+                    let Ok(el) = arr.GetElement(i) else { continue };
+                    if filter_clip {
+                        if el.CachedIsOffscreen().is_ok_and(|b| b.as_bool()) {
+                            continue;
+                        }
+                        let r = el.CachedBoundingRectangle().unwrap_or_default();
+                        if r.right > r.left && r.bottom > r.top {
+                            let vis = r.right > clip.left && r.bottom > clip.top && r.left < clip.right && r.top < clip.bottom;
+                            if !vis {
+                                continue;
+                            }
+                        }
+                    }
+                    let name = el.CachedName().map(|b| b.to_string()).unwrap_or_default();
+                    let val = el.GetCachedPropertyValue(UIA_ValueValuePropertyId).ok().and_then(|v| var_str(&v)).unwrap_or_default();
+                    for t in [name, val] {
+                        let t = t.trim().to_string();
+                        if !t.is_empty() && seen.insert(t.clone()) {
+                            out.push_str(&t);
+                            out.push('\n');
+                        }
+                    }
+                }
+                out
+            };
+            let visible = collect(true);
+            if !visible.is_empty() {
+                return Ok(visible);
+            }
+            let all = collect(false);
+            if !all.is_empty() {
+                return Ok(all);
+            }
+        }
+        self.text_of(handle)
     }
 
     /// Window text, reused while change events say nothing moved.

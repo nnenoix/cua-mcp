@@ -467,6 +467,77 @@ impl WebDriver {
         self.mouse(target, "mouseReleased", end_pos, (b, 0, 1), mods)
     }
 
+    /// Multi-point pointer stroke on a web/WebGL canvas (Photopea, Figma, Excalidraw, Canvas 2D).
+    fn drag_path(&self, target: &str, path: &[(f64, f64)], button: Button, mods: Mods, duration_ms: Option<u64>) -> Result<(), String> {
+        if path.len() < 2 {
+            return Err("drag_path needs at least 2 points".into());
+        }
+        let mut pts = Vec::with_capacity(path.len());
+        let mut last_rect = None;
+        for &(px, py) in path {
+            let (cx, cy, rect) = self.css_point(target, &Pointer::Pixel(px, py))?;
+            pts.push((cx, cy));
+            last_rect = rect;
+        }
+        let (b, bs) = Self::button_cdp(button);
+        let ps = self.page_state(target)?;
+        let segs = (pts.len() - 1) as u64;
+        let per_seg_ms = duration_ms.map(|ms| (ms / segs).max(8));
+        let mut moves: Vec<((f64, f64), u64)> = Vec::new();
+        for pair in pts.windows(2) {
+            let ((x1, y1), (x2, y2)) = (pair[0], pair[1]);
+            let dist = (x2 - x1).hypot(y2 - y1);
+            let sub = ((dist / 12.0).ceil() as usize).clamp(2, 24);
+            let delay = per_seg_ms.map(|ms| (ms / sub as u64).max(3)).unwrap_or(4);
+            for k in 1..=sub {
+                let t = k as f64 / sub as f64;
+                moves.push(((x1 + (x2 - x1) * t, y1 + (y2 - y1) * t), delay));
+            }
+        }
+        let start = pts[0];
+        let end = *pts.last().unwrap();
+        if matches!(self.mode, WebMode::LiveBridge) {
+            let mask = keys::mod_mask(mods) | ps.data.lock().unwrap_or_else(|e| e.into_inner()).held_mods;
+            let mut events: Vec<Value> = Vec::with_capacity(moves.len() + 3);
+            let push_ev = |events: &mut Vec<Value>, kind: &str, x: f64, y: f64, eb: &str, ebs: i64, cc: i64, delay: u64| {
+                let mut ev = json!({"type": kind, "x": x, "y": y, "button": eb, "buttons": ebs, "clickCount": cc});
+                if mask != 0 {
+                    ev["modifiers"] = Value::from(mask);
+                }
+                if delay > 0 {
+                    ev["delayMs"] = Value::from(delay);
+                }
+                events.push(ev);
+            };
+            push_ev(&mut events, "mouseMoved", start.0, start.1, "none", 0, 0, 0);
+            push_ev(&mut events, "mousePressed", start.0, start.1, b, bs, 1, 6);
+            for ((ix, iy), delay) in &moves {
+                push_ev(&mut events, "mouseMoved", *ix, *iy, b, bs, 0, *delay);
+            }
+            push_ev(&mut events, "mouseReleased", end.0, end.1, b, 0, 1, 0);
+            let planned_ms: u64 = 12 + moves.iter().map(|m| m.1).sum::<u64>();
+            let timeout = T_CALL.max(Duration::from_millis(planned_ms + 15_000));
+            if self.mouse_batch(target, events, end, timeout)? {
+                self.hud_at(target, end.0, end.1, true, "штрих", last_rect);
+                return Ok(());
+            }
+        }
+        self.mouse_moved_pipelined(target, start, ("none", 0, 0), mods)?;
+        self.mouse(target, "mousePressed", start, (b, bs, 1), mods)?;
+        std::thread::sleep(Duration::from_millis(6));
+        for ((ix, iy), delay) in moves {
+            if ps.data.lock().unwrap_or_else(|e| e.into_inner()).dialog.is_some() {
+                return Ok(());
+            }
+            self.mouse_moved_pipelined(target, (ix, iy), (b, bs, 0), mods)?;
+            if delay > 0 {
+                std::thread::sleep(Duration::from_millis(delay));
+            }
+        }
+        self.hud_at(target, end.0, end.1, true, "штрих", last_rect);
+        self.mouse(target, "mouseReleased", end, (b, 0, 1), mods)
+    }
+
     fn mouse_down(&self, target: &str, at: &Pointer, button: Button, mods: Mods) -> Result<(), String> {
         let (x, y, rect) = self.css_point(target, at)?;
         self.hud_at(target, x, y, true, "удержание", rect);
@@ -701,7 +772,22 @@ impl WebDriver {
         Ok(())
     }
 
+    fn scroll_info(&self, handle: &str, wx: f64, wy: f64, axis: &str) -> Option<ScrollInfo> {
+        let v = self
+            .eval(handle, &format!("__cua.scrollInfo({wx:.2}, {wy:.2}, {})", js_str(axis)), false, Duration::from_millis(800))
+            .ok()?;
+        Some(ScrollInfo {
+            top: v["top"].as_i64().unwrap_or(0),
+            max: v["max"].as_i64().unwrap_or(0),
+            left: v["left"].as_i64().unwrap_or(0),
+            max_x: v["maxX"].as_i64().unwrap_or(0),
+            ch: v["ch"].as_i64().unwrap_or(0),
+            found: v["found"].as_bool().unwrap_or(false),
+        })
+    }
+
     pub(super) fn perform(&self, handle: &str, action: &DAction) -> Result<(), String> {
+        self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
         let ps = self.page_state(handle)?;
         let dialog_open = ps.data.lock().unwrap().dialog.is_some();
         if dialog_open {
@@ -737,11 +823,25 @@ impl WebDriver {
                 };
                 self.mouse(handle, "mouseMoved", (x, y), (btn, held, 0), Mods::default())
             }
-            DAction::Drag { from, to, button, mods, duration_ms, human } => self.drag(handle, from, to, *button, *mods, *duration_ms, *human),
+            DAction::Drag { from, to, button, mods, duration_ms, human, relative, path } => {
+                if !path.is_empty() {
+                    self.drag_path(handle, path, *button, *mods, *duration_ms)
+                } else if *relative {
+                    let (x1, y1, _) = self.css_point(handle, from)?;
+                    let dpr = self.view(handle).map(|v| v.dpr).unwrap_or(1.0).max(0.5);
+                    let to_resolved = match to {
+                        Pointer::Pixel(dx, dy) => Pointer::Pixel(x1 * dpr + dx, y1 * dpr + dy),
+                        other => other.clone(),
+                    };
+                    self.drag(handle, from, &to_resolved, *button, *mods, *duration_ms, false)
+                } else {
+                    self.drag(handle, from, to, *button, *mods, *duration_ms, *human)
+                }
+            }
             DAction::MouseDown { at, button, mods } => self.mouse_down(handle, at, *button, *mods),
             DAction::MouseUp { at, button, mods } => self.mouse_up(handle, at, *button, *mods),
             DAction::InjectFile { into, files, drop } => self.inject_files(handle, into.as_deref(), files, *drop),
-            DAction::Type { into, text, keystrokes } => {
+            DAction::Type { into, text, keystrokes, .. } => {
                 let mut target_frame: Option<String> = None;
                 let mut inner_key: Option<String> = None;
                 if let Some(k) = into {
@@ -851,11 +951,83 @@ impl WebDriver {
                 self.hud_at(handle, wx, wy, false, "прокрутка", None);
                 let (cdp, sid, ps) = self.attach(handle)?;
                 let mask = keys::mod_mask(*mods) | ps.data.lock().unwrap().held_mods;
-                let mut p = json!({"type": "mouseWheel", "x": wx, "y": wy, "deltaX": cdx, "deltaY": cdy});
-                if mask != 0 {
-                    p["modifiers"] = Value::from(mask);
+                let axis = if cdy.abs() >= cdx.abs() { "y" } else { "x" };
+                let track_scroll = mask == 0;
+                let before = if track_scroll { self.scroll_info(handle, wx, wy, axis) } else { None };
+                let dispatch = |ddx: f64, ddy: f64| -> Result<(), String> {
+                    let mut p = json!({"type": "mouseWheel", "x": wx, "y": wy, "deltaX": ddx, "deltaY": ddy});
+                    if mask != 0 {
+                        p["modifiers"] = Value::from(mask);
+                    }
+                    cdp.call(Some(&sid), "Input.dispatchMouseEvent", p, T_CALL).map(|_| ())
+                };
+                // Virtualized infinite lists (Telegram/Discord/Slack/X) ignore a wheel event when
+                // already pinned at scrollTop=0 (or bottom) because scrollTop does not change and no
+                // `scroll` event fires; synchronously nudge scrollTop inward first (avoiding opposing
+                // smooth-wheel momentum) so the real wheel crosses the edge and triggers lazy load.
+                if let Some(b) = before
+                    && b.found
+                    && b.max > 0
+                {
+                    if cdy < -10.0 && b.top <= 2 {
+                        let _ = self.eval(handle, &format!("__cua.scrollNudge({wx:.2}, {wy:.2}, 40, 0)"), false, Duration::from_millis(400));
+                        std::thread::sleep(Duration::from_millis(20));
+                    } else if cdy > 10.0 && b.top >= b.max - 2 {
+                        let _ = self.eval(handle, &format!("__cua.scrollNudge({wx:.2}, {wy:.2}, -40, 0)"), false, Duration::from_millis(400));
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
                 }
-                cdp.call(Some(&sid), "Input.dispatchMouseEvent", p, T_CALL)?;
+                // Split large deltas into bounded wheel steps so custom scrollers & virtualizers
+                // process intermediate frames instead of clamping a single huge delta.
+                let chunks = ((cdx.abs().max(cdy.abs()) / 600.0).ceil() as usize).clamp(1, 6);
+                let (sdx, sdy) = (cdx / chunks as f64, cdy / chunks as f64);
+                for c in 0..chunks {
+                    dispatch(sdx, sdy)?;
+                    if c + 1 < chunks {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                if let Some(b) = before {
+                    // Wait briefly for Chromium's smooth-wheel animation (and any edge lazy-load) to settle
+                    // so telemetry reports the real landed scroll position instead of mid-flight pixels.
+                    let deadline = Instant::now() + Duration::from_millis(280);
+                    let mut prev_pos = (b.top, b.left, b.max);
+                    let mut after = None;
+                    let mut stable_ticks = 0u8;
+                    loop {
+                        std::thread::sleep(Duration::from_millis(40));
+                        let cur = self.scroll_info(handle, wx, wy, axis);
+                        if let Some(a) = cur {
+                            let pos = (a.top, a.left, a.max);
+                            after = Some(a);
+                            if pos == prev_pos {
+                                stable_ticks += 1;
+                                if stable_ticks >= 2 || (pos != (b.top, b.left, b.max) && Instant::now() + Duration::from_millis(60) >= deadline) {
+                                    break;
+                                }
+                            } else {
+                                prev_pos = pos;
+                                stable_ticks = 0;
+                            }
+                        } else {
+                            break;
+                        }
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                    }
+                    if let Some(a) = after {
+                        let at_edge = (cdy < 0.0 && a.top <= 2) || (cdy > 0.0 && a.max > 0 && a.top >= a.max - 2);
+                        let final_a = if a.found && at_edge && a.max == b.max {
+                            std::thread::sleep(Duration::from_millis(120));
+                            self.scroll_info(handle, wx, wy, axis).unwrap_or(a)
+                        } else {
+                            a
+                        };
+                        let note = format_scroll_note(b, final_a, cdx, cdy);
+                        self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).insert(handle.to_string(), note);
+                    }
+                }
                 Ok(())
             }
             DAction::Select { key, option } => {
@@ -932,5 +1104,83 @@ impl WebDriver {
                 InputKind::Normal
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScrollInfo {
+    top: i64,
+    max: i64,
+    left: i64,
+    max_x: i64,
+    ch: i64,
+    found: bool,
+}
+
+fn format_scroll_note(b: ScrollInfo, a: ScrollInfo, cdx: f64, cdy: f64) -> String {
+    if !a.found {
+        return "scroll: no DOM scrollTop (custom scroller or non-scrollable)".into();
+    }
+    let view = if a.ch > 0 { format!(", view {}px", a.ch) } else { String::new() };
+    if cdy.abs() >= cdx.abs() {
+        let dmax = a.max - b.max;
+        if a.top == b.top && dmax == 0 && a.left == b.left {
+            let edge = if a.top <= 1 && cdy < 0.0 {
+                ", at top"
+            } else if a.max > 0 && a.top >= a.max - 1 && cdy > 0.0 {
+                ", at bottom"
+            } else {
+                ""
+            };
+            format!("scroll: no movement (y={}/{}{edge}{view})", a.top, a.max)
+        } else {
+            let mut tags = Vec::new();
+            if a.top <= 1 {
+                tags.push("at top".to_string());
+            } else if a.max > 0 && a.top >= a.max - 1 {
+                tags.push("at bottom".to_string());
+            }
+            if dmax > 20 {
+                tags.push(format!("+{dmax}px loaded"));
+            }
+            if a.ch > 0 {
+                tags.push(format!("view {}px", a.ch));
+            }
+            let suffix = if tags.is_empty() { String::new() } else { format!(" ({})", tags.join(", ")) };
+            format!("scroll: y {}->{}/{}{suffix}", b.top, a.top, a.max)
+        }
+    } else if a.left == b.left && a.max_x == b.max_x {
+        format!("scroll: no movement (x={}/{})", a.left, a.max_x)
+    } else {
+        format!("scroll: x {}->{}/{}", b.left, a.left, a.max_x)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ScrollInfo, format_scroll_note};
+
+    #[test]
+    fn format_scroll_note_reports_movement_edges_and_lazy_load() {
+        let s = |top, max| ScrollInfo { top, max, left: 0, max_x: 0, ch: 800, found: true };
+        assert_eq!(format_scroll_note(s(1200, 4000), s(400, 4000), 0.0, -800.0), "scroll: y 1200->400/4000 (view 800px)");
+        assert_eq!(format_scroll_note(s(400, 4000), s(0, 4000), 0.0, -800.0), "scroll: y 400->0/4000 (at top, view 800px)");
+        assert_eq!(
+            format_scroll_note(s(0, 4000), s(900, 4900), 0.0, -800.0),
+            "scroll: y 0->900/4900 (+900px loaded, view 800px)"
+        );
+        assert_eq!(
+            format_scroll_note(s(0, 4000), s(0, 4000), 0.0, -800.0),
+            "scroll: no movement (y=0/4000, at top, view 800px)"
+        );
+        assert_eq!(
+            format_scroll_note(
+                ScrollInfo { top: 0, max: 0, left: 0, max_x: 0, ch: 800, found: false },
+                ScrollInfo { top: 0, max: 0, left: 0, max_x: 0, ch: 800, found: false },
+                0.0,
+                -400.0
+            ),
+            "scroll: no DOM scrollTop (custom scroller or non-scrollable)"
+        );
     }
 }

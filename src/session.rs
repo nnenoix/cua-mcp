@@ -627,7 +627,7 @@ Targets (pick the right prefix and respect its limits):
 Workflow:
 - Do not call observe right after act: act already returns element deltas, new text, errors and downloads.
 - Batch 5-15 steps in one act. For multi-target work in one call, pass target_ids[] to observe, apps[] to target launch/isolate, or per-step target_id + parallel:true in act (distinct targets run concurrently while child targets serialize cleanly). Use name across screen transitions (resolved at step time, waits up to 2s); use id only within the current rev.
-- Prefer net fetch over UI pagination, skill goto for learned screens, and vision only for canvas, pixel UI or visual checks.
+- Prefer net fetch over UI pagination, skill goto for learned screens, vision mode=\"ocr\" with region for 1-turn text inside images/screenshots, and vision mode=\"crop\" only for visual/layout/canvas inspection.
 
 Recipes (act steps):
 - Click: {\"op\":\"click\",\"name\":\"Sign in\"}
@@ -635,7 +635,7 @@ Recipes (act steps):
 - Select (dropdown or radio group): {\"op\":\"select\",\"name\":\"Delivery\",\"text\":\"Courier\"}
 - Navigate: {\"op\":\"navigate\",\"text\":\"https://example.com\"} (or back/forward/reload)
 - File upload (headless, no OS dialog): {\"op\":\"type\",\"text\":\"C:\\\\path\\\\file.pdf\"} (intercepted chooser) or key:\"paste_file\"/\"drop_file\"
-- Read + verify mid-batch: {\"op\":\"read\",\"text\":\"summary\",\"expect\":\"text:Done\"}
+- Read + verify mid-batch: {\"op\":\"read\",\"text\":\"summary\",\"expect\":\"text:Done\"} (pass id/name/x,y or place after scroll to read only that scroll container's visible text, deduped across reads — batch [scroll,read,scroll,read,...] in ONE act instead of separate observe calls)
 
 Auth, CAPTCHA & recovery:
 - Passwords (key:\"gen_password\" / \"saved_password\") work on localhost, auth_allowlist, or via elicitation.

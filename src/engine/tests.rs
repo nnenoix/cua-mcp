@@ -1362,11 +1362,11 @@ fn steps_batched_on_an_isolated_target_do_what_they_do_one_by_one() {
     assert_eq!(batch_text, one_text);
     assert_eq!(batch_actions, one_actions);
     let acts = ["perform", "settle 1500", "perform", "settle 1500", "perform", "perform", "settle 1500"];
-    assert_eq!(one_calls, [&["snapshot"], &acts[..], &["snapshot", "snapshot"]].concat(), "each step reaches the driver by itself, then two looks");
+    assert_eq!(one_calls, [&["snapshot"], &acts[..], &["snapshot"]].concat(), "each step reaches the driver by itself, then one look");
     assert_eq!(
         batch_calls,
-        [&["snapshot", "batch of 4 (look: true)"], &acts[..], &["snapshot"]].concat(),
-        "one batch with the same actions and settles; its look stands in for the first look after it"
+        [&["snapshot", "batch of 4 (look: true)"], &acts[..]].concat(),
+        "one batch with the same actions and settles; its built-in look serves as the post-act snapshot"
     );
 }
 
@@ -3516,4 +3516,353 @@ fn single_call_multi_target_observe_launch_and_parallel_act() {
     assert!(!act_seq.is_error, "{}", act_seq.first_text());
     let stxt = act_seq.first_text();
     assert!(stxt.contains(&format!("[{t1}]")) && stxt.contains(&format!("[{t2}]")), "{stxt}");
+}
+
+#[test]
+fn batch_scroll_read_auto_scopes_dedups_and_reports_telemetry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FeedDriver {
+        step: AtomicUsize,
+        scoped_calls: Mutex<Vec<Pointer>>,
+        note: Mutex<Option<String>>,
+    }
+    impl Driver for FeedDriver {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> { Ok(Vec::new()) }
+        fn close(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn snapshot(&self, _: &str, _: bool) -> Result<RawSnapshot, String> {
+            Ok(RawSnapshot {
+                title: "Chat".into(),
+                location: "https://chat.test/#room".into(),
+                elements: vec![RawElement {
+                    key: "k1".into(),
+                    role: Role::Link,
+                    name: "Room".into(),
+                    value: None,
+                    flags: Flags::default(),
+                    rect: Rect { x: 800.0, y: 400.0, w: 200.0, h: 40.0 },
+                    locator: None,
+                }],
+                offscreen: 0,
+                scale: 1.0,
+            })
+        }
+        fn text(&self, _: &str) -> Result<String, String> {
+            Ok("SIDEBAR NOISE\nChat 1\nChat 2".into())
+        }
+        fn text_at(&self, _: &str, at: &Pointer) -> Result<String, String> {
+            self.scoped_calls.lock().unwrap().push(at.clone());
+            let idx = self.step.load(Ordering::SeqCst);
+            Ok(match idx {
+                1 => "Today\nmsg 3\n06:46\nда\nmsg 4\nmsg 5".into(),
+                2 => "Today\nmsg 1\n06:46\nда\nmsg 2\nmsg 3\n06:46\nда".into(),
+                _ => "Today\nmsg 1\n06:46\nда\nmsg 2\nmsg 3\n06:46\nда".into(),
+            })
+        }
+        fn perform(&self, _: &str, action: &DAction) -> Result<(), String> {
+            if matches!(action, DAction::Wheel { .. }) {
+                let n = self.step.fetch_add(1, Ordering::SeqCst) + 1;
+                *self.note.lock().unwrap() = Some(match n {
+                    1 => "scroll: y 2400->1200/3600".into(),
+                    2 => "scroll: y 1200->0/3600 (at top)".into(),
+                    _ => "scroll: no movement (y=0/3600, at top)".into(),
+                });
+            }
+            Ok(())
+        }
+        fn take_action_note(&self, _: &str) -> Option<String> {
+            self.note.lock().unwrap().take()
+        }
+        fn wait(&self, _: &str, _: &DCond, _: Duration) -> Result<bool, String> { Ok(true) }
+        fn settle(&self, _: &str, _: Duration) {}
+        fn fingerprint(&self, _: &str) -> Result<String, String> { Ok("fp".into()) }
+    }
+
+    let drv = Arc::new(FeedDriver {
+        step: AtomicUsize::new(0),
+        scoped_calls: Mutex::new(Vec::new()),
+        note: Mutex::new(None),
+    });
+    let d2 = drv.clone();
+    let e = Engine::new(
+        Config::default(),
+        Drivers { web: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))), desktop: None, isolate: None, user: None },
+    );
+    let _ = e.driver(Kind::Tab).unwrap();
+    let id = e.register(TargetInfo { kind: Kind::Tab, handle: "h1".into(), title: "Chat".into(), app: "https://chat.test/#room".into() });
+    let out = e
+        .tool_act(
+            1,
+            &json!({
+                "target_id": id,
+                "steps": [
+                    {"op": "scroll", "x": 900, "y": 500, "to_y": -1200},
+                    {"op": "read", "text": "p1"},
+                    {"op": "scroll", "x": 900, "y": 500, "to_y": -1200},
+                    {"op": "read", "text": "p2"},
+                    {"op": "scroll", "x": 900, "y": 500, "to_y": -1200},
+                    {"op": "read", "text": "p3"}
+                ]
+            }),
+        )
+        .unwrap();
+    assert!(!out.is_error, "{}", out.first_text());
+    let txt = out.first_text();
+    assert!(!txt.contains("SIDEBAR NOISE"), "scoped read must skip sidebar: {txt}");
+    assert!(txt.contains("scroll: y 2400->1200/3600"), "missing scroll telemetry: {txt}");
+    assert!(txt.contains("scroll: y 1200->0/3600 (at top)"), "missing top edge telemetry: {txt}");
+    assert!(txt.contains("overlapping lines omitted"), "expected upward overlap dedup: {txt}");
+    assert!(txt.contains("msg 1\n06:46\nда\nmsg 2"), "repeated short lines in new messages must be preserved: {txt}");
+    assert!(txt.contains("read [p3]\n(unchanged)"), "identical read must collapse to (unchanged): {txt}");
+    assert_eq!(drv.scoped_calls.lock().unwrap().as_slice(), &[
+        Pointer::Pixel(900.0, 500.0),
+        Pointer::Pixel(900.0, 500.0),
+        Pointer::Pixel(900.0, 500.0),
+    ]);
+}
+
+#[test]
+fn stale_rev_wheel_and_read_fall_back_to_coords_while_click_still_rejects() {
+    struct LiveFeed {
+        phase: Mutex<u32>,
+        actions: Mutex<Vec<DAction>>,
+        scoped: Mutex<Vec<Pointer>>,
+    }
+    impl Driver for LiveFeed {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> { Ok(Vec::new()) }
+        fn close(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn snapshot(&self, _: &str, _: bool) -> Result<RawSnapshot, String> {
+            let p = *self.phase.lock().unwrap();
+            let els = if p == 0 {
+                vec![RawElement {
+                    key: "msg-old".into(),
+                    role: Role::Link,
+                    name: "Alice".into(),
+                    value: None,
+                    flags: Flags::default(),
+                    rect: Rect { x: 800.0, y: 460.0, w: 200.0, h: 40.0 },
+                    locator: None,
+                }]
+            } else {
+                vec![RawElement {
+                    key: "msg-new".into(),
+                    role: Role::Link,
+                    name: "Bob".into(),
+                    value: None,
+                    flags: Flags::default(),
+                    rect: Rect { x: 800.0, y: 520.0, w: 200.0, h: 40.0 },
+                    locator: None,
+                }]
+            };
+            Ok(RawSnapshot { title: "Feed".into(), location: "https://chat.test/room".into(), elements: els, offscreen: 0, scale: 1.0 })
+        }
+        fn text(&self, _: &str) -> Result<String, String> { Ok("full".into()) }
+        fn text_at(&self, _: &str, at: &Pointer) -> Result<String, String> {
+            self.scoped.lock().unwrap().push(at.clone());
+            Ok("scoped feed".into())
+        }
+        fn perform(&self, _: &str, a: &DAction) -> Result<(), String> {
+            self.actions.lock().unwrap().push(a.clone());
+            Ok(())
+        }
+        fn wait(&self, _: &str, _: &DCond, _: Duration) -> Result<bool, String> { Ok(true) }
+        fn settle(&self, _: &str, _: Duration) {}
+        fn fingerprint(&self, _: &str) -> Result<String, String> { Ok("fp".into()) }
+    }
+
+    let drv = Arc::new(LiveFeed { phase: Mutex::new(0), actions: Mutex::new(Vec::new()), scoped: Mutex::new(Vec::new()) });
+    let d2 = drv.clone();
+    let e = Engine::new(
+        Config::default(),
+        Drivers { web: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))), desktop: None, isolate: None, user: None },
+    );
+    let _ = e.driver(Kind::Tab).unwrap();
+    let id = e.register(TargetInfo { kind: Kind::Tab, handle: "h1".into(), title: "Feed".into(), app: "https://chat.test/room".into() });
+    e.tool_observe(1, &json!({"target_id": id})).unwrap();
+
+    // Advance DOM on same URL so [1] ("Alice") disappears.
+    *drv.phase.lock().unwrap() = 1;
+
+    // Click with stale rev=1 still rejects cleanly.
+    let click_err = e.tool_act(1, &json!({"target_id": id, "rev": 1, "steps": [{"op": "click", "id": 1}]}));
+    assert!(click_err.is_err(), "stale click must still reject");
+
+    // Wheel + read with stale rev=1 fall back to [1]'s center (900, 480) instead of failing.
+    let ok = e
+        .tool_act(
+            1,
+            &json!({
+                "target_id": id,
+                "rev": 1,
+                "steps": [
+                    {"op": "scroll", "id": 1, "to_y": -1000},
+                    {"op": "read", "id": 1, "text": "pane"}
+                ]
+            }),
+        )
+        .unwrap();
+    assert!(!ok.is_error, "{}", ok.first_text());
+    assert!(matches!(
+        drv.actions.lock().unwrap().as_slice(),
+        [DAction::Wheel { at: Some(Pointer::Pixel(x, y)), .. }] if (*x - 900.0).abs() < 1.0 && (*y - 480.0).abs() < 1.0
+    ));
+    assert!(matches!(
+        drv.scoped.lock().unwrap().as_slice(),
+        [Pointer::Pixel(x, y)] if (*x - 900.0).abs() < 1.0 && (*y - 480.0).abs() < 1.0
+    ));
+}
+
+#[test]
+fn wait_for_timeout_only_and_scoped_observe_text_and_spa_open_and_fast_crop() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct SpaDriver {
+        hydrated: AtomicBool,
+        capture_calls: AtomicUsize,
+        scoped_calls: Mutex<Vec<Pointer>>,
+    }
+    impl Driver for SpaDriver {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> { Ok(Vec::new()) }
+        fn open_url(&self, url: &str) -> Result<TargetInfo, String> {
+            Ok(TargetInfo { kind: Kind::Tab, handle: "h1".into(), title: "SPA".into(), app: url.into() })
+        }
+        fn close(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn snapshot(&self, _: &str, _: bool) -> Result<RawSnapshot, String> {
+            let els = if self.hydrated.load(Ordering::SeqCst) {
+                vec![RawElement {
+                    key: "chat-pane".into(),
+                    role: Role::Button,
+                    name: "Admin Chat".into(),
+                    value: None,
+                    flags: Flags::default(),
+                    rect: Rect { x: 600.0, y: 100.0, w: 400.0, h: 600.0 },
+                    locator: None,
+                }]
+            } else {
+                Vec::new()
+            };
+            Ok(RawSnapshot { title: "SPA".into(), location: "https://spa.test/".into(), elements: els, offscreen: 0, scale: 1.0 })
+        }
+        fn text(&self, _: &str) -> Result<String, String> {
+            if self.hydrated.load(Ordering::SeqCst) {
+                Ok("sidebar\nline A\ntarget keyword here\nline B\nfooter".into())
+            } else {
+                Ok(String::new())
+            }
+        }
+        fn text_at(&self, _: &str, at: &Pointer) -> Result<String, String> {
+            self.scoped_calls.lock().unwrap().push(at.clone());
+            Ok(format!("scoped:{at:?}"))
+        }
+        fn perform(&self, _: &str, _: &DAction) -> Result<(), String> { Ok(()) }
+        fn wait(&self, _: &str, cond: &DCond, _: Duration) -> Result<bool, String> {
+            if matches!(cond, DCond::Changed(_)) {
+                self.hydrated.store(true, Ordering::SeqCst);
+                return Ok(true);
+            }
+            Ok(true)
+        }
+        fn settle(&self, _: &str, _: Duration) {}
+        fn fingerprint(&self, _: &str) -> Result<String, String> { Ok("fp0".into()) }
+        fn capture(&self, _: &str) -> Result<Frame, String> {
+            self.capture_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Frame { width: 10, height: 10, bgra: vec![0; 400] })
+        }
+        fn capture_crop_encoded(&self, _: &str, _: Option<crate::vision::Region>, _: u32) -> Option<Result<EncodedCrop, String>> {
+            Some(Ok(EncodedCrop {
+                data_b64: "AAAA".into(),
+                byte_len: 3,
+                mime: "image/jpeg",
+                tx: 0,
+                ty: 0,
+                tw: 1712,
+                th: 1187,
+                out_w: 1280,
+                out_h: 887,
+            }))
+        }
+    }
+
+    let drv = Arc::new(SpaDriver {
+        hydrated: AtomicBool::new(false),
+        capture_calls: AtomicUsize::new(0),
+        scoped_calls: Mutex::new(Vec::new()),
+    });
+    let d2 = drv.clone();
+    let e = Engine::new(
+        Config::default(),
+        Drivers { web: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))), desktop: None, isolate: None, user: None },
+    );
+    struct NoopOut;
+    impl crate::session::Outbox for NoopOut {
+        fn send(&self, _: Value) {}
+    }
+    let sess = Session::new(e.clone(), Arc::new(NoopOut));
+
+    // 1. open_url(read=true) waits for empty SPA to hydrate instead of returning 0 elements.
+    let opened = e.tool_target(&sess, &json!({"action": "open_url", "url": "https://spa.test/", "read": true})).unwrap();
+    assert!(opened.first_text().contains("(1 elements)") && opened.first_text().contains("target keyword here"), "{}", opened.first_text());
+
+    let id = opened.first_text().split_whitespace().next().unwrap().to_string();
+
+    // 2. wait_for with only timeout_ms settles cleanly instead of returning a validation error.
+    let ws = e.tool_act(sess.id, &json!({"target_id": id, "steps": [{"op": "wait_for", "timeout_ms": 20}]})).unwrap();
+    assert!(!ws.is_error, "{}", ws.first_text());
+
+    // 3. observe(mode="text", find=...) supports x,y pixel scope, element name scope, and text filter.
+    let t_xy = e.tool_observe(sess.id, &json!({"target_id": id, "mode": "text", "find": "900,500"})).unwrap();
+    assert!(t_xy.first_text().contains("Pixel(900.0, 500.0)"), "{}", t_xy.first_text());
+    let t_el = e.tool_observe(sess.id, &json!({"target_id": id, "mode": "text", "find": "Admin Chat"})).unwrap();
+    assert!(t_el.first_text().contains("Key(\"chat-pane\")"), "{}", t_el.first_text());
+    let t_sub = e.tool_observe(sess.id, &json!({"target_id": id, "mode": "text", "find": "keyword"})).unwrap();
+    assert!(t_sub.first_text().contains("target keyword here"), "{}", t_sub.first_text());
+
+    // 4. vision(mode="crop") takes the direct encoded path without falling back to capture().
+    let crop = e.tool_vision(&json!({"target_id": id, "mode": "crop"})).unwrap();
+    assert!(!crop.is_error && crop.first_text().contains("1712x1187 -> 1280x887 (3 bytes jpeg)"), "{}", crop.first_text());
+    assert_eq!(drv.capture_calls.load(Ordering::SeqCst), 0, "fast encoded crop must bypass PNG capture()");
+    sess.close();
+}
+
+#[test]
+fn scroll_only_act_scopes_new_text_away_from_live_sidebar_chatter() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct NoisySidebarChat {
+        calls: AtomicUsize,
+    }
+    impl Driver for NoisySidebarChat {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> { Ok(Vec::new()) }
+        fn close(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn snapshot(&self, _: &str, _: bool) -> Result<RawSnapshot, String> {
+            Ok(RawSnapshot { title: "Chat".into(), location: "https://chat.test/#1".into(), elements: Vec::new(), offscreen: 0, scale: 1.0 })
+        }
+        fn text(&self, _: &str) -> Result<String, String> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 { Ok("sidebar old".into()) } else { Ok("sidebar freyas is typing...\nchat msg 2".into()) }
+        }
+        fn text_at(&self, _: &str, _: &Pointer) -> Result<String, String> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            if n == 0 { Ok("chat msg 1".into()) } else { Ok("chat msg 1\nchat msg 2".into()) }
+        }
+        fn perform(&self, _: &str, _: &DAction) -> Result<(), String> { Ok(()) }
+        fn wait(&self, _: &str, _: &DCond, _: Duration) -> Result<bool, String> { Ok(true) }
+        fn settle(&self, _: &str, _: Duration) {}
+        fn fingerprint(&self, _: &str) -> Result<String, String> { Ok("fp".into()) }
+    }
+
+    let drv = Arc::new(NoisySidebarChat { calls: AtomicUsize::new(0) });
+    let d2 = drv.clone();
+    let e = Engine::new(
+        Config::default(),
+        Drivers { web: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))), desktop: None, isolate: None, user: None },
+    );
+    let _ = e.driver(Kind::Tab).unwrap();
+    let id = e.register(TargetInfo { kind: Kind::Tab, handle: "h1".into(), title: "Chat".into(), app: "https://chat.test/#1".into() });
+    let out = e
+        .tool_act(1, &json!({"target_id": id, "steps": [{"op": "scroll", "x": 900, "y": 500, "to_y": -600}]}))
+        .unwrap();
+    let txt = out.first_text();
+    assert!(txt.contains("new text: chat msg 2"), "scoped new text should show pane update: {txt}");
+    assert!(!txt.contains("freyas is typing"), "sidebar chatter must not leak into scroll new text: {txt}");
 }

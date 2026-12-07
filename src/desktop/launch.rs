@@ -100,7 +100,7 @@ impl DesktopDriver {
         let deadline = Instant::now() + WEB_CONTENT_MAX;
         let mut samples = Vec::new();
         loop {
-            let n = self.elements_of(&handle, false).map(|v| v.len()).unwrap_or(0);
+            let n = self.elements_of(&handle, false).map(|(v, _)| v.len()).unwrap_or(0);
             samples.push((n, page()));
             if web_content_ready(&samples) || Instant::now() >= deadline {
                 crate::log!("web content of {handle}: {samples:?}");
@@ -122,7 +122,7 @@ impl DesktopDriver {
         let max_wait = if has_cross_session_conflict { Duration::from_millis(1500) } else { Duration::from_secs(4) };
         let deadline = Instant::now() + max_wait;
         loop {
-            let n = self.elements_of(&handle, false).map(|v| v.len()).unwrap_or(0);
+            let n = self.elements_of(&handle, false).map(|(v, _)| v.len()).unwrap_or(0);
             if uwp_content_ready(n) {
                 return true;
             }

@@ -90,6 +90,8 @@ pub struct WebDriver {
     mirrors: Mutex<HashSet<String>>,
     /// Preserved network & console history for tabs idle-detached by `detach_idle_sessions`.
     archived: Mutex<HashMap<String, cdp::ArchivedPage>>,
+    /// Per-target concise feedback from the last `perform` call (e.g. scroll position telemetry).
+    action_notes: Mutex<HashMap<String, String>>,
 }
 
 fn js_str(s: &str) -> String {
@@ -167,6 +169,7 @@ impl WebDriver {
             opened: Mutex::new(HashSet::new()),
             mirrors: Mutex::new(HashSet::new()),
             archived: Mutex::new(HashMap::new()),
+            action_notes: Mutex::new(HashMap::new()),
         });
         if matches!(mode, WebMode::LiveBridge) && cfg.bridge_detach_secs > 0 {
             let weak = Arc::downgrade(&d);
@@ -285,6 +288,7 @@ impl WebDriver {
     /// whenever connected, falling back to Chrome's built-in `DevToolsActivePort` CDP.
     pub fn user_or_bridge(cfg: Config) -> Result<Arc<dyn Driver>, String> {
         let allow_bridge = cfg.user_chrome_dir.is_none();
+        let bridge_installed = allow_bridge && crate::config::data_dir_path().join("native-host.json").exists();
         if allow_bridge && bridge::connected() {
             let initial_bridge = if bridge::supports_cdp() { WebDriver::user_bridge(cfg.clone()).ok() } else { None };
             return Ok(Arc::new(UserBrowserDriver::new(cfg, initial_bridge, None)));
@@ -293,14 +297,23 @@ impl WebDriver {
             match WebDriver::user(cfg.clone()) {
                 Ok(d) => return Ok(Arc::new(UserBrowserDriver::new(cfg, None, Some(d)))),
                 Err(_) if allow_bridge && bridge::connected() => {
-                    return Ok(Arc::new(UserBrowserDriver::new(cfg, None, None)));
+                    let initial_bridge = if bridge::supports_cdp() { WebDriver::user_bridge(cfg.clone()).ok() } else { None };
+                    return Ok(Arc::new(UserBrowserDriver::new(cfg, initial_bridge, None)));
                 }
                 Err(e) => {
+                    if bridge_installed && crate::workers::without_slot(|| bridge::wait_connected(Duration::from_millis(2500))) {
+                        let initial_bridge = if bridge::supports_cdp() { WebDriver::user_bridge(cfg.clone()).ok() } else { None };
+                        return Ok(Arc::new(UserBrowserDriver::new(cfg, initial_bridge, None)));
+                    }
                     return Err(format!(
                         "{e}. For zero Allow dialogs forever, install the MV3 bridge: `cua-mcp extension install`"
                     ));
                 }
             }
+        }
+        if bridge_installed && crate::workers::without_slot(|| bridge::wait_connected(Duration::from_millis(2500))) {
+            let initial_bridge = if bridge::supports_cdp() { WebDriver::user_bridge(cfg.clone()).ok() } else { None };
+            return Ok(Arc::new(UserBrowserDriver::new(cfg, initial_bridge, None)));
         }
         Err(format!(
             "your browser is not connected: run `cua-mcp extension install` and load %LOCALAPPDATA%\\cua-mcp\\extension in chrome://extensions (0 Allow dialogs forever), or {}",
@@ -978,6 +991,7 @@ impl Driver for WebDriver {
         let _tg = tlock.lock().unwrap_or_else(|e| e.into_inner());
         let Some(sid) = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(handle) else { return };
         self.last_use.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
+        self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
         let cdp = self.browser.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.cdp.clone());
         if let Some(cdp) = cdp.filter(|c| c.page(&sid).is_some()) {
             let _ = cdp.call(None, "Target.detachFromTarget", json!({"sessionId": sid}), T_CALL);
@@ -1013,8 +1027,16 @@ impl Driver for WebDriver {
         WebDriver::text(self, handle)
     }
 
+    fn text_at(&self, handle: &str, at: &Pointer) -> Result<String, String> {
+        WebDriver::text_at(self, handle, at)
+    }
+
     fn perform(&self, handle: &str, action: &DAction) -> Result<(), String> {
         WebDriver::perform(self, handle, action)
+    }
+
+    fn take_action_note(&self, handle: &str) -> Option<String> {
+        self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle)
     }
 
     fn wait(&self, handle: &str, cond: &DCond, timeout: Duration) -> Result<bool, String> {
@@ -1035,6 +1057,15 @@ impl Driver for WebDriver {
 
     fn capture_region(&self, handle: &str, region: crate::vision::Region) -> Result<(Frame, u32, u32), String> {
         WebDriver::capture_region(self, handle, region)
+    }
+
+    fn capture_crop_encoded(
+        &self,
+        handle: &str,
+        region: Option<crate::vision::Region>,
+        max_side: u32,
+    ) -> Option<Result<crate::engine::EncodedCrop, String>> {
+        Some(WebDriver::capture_crop_encoded(self, handle, region, max_side))
     }
 
     fn locator(&self, handle: &str, key: &str) -> Option<String> {
@@ -1507,6 +1538,7 @@ impl UserBrowserDriver {
 
     fn preferred(&self) -> Result<Arc<dyn Driver>, String> {
         let allow_bridge = self.cfg.user_chrome_dir.is_none();
+        let bridge_installed = allow_bridge && crate::config::data_dir_path().join("native-host.json").exists();
         if allow_bridge && bridge::connected() {
             if bridge::supports_cdp() {
                 return Ok(self.bridge_cdp_driver()? as Arc<dyn Driver>);
@@ -1517,7 +1549,24 @@ impl UserBrowserDriver {
             return Ok(d as Arc<dyn Driver>);
         }
         if chrome::user_endpoint(&self.cfg).is_ok() {
-            return Ok(self.connect_cdp()? as Arc<dyn Driver>);
+            match self.connect_cdp() {
+                Ok(d) => return Ok(d as Arc<dyn Driver>),
+                Err(e) => {
+                    if bridge_installed && crate::workers::without_slot(|| bridge::wait_connected(Duration::from_millis(2500))) {
+                        if bridge::supports_cdp() {
+                            return Ok(self.bridge_cdp_driver()? as Arc<dyn Driver>);
+                        }
+                        return Ok(Arc::new(bridge::BridgeDriver::global()));
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if bridge_installed && crate::workers::without_slot(|| bridge::wait_connected(Duration::from_millis(2500))) {
+            if bridge::supports_cdp() {
+                return Ok(self.bridge_cdp_driver()? as Arc<dyn Driver>);
+            }
+            return Ok(Arc::new(bridge::BridgeDriver::global()));
         }
         Err(format!(
             "your browser is not connected: run `cua-mcp extension install` and load %LOCALAPPDATA%\\cua-mcp\\extension in chrome://extensions (0 Allow dialogs forever), or {}",
@@ -1563,8 +1612,14 @@ impl Driver for UserBrowserDriver {
     fn text(&self, handle: &str) -> Result<String, String> {
         self.for_handle(handle)?.text(handle)
     }
+    fn text_at(&self, handle: &str, at: &Pointer) -> Result<String, String> {
+        self.for_handle(handle)?.text_at(handle, at)
+    }
     fn perform(&self, handle: &str, action: &DAction) -> Result<(), String> {
         self.for_handle(handle)?.perform(handle, action)
+    }
+    fn take_action_note(&self, handle: &str) -> Option<String> {
+        self.for_handle(handle).ok()?.take_action_note(handle)
     }
     fn wait(&self, handle: &str, cond: &DCond, timeout: Duration) -> Result<bool, String> {
         self.for_handle(handle)?.wait(handle, cond, timeout)
@@ -1582,6 +1637,14 @@ impl Driver for UserBrowserDriver {
     }
     fn capture_region(&self, handle: &str, region: crate::vision::Region) -> Result<(Frame, u32, u32), String> {
         self.for_handle(handle)?.capture_region(handle, region)
+    }
+    fn capture_crop_encoded(
+        &self,
+        handle: &str,
+        region: Option<crate::vision::Region>,
+        max_side: u32,
+    ) -> Option<Result<crate::engine::EncodedCrop, String>> {
+        self.for_handle(handle).ok()?.capture_crop_encoded(handle, region, max_side)
     }
     fn net_list(&self, handle: &str, filter: Option<&str>) -> Result<String, String> {
         self.for_handle(handle)?.net_list(handle, filter)

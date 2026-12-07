@@ -11,8 +11,8 @@ use super::auth::elicit_unlocked;
 use super::menu_chain::{self, MenuChains, Poll};
 use super::{
     AuthScope, BatchItem, Content, DAction, DCond, DEFAULT_EXPECT_MS, DEFAULT_WAIT_MS, Driver, Engine, InputKind, Kind, NAME_WAIT_MS,
-    NEW_TEXT_MAX, Pointer, READ_STEP_MAX, SETTLE_MS, TRANSITION_MS, TargetInfo, ToolOutput, app_wait, arg_str, compact_read_text, lock_or_recover,
-    names,
+    NEW_TEXT_MAX, Pointer, READ_STEP_MAX, SETTLE_MS, TRANSITION_MS, TargetInfo, ToolOutput, app_wait, arg_str, compact_read_text,
+    dedup_consecutive_read, lock_or_recover, names,
 };
 use crate::config::Isolate;
 use crate::model::{self, Delta, Snapshot};
@@ -29,13 +29,13 @@ pub(crate) fn batchable(kind: Kind, step: &Step, recording: bool) -> bool {
         && step.to_name_ref().is_none()
         && match &step.action {
             Action::Click { .. }
-            | Action::Hover { .. }
             | Action::Drag { .. }
             | Action::MouseDown { .. }
             | Action::MouseUp { .. }
             | Action::Wheel { .. }
             | Action::ScrollTo { .. }
             | Action::Key { .. } => true,
+            Action::Hover { .. } => step.timeout_ms.is_none(),
             Action::Type { mode: TypeMode::Insert | TypeMode::Keys, clear, .. } => !clear,
             _ => false,
         }
@@ -43,20 +43,44 @@ pub(crate) fn batchable(kind: Kind, step: &Step, recording: bool) -> bool {
 
 /// A step needs no settle when the next one follows on causally (field to field, or after a
 /// hover, scroll or key that changes nothing the next step depends on).
+/// Hotkeys that commonly open a modal popup, search box, or dropdown (F3, Shift+A, Ctrl+Shift+P,
+/// Ctrl+F, Enter, Escape) must settle before the next step in a batch runs so typing doesn't race.
+fn is_opening_key(chords: &[Chord]) -> bool {
+    chords.iter().any(|c| {
+        !c.mods.is_empty()
+            || (c.key.starts_with('F') && c.key.len() >= 2 && c.key[1..].chars().all(|d| d.is_ascii_digit()))
+            || matches!(c.key.as_str(), "Enter" | "Escape" | "ContextMenu")
+    })
+}
+
 fn settle_skippable(step: &Step, next: Option<&Step>) -> bool {
     next.is_some_and(|nxt| {
         step.expect.is_none()
-            && matches!(
-                (&step.action, &nxt.action),
-                (Action::Type { submit: None, .. }, Action::Type { .. })
-                    | (Action::Key { .. } | Action::Hover { .. } | Action::ScrollTo { .. } | Action::Wheel { .. }, _)
-            )
+            && match (&step.action, &nxt.action) {
+                (Action::Type { submit: None, .. }, Action::Type { .. }) => true,
+                (Action::Hover { .. }, _) => true,
+                (Action::KeyDown { .. } | Action::KeyUp { .. } | Action::MouseDown { .. } | Action::MouseUp { .. }, _) => true,
+                (
+                    Action::Drag { .. },
+                    Action::KeyUp { .. } | Action::MouseUp { .. } | Action::Drag { .. } | Action::WaitFor { .. },
+                ) => true,
+                (Action::Key { chords }, _) => !is_opening_key(chords),
+                (Action::ScrollTo { .. } | Action::Wheel { .. }, _) if !matches!(&nxt.action, Action::Read { .. }) => true,
+                _ => false,
+            }
     })
 }
 
 /// How long a step settles after acting, unless the next one needs no settle.
 fn step_settle(step: &Step, skip: bool) -> Option<Duration> {
-    (!skip).then(|| Duration::from_millis(step.timeout_ms.unwrap_or(SETTLE_MS).min(SETTLE_MS * 4)))
+    if skip {
+        return None;
+    }
+    let default_ms = match &step.action {
+        Action::Key { chords } if is_opening_key(chords) => 2_200,
+        _ => SETTLE_MS,
+    };
+    Some(Duration::from_millis(step.timeout_ms.unwrap_or(default_ms).min(SETTLE_MS * 4)))
 }
 
 /// Steps an agent batch ran: steps `from..from + done` are done; `failed` is the error of step
@@ -117,7 +141,8 @@ pub(super) fn named(snap: &Snapshot, name: &str) -> Result<Option<u32>, String> 
 }
 
 /// The one element of the candidates for `name`: None when there are none, the only semantic
-/// control among several, else an error listing them.
+/// control among several, the unique `Input` when a Win32 ComboBox + its child Edit share a label
+/// (e.g. `#32770` File Open/Save `"Имя файла:"` / `"File name:"`), else an error listing them.
 pub(super) fn one_named(name: &str, v: Vec<&model::Element>) -> Result<Option<u32>, String> {
     match v.as_slice() {
         [one] => Ok(Some(one.id)),
@@ -126,6 +151,12 @@ pub(super) fn one_named(name: &str, v: Vec<&model::Element>) -> Result<Option<u3
             let semantic: Vec<&model::Element> = many.iter().copied().filter(|e| e.role != model::Role::Click).collect();
             if semantic.len() == 1 {
                 return Ok(Some(semantic[0].id));
+            }
+            if semantic.len() == 2
+                && semantic.iter().any(|e| e.role == model::Role::Combo)
+                && let Some(inp) = semantic.iter().find(|e| e.role == model::Role::Input)
+            {
+                return Ok(Some(inp.id));
             }
             Err(format!(
                 "name \"{name}\" matches {} elements: {}; use an id",
@@ -401,8 +432,10 @@ impl Engine {
         let mut locks = StepLocks::new(&lock, &child_lane, info.kind == Kind::Session(Isolate::Child));
         self.lease(session, id)?;
         let (now_rev, now) = self.snap(id, &info, d.as_ref(), false)?;
+        let mut batch_ctx = BatchCtx::from_snapshot(&now);
         if let Some(r) = rev.filter(|r| *r != now_rev) {
-            self.check_stale(id, r, now_rev, &now, steps)?;
+            let stale_fallbacks = self.check_stale(id, r, now_rev, &now, steps)?;
+            batch_ctx.stale_fallbacks = stale_fallbacks;
         }
         let mut done = 0usize;
         let mut failed: Option<String> = None;
@@ -418,8 +451,56 @@ impl Engine {
             d.assign_tab_group(&info.handle, &Self::session_group(session), false);
         }
         // Pages report what text appeared (a confirmation, an error) along with the element changes.
+        // When an act batch only scrolls one container, scope `new text` to that container so live
+        // sidebar chatter (typing indicators, unread counts) does not pollute the scroll response.
         let web = matches!(info.kind, Kind::Tab | Kind::User | Kind::AppCdp);
-        let text_before = if web { d.text(&info.handle).ok() } else { None };
+        let has_reads = steps.iter().any(|s| matches!(s.action, Action::Read { .. }));
+        let scroll_scope_ptr: Option<Pointer> = if web && !has_reads {
+            let mut anchor: Option<Pointer> = None;
+            let mut ok = false;
+            for st in steps {
+                match &st.action {
+                    Action::WaitFor { .. } | Action::WaitSettle { .. } | Action::Assert { .. } => {}
+                    Action::Wheel { at: Some(p), .. } => {
+                        if let Ok(resolved) = self.resolve_point_with_fallback(id, p, &batch_ctx) {
+                            match &anchor {
+                                None => {
+                                    anchor = Some(resolved);
+                                    ok = true;
+                                }
+                                Some(prev) if *prev == resolved => {}
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok { anchor } else { None }
+        } else {
+            None
+        };
+        let text_before = if web && !has_reads {
+            match scroll_scope_ptr.as_ref() {
+                Some(p) => d.text_at(&info.handle, p).ok(),
+                None => d.text(&info.handle).ok(),
+            }
+        } else {
+            None
+        };
+        let desktop = matches!(info.kind, Kind::Window | Kind::Session(_));
+        let pixel_first = desktop && crate::profile::is_pixel_only_tree(&now.elements);
+        let mut frame_before = if pixel_first && !has_reads { d.capture(&info.handle).ok() } else { None };
+        let mut step_frame = frame_before.clone();
         // Batches may start again from `batch_from` (not at the step a batch stopped at).
         let mut batch_from = 0usize;
         // A batch's failure, handed to the step it stopped at as that step's first attempt.
@@ -442,23 +523,67 @@ impl Engine {
                     continue;
                 }
             }
+            // On pixel-first (OpenGL/GPU) windows, compute connected-component diff before pull-based
+            // named steps and before standalone Type steps (so popup OCR scopes cleanly and dropped
+            // typing inside a multi-step batch can still be detected and auto-escalated).
+            let step_is_type = matches!(
+                step.action,
+                Action::Type { into: None, mode: TypeMode::Insert | TypeMode::Keys, .. }
+            );
+            let pre_type_frame = if pixel_first && step_is_type { d.capture(&info.handle).ok() } else { None };
+            if pixel_first
+                && i > 0
+                && (step.name_ref().is_some() || step.to_name_ref().is_some())
+                && let (Some(prev), Ok(cur)) = (step_frame.as_ref(), d.capture(&info.handle))
+            {
+                let d_mid = crate::vision::diff::compute(prev, &cur);
+                if let Some(p) = d_mid.primary_popup(cur.width, cur.height) {
+                    self.profiles.set_last_dirty(id, p.padded(&cur, 10));
+                }
+                step_frame = Some(cur);
+            }
             // Skip blind quiet settle only on causally-safe mid-batch transitions (form field -> form field,
             // or non-mutating hover/scroll/key); keep adaptive settle before clicks/selects after search/sort.
             let skip_settle = settle_skippable(step, steps.get(i + 1));
             let (poll, leads_on) = (menus.poll(i), menus.leads_on(i));
-            let mut attempt = |cur_info: &TargetInfo, cur_d: &dyn Driver, locks: &mut StepLocks<'_, '_>| {
+            let mut attempt = |cur_info: &TargetInfo, cur_d: &dyn Driver, locks: &mut StepLocks<'_, '_>, ctx: &mut BatchCtx| {
+                let mut ocr_note: Option<String> = None;
+                let allow_ocr = matches!(cur_info.kind, Kind::Window | Kind::Session(_))
+                    && matches!(
+                        step.action,
+                        Action::Click { .. }
+                            | Action::Hover { .. }
+                            | Action::Drag { .. }
+                            | Action::MouseDown { .. }
+                            | Action::MouseUp { .. }
+                            | Action::Wheel { .. }
+                            | Action::Read { .. }
+                    );
                 let resolved = match step.name_ref() {
-                    Some(name) => self.resolve_name(id, cur_info, cur_d, name, step.select_option(), NameWait::of(step, poll)).map(|e| {
-                        // The item found shows whether the click before it opened a menu (a split button may not).
-                        if let Some(snap) = self.latest(id) {
-                            menus.found(i, e, &snap);
-                        }
-                        step.with_id(e)
-                    }),
+                    Some(name) => self
+                        .resolve_name_or_ocr(id, cur_info, cur_d, name, step.select_option(), NameWait::of(step, poll), allow_ocr)
+                        .map(|r| match r {
+                            ResolvedName::Id(e) => {
+                                // The item found shows whether the click before it opened a menu (a split button may not).
+                                if let Some(snap) = self.latest(id) {
+                                    menus.found(i, e, &snap);
+                                }
+                                step.with_id(e)
+                            }
+                            ResolvedName::Pixel(x, y, matched) => {
+                                ocr_note = Some(format!("ocr \"{matched}\" -> {:.0},{:.0}", x, y));
+                                step.with_pixel(x, y)
+                            }
+                        }),
                     None => Ok(step.clone()),
                 }
                 .and_then(|s| match s.to_name_ref() {
-                    Some(name) => self.resolve_name(id, cur_info, cur_d, name, None, NameWait::of(&s, poll)).map(|e| s.with_to_id(e)),
+                    Some(name) => self
+                        .resolve_name_or_ocr(id, cur_info, cur_d, name, None, NameWait::of(&s, poll), allow_ocr)
+                        .map(|r| match r {
+                            ResolvedName::Id(e) => s.with_to_id(e),
+                            ResolvedName::Pixel(x, y, _) => s.with_to_pixel(x, y),
+                        }),
                     None => Ok(s),
                 });
                 resolved.and_then(|s| {
@@ -480,13 +605,22 @@ impl Engine {
                         skip_settle || opening.is_some(),
                         recording,
                         &mut held_keys,
+                        ctx,
                     )
-                    .map(|res| (res, s, locs, opening))
+                    .map(|mut res| {
+                        if let Some(on) = ocr_note {
+                            res.note = Some(match res.note {
+                                Some(prev) => format!("{on}; {prev}"),
+                                None => on,
+                            });
+                        }
+                        (res, s, locs, opening)
+                    })
                 })
             };
             let mut outcome = match carried.take() {
                 Some(e) => Err(e),
-                None => attempt(&info, d.as_ref(), &mut locks),
+                None => attempt(&info, d.as_ref(), &mut locks, &mut batch_ctx),
             };
             // Auto-promote a freshly launched hidden-desktop target (0 prior mutations) to child
             // session if the very first mutating action needs real keyboard/pointer/clipboard.
@@ -503,20 +637,23 @@ impl Engine {
                 }
                 let _ = self.snap(id, &info, d.as_ref(), false);
                 notes.push(format!("auto-promoted {id} to child session for real input"));
-                outcome = attempt(&info, d.as_ref(), &mut locks);
+                outcome = attempt(&info, d.as_ref(), &mut locks, &mut batch_ctx);
             }
             // The page rendered the element again between finding it and acting (nothing was done):
             // a fresh look finds it again, by name, or for an id as the same role and name.
             if matches!(&outcome, Err(e) if !e.starts_with(AFTER_PERFORM_PREFIX) && e.contains("element is gone"))
                 && self.snap(id, &info, d.as_ref(), false).is_ok()
             {
-                outcome = attempt(&info, d.as_ref(), &mut locks);
+                outcome = attempt(&info, d.as_ref(), &mut locks, &mut batch_ctx);
             }
             match outcome {
                 Ok((res, step, locs, opening)) => {
                     done += 1;
                     menus.ran(i, opening);
-                    if !matches!(step.action, Action::WaitFor { .. } | Action::Assert { .. } | Action::Read { .. }) {
+                    if !matches!(
+                        step.action,
+                        Action::WaitFor { .. } | Action::WaitSettle { .. } | Action::Assert { .. } | Action::Read { .. }
+                    ) {
                         self.reg.lock().unwrap().mutated.insert(id.to_string());
                     }
                     if res.captcha_action {
@@ -525,8 +662,41 @@ impl Engine {
                     if let Some(c) = res.captured {
                         captured.push(c);
                     }
+                    let already_pasted = res.note.as_deref().is_some_and(|n| n.contains("learned clipboard paste"));
                     if let Some(n) = res.note {
                         notes.push(format!("step {}: {n}", i + 1));
+                    }
+                    // Mid-batch verified text escalation: if `op:"type"` on a pixel-first child window
+                    // produced zero visual change (e.g. non-layout Cyrillic/English chars dropped by
+                    // GHOST/SDL), auto-escalate that step to isolated clipboard paste and remember it.
+                    if pixel_first
+                        && !already_pasted
+                        && info.kind == Kind::Session(Isolate::Child)
+                        && let Some(ref pre_t) = pre_type_frame
+                        && let Action::Type { into: None, text: typed_text, mode: TypeMode::Insert | TypeMode::Keys, submit, .. } = &step.action
+                        && !typed_text.trim().is_empty()
+                        && let Ok(post_t) = d.capture(&info.handle)
+                        && crate::vision::diff::compute(pre_t, &post_t).dirty_rect.is_none()
+                    {
+                        let saved_clip = d.clipboard_get().ok();
+                        if d.clipboard_set(typed_text).is_ok()
+                            && let Ok(paste_chord) = Chord::parse("Ctrl+v")
+                            && d.perform(&info.handle, &DAction::Key { chord: paste_chord }).is_ok()
+                        {
+                            if let Some(sub) = submit {
+                                let _ = d.perform(&info.handle, &DAction::Key { chord: sub.clone() });
+                            }
+                            app_wait(|| std::thread::sleep(Duration::from_millis(80)));
+                            if let Some(old) = saved_clip {
+                                let _ = d.clipboard_set(&old);
+                            }
+                            if let Ok(after_paste) = d.capture(&info.handle)
+                                && crate::vision::diff::compute(pre_t, &after_paste).dirty_rect.is_some()
+                            {
+                                self.profiles.set_text_transport(&info.app, crate::profile::TextTransport::Paste);
+                                notes.push(format!("step {}: auto-escalated type -> clipboard paste", i + 1));
+                            }
+                        }
                     }
                     if recording && !res.sensitive_input {
                         self.skills.record_step(session, id, &info, &step, &|e| locs.get(&e).cloned());
@@ -558,16 +728,20 @@ impl Engine {
         if failed.is_none() && steps.last().is_some_and(|s| s.expect.is_some() || matches!(s.action, Action::WaitFor { .. })) {
             app_wait(|| d.settle(&info.handle, Duration::from_millis(SETTLE_MS)));
         }
+        let mut post_snap: Option<(u64, Arc<Snapshot>)> = None;
         if failed.is_none() {
             if web && had_captcha_action {
                 app_wait(|| d.settle_captcha(&info.handle, Duration::from_millis(3500)));
             }
-            self.await_transition(id, &info, d.as_ref(), &now);
+            post_snap = self.await_transition(id, &info, d.as_ref(), &now);
             if web && d.has_file_chooser(&info.handle) {
                 notes.push("note: file chooser opened (intercepted, no OS dialog) — send op=\"type\" without id/name with the absolute local file path to upload".into());
             }
         }
-        let (rev2, snap2) = self.snap(id, &info, d.as_ref(), false)?;
+        let (rev2, snap2) = match post_snap {
+            Some(s) => s,
+            None => self.snap(id, &info, d.as_ref(), false)?,
+        };
         if failed.is_none() && steps.len() == 1 {
             let step = &steps[0];
             let elem_name = step
@@ -590,7 +764,63 @@ impl Engine {
         for n in &notes {
             let _ = writeln!(text, "{n}");
         }
-        let has_reads = steps.iter().any(|s| matches!(s.action, Action::Read { .. }));
+        // On pixel-first (OpenGL/GPU) windows, compute connected-component pixel diff and run
+        // scoped OCR strictly inside dense localized clusters (never across hollow multi-panel spans).
+        let mut pixel_summary: Option<String> = None;
+        if failed.is_none()
+            && pixel_first
+            && crate::profile::is_pixel_only_tree(&snap2.elements)
+            && !has_reads
+            && let Some(ref before_img) = frame_before
+            && let Ok(after_img) = d.capture(&info.handle)
+        {
+            let mut diff = crate::vision::diff::compute(before_img, &after_img);
+            // If a wide or multi-cluster change occurred, sample one quiet 55ms frame to detect
+            // continuous 60-FPS ambient motion (animated viewports, playheads, video playback) and
+            // subtract those tiles so static UI popups/menus still isolate cleanly.
+            if (diff.clusters.len() >= 2 || diff.changed_pct > 3.0)
+                && !crate::workers::is_cancelled()
+            {
+                app_wait(|| std::thread::sleep(Duration::from_millis(55)));
+                if let Ok(after2) = d.capture(&info.handle)
+                    && let Some(ambient) = crate::vision::diff::ambient_motion_tiles(&after_img, &after2)
+                {
+                    let filtered = crate::vision::diff::compute_filtered(before_img, &after_img, Some(&ambient));
+                    if !filtered.clusters.is_empty() {
+                        diff = filtered;
+                    }
+                }
+            }
+            if let Some(popup) = diff.primary_popup(after_img.width, after_img.height) {
+                self.profiles.set_last_dirty(id, popup.padded(&after_img, 10));
+            } else if diff.dirty_rect.is_some() {
+                self.profiles.set_last_dirty(id, None);
+            }
+            let mut cluster_texts = Vec::new();
+            let mut budget = NEW_TEXT_MAX;
+            for c in diff.clusters.iter().take(2) {
+                if !c.is_ocr_worthy(after_img.width, after_img.height) || budget < 40 {
+                    continue;
+                }
+                if let Some(pad) = c.padded(&after_img, 8)
+                    && let Ok(lines) = crate::vision::ocr_cached(id, &after_img, pad, &info.title)
+                {
+                    let mut seen = HashSet::new();
+                    let joined: Vec<String> = lines
+                        .into_iter()
+                        .map(|l| l.text.trim().to_string())
+                        .filter(|t| !t.is_empty() && seen.insert(t.clone()))
+                        .collect();
+                    if !joined.is_empty() {
+                        let clipped = model::clip(&joined.join(" | "), budget);
+                        budget = budget.saturating_sub(clipped.chars().count() + 16);
+                        cluster_texts.push((c.region, c.zone, clipped));
+                    }
+                }
+            }
+            pixel_summary = Some(crate::vision::diff::format_summary(&diff, &after_img, &cluster_texts));
+            let _ = frame_before.take();
+        }
         if has_reads && failed.is_none() {
             self.baselines.lock().unwrap().insert((session, id.to_string()), rev2);
             let _ = writeln!(
@@ -600,9 +830,26 @@ impl Engine {
                 model::clip(&snap2.location, 100),
                 snap2.elements.len()
             );
+        } else if let Some(ps) = pixel_summary {
+            self.baselines.lock().unwrap().insert((session, id.to_string()), rev2);
+            let _ = writeln!(
+                text,
+                "{id} rev {rev2} \"{}\" {}",
+                model::clip(&snap2.title, 80).replace('"', "'"),
+                model::clip(&snap2.location, 100),
+            );
+            let _ = writeln!(text, "{ps}");
         } else {
             text.push_str(&self.render_for(session, id, rev2, &snap2, false));
-            if let (Some(b), Ok(a)) = (text_before, if web { d.text(&info.handle) } else { Err(String::new()) })
+            let text_after = if web {
+                match scroll_scope_ptr.as_ref() {
+                    Some(p) => d.text_at(&info.handle, p),
+                    None => d.text(&info.handle),
+                }
+            } else {
+                Err(String::new())
+            };
+            if let (Some(b), Ok(a)) = (text_before, text_after)
                 && let Some(t) = new_text(&b, &a, &snap2)
             {
                 let _ = writeln!(text, "new text: {t}");
@@ -653,8 +900,12 @@ impl Engine {
         let mut items = Vec::new();
         // How many items are queued once each step's actions are in.
         let mut ends = Vec::new();
+        let paste_mode = self.profiles.text_transport(&info.app) == crate::profile::TextTransport::Paste;
+        let pixel_first = self.latest(id).is_some_and(|s| crate::profile::is_pixel_only_tree(&s.elements));
         for (j, step) in steps.iter().enumerate().skip(i) {
-            if !batchable(info.kind, step, recording) || menus.leads_on(j) {
+            let needs_verified_type = (paste_mode || pixel_first)
+                && matches!(step.action, Action::Type { into: None, mode: TypeMode::Insert | TypeMode::Keys, .. });
+            if !batchable(info.kind, step, recording) || menus.leads_on(j) || needs_verified_type {
                 break;
             }
             // An unknown id ends the batch; one by one, that step reports it.
@@ -698,13 +949,15 @@ impl Engine {
                 vec![DAction::Click { at: self.resolve_point(id, at)?, button: *button, count: *count, mods: *mods }]
             }
             Action::Hover { at } => vec![DAction::Hover { at: self.resolve_point(id, at)? }],
-            Action::Drag { from, to, button, mods, duration_ms } => vec![DAction::Drag {
+            Action::Drag { from, to, button, mods, duration_ms, relative, path } => vec![DAction::Drag {
                 from: self.resolve_point(id, from)?,
                 to: self.resolve_point(id, to)?,
                 button: *button,
                 mods: *mods,
                 duration_ms: *duration_ms,
                 human: false,
+                relative: *relative,
+                path: path.clone(),
             }],
             Action::MouseDown { at, button, mods } => vec![DAction::MouseDown { at: self.resolve_point(id, at)?, button: *button, mods: *mods }],
             Action::MouseUp { at, button, mods } => vec![DAction::MouseUp { at: self.resolve_point(id, at)?, button: *button, mods: *mods }],
@@ -715,9 +968,9 @@ impl Engine {
                 mods: *mods,
             }],
             Action::ScrollTo { at } => vec![DAction::ScrollTo { key: self.resolve_ref(id, at)? }],
-            Action::Type { into, text, mode, submit, .. } => {
+            Action::Type { into, text, mode, clear, submit } => {
                 let into = into.as_ref().map(|r| self.resolve_ref(id, r)).transpose()?;
-                let typed = DAction::Type { into, text: text.clone(), keystrokes: matches!(mode, TypeMode::Keys) };
+                let typed = DAction::Type { into, text: text.clone(), keystrokes: matches!(mode, TypeMode::Keys), clear: *clear };
                 std::iter::once(typed).chain(submit.iter().map(|c| DAction::Key { chord: c.clone() })).collect()
             }
             Action::Key { chords } if !chords.is_empty() => chords.iter().map(|c| DAction::Key { chord: c.clone() }).collect(),
@@ -728,25 +981,45 @@ impl Engine {
         Ok(actions.into_iter().enumerate().map(|(k, action)| BatchItem { action, settle_ms: settle_ms.filter(|_| k == last) }).collect())
     }
 
-    /// After a click that emptied the page, wait (bounded) for the next view instead of returning
-    /// the "Loading…" state.
-    fn await_transition(&self, id: &str, info: &TargetInfo, d: &dyn Driver, before: &Snapshot) {
-        let Ok((_, after)) = self.snap(id, info, d, false) else { return };
-        if !looks_like_transition(before, &after) {
-            return;
+    /// After a click that emptied the page or navigated a master-detail view (URL/hash changed
+    /// before the new pane rendered), wait (bounded) for the next view instead of returning mid-load.
+    /// Returns the snapshot taken here when no wait was needed, avoiding a duplicate post-act snap.
+    fn await_transition(&self, id: &str, info: &TargetInfo, d: &dyn Driver, before: &Snapshot) -> Option<(u64, Arc<Snapshot>)> {
+        let (rev, after) = self.snap(id, info, d, false).ok()?;
+        let empty_transition = looks_like_transition(before, &after);
+        let nav_pending = !empty_transition
+            && before.location != after.location
+            && {
+                let old: HashSet<u32> = before.elements.iter().map(|e| e.id).collect();
+                after.elements.iter().all(|e| old.contains(&e.id))
+            };
+        if !empty_transition && !nav_pending {
+            return Some((rev, after));
         }
-        let Ok(fp) = d.fingerprint(&info.handle) else { return };
-        if app_wait(|| d.wait(&info.handle, &DCond::Changed(fp), Duration::from_millis(TRANSITION_MS))).unwrap_or(false) {
-            app_wait(|| d.settle(&info.handle, Duration::from_millis(SETTLE_MS)));
+        let Ok(fp) = d.fingerprint(&info.handle) else { return None };
+        let wait_ms = if empty_transition {
+            TRANSITION_MS
+        } else if after.elements.is_empty() {
+            2_500
+        } else {
+            700
+        };
+        if app_wait(|| d.wait(&info.handle, &DCond::Changed(fp), Duration::from_millis(wait_ms))).unwrap_or(false) {
+            app_wait(|| d.settle(&info.handle, Duration::from_millis(if empty_transition { SETTLE_MS } else { 500 })));
+            None
+        } else {
+            Some((rev, after))
         }
     }
 
-    fn check_stale(&self, id: &str, rev: u64, now_rev: u64, now: &Snapshot, steps: &[Step]) -> Result<(), String> {
+    fn check_stale(&self, id: &str, rev: u64, now_rev: u64, now: &Snapshot, steps: &[Step]) -> Result<HashMap<u32, (f64, f64)>, String> {
         let old = self
             .view_get(id, rev)
             .ok_or_else(|| format!("rev {rev} of {id} is too old; observe again"))?;
         let same_url = old.location == now.location;
+        let mut stale_fallbacks = HashMap::new();
         for s in steps {
+            let allow_coord_fallback = same_url && matches!(s.action, Action::Wheel { .. } | Action::Read { .. });
             for eid in s.ids() {
                 let same = match (old.get(eid), now.get(eid)) {
                     (Some(o), Some(n)) => {
@@ -768,6 +1041,16 @@ impl Engine {
                     _ => false,
                 };
                 if !same {
+                    // For wheel/read on a live feed or chat on the same URL, a stale item id still
+                    // sits inside the same scroll container: fall back to its old center coords.
+                    if allow_coord_fallback && let Some(o) = old.get(eid) {
+                        let (ocx, ocy) = o.rect.center();
+                        stale_fallbacks.insert(eid, (ocx, ocy));
+                        crate::log!(
+                            "stale-fallback {id} [{eid}] rev {rev}->{now_rev} -> pixel ({ocx:.0},{ocy:.0})"
+                        );
+                        continue;
+                    }
                     crate::log!("stale-reject {id} [{eid}] rev {rev}->{now_rev} same_url={same_url}");
                     let d = model::diff(&old, now);
                     return Err(stale_msg(id, rev, now_rev, eid, &d, now));
@@ -777,7 +1060,163 @@ impl Engine {
                 return Err(format!("layout of {id} changed since rev {rev}; take vision or observe again before clicking pixels"));
             }
         }
-        Ok(())
+        Ok(stale_fallbacks)
+    }
+
+    /// Resolve a step's `name` via DOM/UIA first, falling back to pull-based local word-level OCR
+    /// grounding on desktop/isolated windows when UIA has 0 elements (OpenGL/GPU) or misses a
+    /// custom-drawn label (hybrid panels).
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_name_or_ocr(
+        &self,
+        id: &str,
+        info: &TargetInfo,
+        d: &dyn Driver,
+        name: &str,
+        option: Option<&str>,
+        wait: NameWait,
+        allow_ocr_pixel: bool,
+    ) -> Result<ResolvedName, String> {
+        if !allow_ocr_pixel {
+            return self.resolve_name(id, info, d, name, option, wait).map(ResolvedName::Id);
+        }
+        let start = Instant::now();
+        let (deadline, choice_from) = (start + wait.timeout, start + wait.timeout.min(CHOICE_GRACE));
+        let mut last_snap: Option<Arc<Snapshot>> = None;
+        loop {
+            if crate::workers::is_cancelled() {
+                return Err("request cancelled".into());
+            }
+            let skip_uia = self.profiles.is_pixel_first(&info.app);
+            if !skip_uia {
+                let (_, snap) = self.snap(id, info, d, false)?;
+                if let Some(found) = named(&snap, name)? {
+                    return Ok(ResolvedName::Id(found));
+                }
+                let now = Instant::now();
+                if let Some(opt) = option.filter(|_| now >= choice_from)
+                    && let Some(found) = names::choice_named(&snap, opt).map_err(|e| format!("no visible element named \"{name}\", and the option {e}"))?
+                {
+                    return Ok(ResolvedName::Id(found));
+                }
+                let try_ocr_now = crate::profile::is_pixel_only_tree(&snap.elements) || now >= deadline;
+                last_snap = Some(snap);
+                if try_ocr_now
+                    && let Some(hit) = self.resolve_via_ocr(id, info, d, name)?
+                {
+                    return Ok(hit);
+                }
+            } else if let Some(hit) = self.resolve_via_ocr(id, info, d, name)? {
+                return Ok(hit);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                if let Some(snap) = last_snap.as_ref().filter(|s| !crate::profile::is_pixel_only_tree(&s.elements)) {
+                    return Err(names::name_miss(snap, name, option));
+                }
+                return Err(format!("no visible UIA or OCR label named \"{name}\"; use vision mode=\"ocr\" or \"crop\""));
+            }
+            app_wait(|| std::thread::sleep(wait.poll.every(now - start)));
+        }
+    }
+
+    /// Pull-based local OCR grounding: supports optional spatial zone prefix (`"top_bar:Render"`,
+    /// `"right_panel:Samples"`, `"popup:Mesh"`), checks recent localized popup `dirty_rect` first,
+    /// and reports zones in any disambiguation list.
+    fn resolve_via_ocr(&self, id: &str, info: &TargetInfo, d: &dyn Driver, name: &str) -> Result<Option<ResolvedName>, String> {
+        let Ok(frame) = d.capture(&info.handle) else { return Ok(None) };
+        let full = crate::vision::Region { x: 0, y: 0, w: frame.width, h: frame.height };
+        let zones = crate::vision::diff::detect_zones(&frame);
+        let (want_zone, label) = crate::vision::ground::parse_zone_prefix(name);
+        let pick_one = |hits: Vec<crate::vision::ground::OcrHit>| -> Result<Option<ResolvedName>, String> {
+            match hits.as_slice() {
+                [] => Ok(None),
+                [one] => Ok(Some(ResolvedName::Pixel(one.cx, one.cy, one.text.clone()))),
+                many => {
+                    if many[0].score - many[1].score >= 0.06 {
+                        return Ok(Some(ResolvedName::Pixel(many[0].cx, many[0].cy, many[0].text.clone())));
+                    }
+                    let list: Vec<String> = many
+                        .iter()
+                        .take(5)
+                        .map(|h| {
+                            let z = crate::vision::diff::zone_of_point(&zones, h.cx, h.cy);
+                            format!("\"{}\" at {:.0},{:.0} [{z}]", model::clip(&h.text, 30), h.cx, h.cy)
+                        })
+                        .collect();
+                    Err(format!(
+                        "name \"{name}\" matches {} OCR labels: {}; scope with \"<zone>:{label}\" or use x,y",
+                        many.len(),
+                        list.join("; ")
+                    ))
+                }
+            }
+        };
+        let quadrant_ocr = |base: crate::vision::Region| -> Result<Option<ResolvedName>, String> {
+            if (base.w as u64) * (base.h as u64) <= 700_000 {
+                return Ok(None);
+            }
+            let hw = base.w / 2;
+            let hh = base.h / 2;
+            let ov = 24u32;
+            let quads = [
+                crate::vision::Region { x: base.x, y: base.y, w: (hw + ov).min(base.w), h: (hh + ov).min(base.h) },
+                crate::vision::Region {
+                    x: base.x + hw.saturating_sub(ov),
+                    y: base.y,
+                    w: base.w - hw.saturating_sub(ov),
+                    h: (hh + ov).min(base.h),
+                },
+                crate::vision::Region {
+                    x: base.x,
+                    y: base.y + hh.saturating_sub(ov),
+                    w: (hw + ov).min(base.w),
+                    h: base.h - hh.saturating_sub(ov),
+                },
+                crate::vision::Region {
+                    x: base.x + hw.saturating_sub(ov),
+                    y: base.y + hh.saturating_sub(ov),
+                    w: base.w - hw.saturating_sub(ov),
+                    h: base.h - hh.saturating_sub(ov),
+                },
+            ];
+            let mut merged = Vec::new();
+            for q in quads {
+                if let Ok(ql) = crate::vision::ocr_cached(id, &frame, q, &info.title) {
+                    for h in crate::vision::ground::find_text(&ql, label) {
+                        let dup = merged.iter().any(|k: &crate::vision::ground::OcrHit| (k.cx - h.cx).abs() <= 16.0 && (k.cy - h.cy).abs() <= 12.0);
+                        if !dup {
+                            merged.push(h);
+                        }
+                    }
+                }
+            }
+            merged.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.w.total_cmp(&b.w)));
+            pick_one(merged)
+        };
+        if let Some(zname) = want_zone {
+            let region = if zname == "popup" {
+                self.profiles.recent_dirty(id).unwrap_or(full)
+            } else {
+                zones.iter().find(|z| z.name == zname).map_or(full, |z| z.region)
+            };
+            let Ok(lines) = crate::vision::ocr_cached(id, &frame, region, &info.title) else { return Ok(None) };
+            if let Some(found) = pick_one(crate::vision::ground::find_text(&lines, label))? {
+                return Ok(Some(found));
+            }
+            return quadrant_ocr(region);
+        }
+        if let Some(dirty) = self.profiles.recent_dirty(id)
+            && let Ok(lines) = crate::vision::ocr_cached(id, &frame, dirty, &info.title)
+            && let Some(found) = pick_one(crate::vision::ground::find_text(&lines, label))?
+        {
+            return Ok(Some(found));
+        }
+        let Ok(lines) = crate::vision::ocr_cached(id, &frame, full, &info.title) else { return Ok(None) };
+        if let Some(found) = pick_one(crate::vision::ground::find_text(&lines, label))? {
+            return Ok(Some(found));
+        }
+        quadrant_ocr(full)
     }
 
     /// Find the one element whose name (or value) matches, on a fresh snapshot; an element not
@@ -926,6 +1365,7 @@ impl Engine {
         skip_settle: bool,
         recording: bool,
         held_keys: &mut Vec<Chord>,
+        ctx: &mut BatchCtx,
     ) -> Result<StepResult, String> {
         let h = info.handle.as_str();
         let is_browser = matches!(info.kind, Kind::Tab | Kind::User | Kind::AppCdp);
@@ -963,6 +1403,12 @@ impl Engine {
                     Err(self.wait_timeout_diagnostic(id, info, d, cond, t))
                 };
             }
+            Action::WaitSettle { ms } => {
+                if *ms > 0 {
+                    locks.without_locks_and_slot(|| app_wait(|| d.settle(h, Duration::from_millis(*ms))));
+                }
+                return Ok(StepResult::default());
+            }
             Action::Assert { cond: Expect::PixelChanged(_) } => {
                 return Err("assert does not support pixel_changed; use wait_for or step expect".into());
             }
@@ -975,7 +1421,7 @@ impl Engine {
                     Err("assertion is false".into())
                 };
             }
-            Action::Read { label } => {
+            Action::Read { label, at } => {
                 if let Some(e) = &step.expect {
                     let t = step.timeout_ms.unwrap_or(DEFAULT_EXPECT_MS);
                     match e {
@@ -993,11 +1439,23 @@ impl Engine {
                         }
                     }
                 }
-                let raw = d.text(h)?;
+                let ptr = match at {
+                    Some(p) => Some(self.resolve_point_with_fallback(id, p, ctx)?),
+                    None => ctx.last_scroll_ptr.clone(),
+                };
+                let raw = match ptr.as_ref() {
+                    Some(p) => d.text_at(h, p)?,
+                    None => d.text(h)?,
+                };
                 let body = compact_read_text(&raw, READ_STEP_MAX);
+                let shown = match ctx.last_read_body.as_deref() {
+                    Some(prev) => dedup_consecutive_read(prev, &body),
+                    None => body.clone(),
+                };
+                ctx.last_read_body = Some(body);
                 let tag = label.as_deref().unwrap_or(info.title.as_str());
                 let var = label.clone().unwrap_or_else(|| "last_read".into());
-                return Ok(StepResult { note: Some(format!("read [{tag}]\n{body}")), captured: Some((var, body)), ..StepResult::default() });
+                return Ok(StepResult { note: Some(format!("read [{tag}]\n{shown}")), captured: Some((var, shown)), ..StepResult::default() });
             }
             Action::Clipboard { text: None, .. } => {
                 let val = if is_browser {
@@ -1005,13 +1463,13 @@ impl Engine {
                 } else {
                     d.clipboard_get()?
                 };
-                let clipped = model::clip(&val, READ_STEP_MAX);
+                let clipped = model::clip_lines(&val, READ_STEP_MAX);
                 return Ok(StepResult { note: Some(format!("clipboard: {clipped}")), captured: Some(("clipboard".into(), val)), ..StepResult::default() });
             }
             Action::Clipboard { text: Some(t), paste } => {
                 if is_browser {
                     if *paste {
-                        DAction::Type { into: None, text: t.clone(), keystrokes: false }
+                        DAction::Type { into: None, text: t.clone(), keystrokes: false, clear: false }
                     } else {
                         return Err("browser tabs insert text directly with op=\"type\" (or clipboard with key=\"paste\") without touching your desktop clipboard".into());
                     }
@@ -1028,13 +1486,15 @@ impl Engine {
                 DAction::Click { at: self.resolve_point(id, at)?, button: *button, count: *count, mods: *mods }
             }
             Action::Hover { at } => DAction::Hover { at: self.resolve_point(id, at)? },
-            Action::Drag { from, to, button, mods, duration_ms } => DAction::Drag {
+            Action::Drag { from, to, button, mods, duration_ms, relative, path } => DAction::Drag {
                 from: self.resolve_point(id, from)?,
                 to: self.resolve_point(id, to)?,
                 button: *button,
                 mods: *mods,
                 duration_ms: *duration_ms,
                 human: false,
+                relative: *relative,
+                path: path.clone(),
             },
             Action::MouseDown { at, button, mods } => {
                 DAction::MouseDown { at: self.resolve_point(id, at)?, button: *button, mods: *mods }
@@ -1043,8 +1503,8 @@ impl Engine {
                 DAction::MouseUp { at: self.resolve_point(id, at)?, button: *button, mods: *mods }
             }
             Action::Type { into, text, mode: TypeMode::PasteFile | TypeMode::DropFile, .. } => {
-                if !is_browser {
-                    return Err("paste_file/drop_file works on browser tabs only".into());
+                if !is_browser && info.kind != Kind::Session(Isolate::Child) {
+                    return Err("paste_file/drop_file on desktop apps needs real input; use target isolate (child session)".into());
                 }
                 let files = crate::web::parse_upload_paths(text)?;
                 let into_key = into.as_ref().map(|r| self.resolve_ref(id, r)).transpose()?;
@@ -1078,25 +1538,61 @@ impl Engine {
                     step_note = Some(format!("saved password filled for {host}"));
                     pw
                 };
-                DAction::Type { into: into_key, text: pw, keystrokes: false }
+                DAction::Type { into: into_key, text: pw, keystrokes: false, clear: false }
             }
-            Action::Type { into, text, mode, .. } => DAction::Type {
-                into: into.as_ref().map(|r| self.resolve_ref(id, r)).transpose()?,
-                text: text.clone(),
-                keystrokes: matches!(mode, TypeMode::Keys),
-            },
+            Action::Type { into, text, mode, clear, submit } => {
+                // If this app was previously learned to drop direct typing (e.g. non-layout chars in
+                // GHOST/SDL), use isolated clipboard paste directly and restore the prior clipboard.
+                if into.is_none()
+                    && info.kind == Kind::Session(Isolate::Child)
+                    && self.profiles.text_transport(&info.app) == crate::profile::TextTransport::Paste
+                    && !text.is_empty()
+                {
+                    if *clear {
+                        if let Ok(ca) = Chord::parse("Ctrl+a") {
+                            let _ = d.perform(h, &DAction::Key { chord: ca });
+                        }
+                        if let Ok(bs) = Chord::parse("Backspace") {
+                            let _ = d.perform(h, &DAction::Key { chord: bs });
+                        }
+                    }
+                    let saved = d.clipboard_get().ok();
+                    d.clipboard_set(text)?;
+                    let paste = DAction::Key { chord: Chord::parse("Ctrl+v")? };
+                    d.perform(h, &paste)?;
+                    if let Some(sub) = submit {
+                        let _ = d.perform(h, &DAction::Key { chord: sub.clone() });
+                    }
+                    app_wait(|| std::thread::sleep(Duration::from_millis(50)));
+                    if let Some(old) = saved {
+                        let _ = d.clipboard_set(&old);
+                    }
+                    return Ok(StepResult { note: Some("typed via learned clipboard paste".into()), ..StepResult::default() });
+                }
+                DAction::Type {
+                    into: into.as_ref().map(|r| self.resolve_ref(id, r)).transpose()?,
+                    text: text.clone(),
+                    keystrokes: matches!(mode, TypeMode::Keys),
+                    clear: *clear && !is_browser,
+                }
+            }
             Action::Key { chords } => DAction::Key {
                 chord: chords.first().cloned().ok_or("key op has no chords")?,
             },
             Action::KeyDown { chord } => DAction::KeyDown { chord: chord.clone() },
             Action::KeyUp { chord } => DAction::KeyUp { chord: chord.clone() },
-            Action::ScrollTo { at } => DAction::ScrollTo { key: self.resolve_ref(id, at)? },
-            Action::Wheel { at, dx, dy, mods } => DAction::Wheel {
-                at: at.as_ref().map(|p| self.resolve_point(id, p)).transpose()?,
-                dx: *dx,
-                dy: *dy,
-                mods: *mods,
-            },
+            Action::ScrollTo { at } => {
+                let key = self.resolve_ref(id, at)?;
+                ctx.last_scroll_ptr = Some(Pointer::Key(key.clone()));
+                DAction::ScrollTo { key }
+            }
+            Action::Wheel { at, dx, dy, mods } => {
+                let resolved_at = at.as_ref().map(|p| self.resolve_point_with_fallback(id, p, ctx)).transpose()?;
+                if let Some(p) = &resolved_at {
+                    ctx.last_scroll_ptr = Some(p.clone());
+                }
+                DAction::Wheel { at: resolved_at, dx: *dx, dy: *dy, mods: *mods }
+            }
             Action::Select { at, option } => match self.option_choice(id, at, option) {
                 // A click would turn a checked box off.
                 Some(el) if el.role == model::Role::Check && el.flags.has(model::Flags::CHECKED) => {
@@ -1276,7 +1772,11 @@ impl Engine {
                 mode: TypeMode::Insert | TypeMode::Keys | TypeMode::GenPassword | TypeMode::SavedPassword,
                 ..
             } => {
-                if *clear {
+                // Child desktop targets handle `clear` atomically inside `DAction::Type` (so Win32
+                // `Edit` controls in #32770 dialogs use EM_SETSEL+EM_REPLACESEL without double-click).
+                let driver_handles_clear = info.kind == Kind::Session(Isolate::Child)
+                    && matches!(action, DAction::Type { clear: true, .. });
+                if *clear && !driver_handles_clear {
                     if let DAction::Type { into: Some(k), .. } = &action {
                         let _ = d.perform(h, &DAction::Click { at: Pointer::Key(k.clone()), button: Button::Left, count: 1, mods: Mods::default() });
                     }
@@ -1292,11 +1792,23 @@ impl Engine {
             // One action and nothing to wait for: an agent performs and settles in one round trip.
             _ if cond.is_none() && pixel_wait.is_none() => {
                 d.perform_and_settle(h, &action, settle)?;
+                if matches!(&step.action, Action::Hover { .. })
+                    && let Some(ms) = step.timeout_ms
+                    && ms > 0
+                {
+                    app_wait(|| std::thread::sleep(Duration::from_millis(ms.min(3_000))));
+                }
+                if step_note.is_none() {
+                    step_note = d.take_action_note(h);
+                }
                 track_held_key(&action, held_keys);
                 return Ok(StepResult { note: step_note, captured: None, captcha_action, sensitive_input });
             }
             _ => {
                 d.perform(h, &action)?;
+                if step_note.is_none() {
+                    step_note = d.take_action_note(h);
+                }
                 track_held_key(&action, held_keys);
             }
         }
@@ -1326,6 +1838,40 @@ impl Engine {
         }
         Ok(StepResult { note: step_note, captured: None, captcha_action, sensitive_input })
     }
+
+    fn resolve_point_with_fallback(&self, id: &str, p: &Point, ctx: &BatchCtx) -> Result<Pointer, String> {
+        if let Point::Element(eid) = p {
+            if let Some(&(x, y)) = ctx.stale_fallbacks.get(eid) {
+                return Ok(Pointer::Pixel(x, y));
+            }
+            if let Ok(key) = self.key_of(id, *eid) {
+                return Ok(Pointer::Key(key));
+            }
+            if let Some(&(x, y)) = ctx.initial_coords.get(eid) {
+                return Ok(Pointer::Pixel(x, y));
+            }
+        }
+        self.resolve_point(id, p)
+    }
+}
+
+#[derive(Default)]
+struct BatchCtx {
+    /// Element centers recorded from the initial snapshot for mid-batch scroll/read fallback.
+    initial_coords: HashMap<u32, (f64, f64)>,
+    /// Element centers from an older `rev` when a wheel/read target disappeared on the same URL.
+    stale_fallbacks: HashMap<u32, (f64, f64)>,
+    /// Last scroll pointer in this batch; unanchored `op: "read"` inherits it automatically.
+    last_scroll_ptr: Option<Pointer>,
+    /// Pre-dedup compacted text of the previous `op: "read"` in this batch.
+    last_read_body: Option<String>,
+}
+
+impl BatchCtx {
+    fn from_snapshot(snap: &Snapshot) -> Self {
+        let initial_coords = snap.elements.iter().map(|e| (e.id, e.rect.center())).collect();
+        Self { initial_coords, ..Self::default() }
+    }
 }
 
 fn track_held_key(action: &DAction, held_keys: &mut Vec<Chord>) {
@@ -1338,6 +1884,12 @@ fn track_held_key(action: &DAction, held_keys: &mut Vec<Chord>) {
         }
         _ => {}
     }
+}
+
+#[derive(Clone, Debug)]
+enum ResolvedName {
+    Id(u32),
+    Pixel(f64, f64, String),
 }
 
 #[derive(Default)]

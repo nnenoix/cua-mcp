@@ -605,10 +605,30 @@ impl Engine {
 
     fn render_opened_locked(&self, session: u64, id: &str, info: &TargetInfo, d: &dyn Driver, read: bool) -> Result<ToolOutput, String> {
         app_wait(|| d.settle(&info.handle, Duration::from_millis(SETTLE_MS)));
-        let (rev, snap) = self.snap(id, info, d, false)?;
+        let (mut rev, mut snap) = self.snap(id, info, d, false)?;
+        let mut raw = if read { d.text(&info.handle).unwrap_or_default() } else { String::new() };
+        // On SPAs (Telegram, Discord, Notion, React/Next), the initial HTML shell can settle
+        // with 0 elements and no visible text before JS hydration renders; wait briefly for first paint.
+        let is_http = snap.location.starts_with("http://") || snap.location.starts_with("https://");
+        if is_http && snap.elements.is_empty() {
+            let text_empty = if read { raw.trim().is_empty() } else { d.text(&info.handle).unwrap_or_default().trim().is_empty() };
+            if text_empty
+                && let Ok(fp) = d.fingerprint(&info.handle)
+                && crate::workers::without_slot(|| app_wait(|| d.wait(&info.handle, &super::DCond::Changed(fp), Duration::from_millis(3_500))))
+                    .unwrap_or(false)
+            {
+                app_wait(|| d.settle(&info.handle, Duration::from_millis(800)));
+                if let Ok(fresh) = self.snap(id, info, d, false) {
+                    rev = fresh.0;
+                    snap = fresh.1;
+                }
+                if read {
+                    raw = d.text(&info.handle).unwrap_or_default();
+                }
+            }
+        }
         let mut out = if read {
-            let raw = d.text(&info.handle).unwrap_or_default();
-            let body = compact_read_text(&raw, 2_200);
+            let body = compact_read_text(&raw, 3_500);
             let mut s = format!(
                 "{id} rev {rev} \"{}\" {} ({} elements)\n{body}",
                 model::clip(&snap.title, 80).replace('"', "'"),

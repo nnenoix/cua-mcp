@@ -143,6 +143,10 @@ pub enum DAction {
         duration_ms: Option<u64>,
         #[serde(default)]
         human: bool,
+        #[serde(default)]
+        relative: bool,
+        #[serde(default)]
+        path: Vec<(f64, f64)>,
     },
     MouseDown {
         at: Pointer,
@@ -161,6 +165,8 @@ pub enum DAction {
         text: String,
         #[serde(default)]
         keystrokes: bool,
+        #[serde(default)]
+        clear: bool,
     },
     /// Inject validated local file(s) via JS DataTransfer ClipboardEvent('paste') or DragEvent('drop').
     InjectFile {
@@ -256,6 +262,22 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+}
+
+/// Pre-encoded image crop returned directly by drivers that support native scaling/encoding (e.g. CDP JPEG).
+#[derive(Clone, Debug, PartialEq)]
+pub struct EncodedCrop {
+    pub data_b64: String,
+    pub byte_len: usize,
+    pub mime: &'static str,
+    /// Target physical rectangle covered by this image.
+    pub tx: u32,
+    pub ty: u32,
+    pub tw: u32,
+    pub th: u32,
+    /// Encoded image pixel dimensions.
+    pub out_w: u32,
+    pub out_h: u32,
 }
 
 /// One cookie exported from a user browser tab for authenticated rendering in the hidden agent browser.
@@ -354,7 +376,15 @@ pub trait Driver: Send + Sync {
     fn close(&self, handle: &str) -> Result<(), String>;
     fn snapshot(&self, handle: &str, all: bool) -> Result<RawSnapshot, String>;
     fn text(&self, handle: &str) -> Result<String, String>;
+    /// Visible text scoped to the scroll/semantic container around `at` (falls back to full `text`).
+    fn text_at(&self, handle: &str, _at: &Pointer) -> Result<String, String> {
+        self.text(handle)
+    }
     fn perform(&self, handle: &str, action: &DAction) -> Result<(), String>;
+    /// Concise per-action feedback (e.g. scroll position telemetry) consumed right after `perform`.
+    fn take_action_note(&self, _handle: &str) -> Option<String> {
+        None
+    }
     /// Perform, then settle unless `settle` is None (an agent does both in one round trip).
     fn perform_and_settle(&self, handle: &str, action: &DAction, settle: Option<Duration>) -> Result<(), String> {
         self.perform(handle, action)?;
@@ -383,6 +413,15 @@ pub trait Driver: Send + Sync {
     /// Region-clipped capture returning `(frame, origin_x, origin_y)` in target physical pixels.
     fn capture_region(&self, handle: &str, _region: crate::vision::Region) -> Result<(Frame, u32, u32), String> {
         Ok((self.capture(handle)?, 0, 0))
+    }
+    /// Direct encoded crop (e.g. CDP `Page.captureScreenshot` JPEG with clip+scale), bypassing PNG decode/re-encode.
+    fn capture_crop_encoded(
+        &self,
+        _handle: &str,
+        _region: Option<crate::vision::Region>,
+        _max_side: u32,
+    ) -> Option<Result<EncodedCrop, String>> {
+        None
     }
     fn net_list(&self, _handle: &str, _filter: Option<&str>) -> Result<String, String> {
         Err("net works on browser tabs only".into())
@@ -632,6 +671,7 @@ pub struct Engine {
     live_net_write_allow: Mutex<(Option<std::time::SystemTime>, Vec<String>)>,
     pub skills: crate::skill::Skills,
     pub graph: crate::graph::UiGraph,
+    pub profiles: crate::profile::Profiles,
     /// Recently forgotten target ids (newest last).
     gone: Mutex<std::collections::VecDeque<String>>,
     /// Reports when a game or full-screen app owns the user's screen (overridable in tests).
@@ -645,7 +685,7 @@ pub const SETTLE_MS: u64 = 1_500;
 /// How long a page that emptied after an action ("Loading…") gets to show what comes next.
 const TRANSITION_MS: u64 = 3_000;
 /// Most characters of newly visible text an act result quotes.
-pub const NEW_TEXT_MAX: usize = 240;
+pub const NEW_TEXT_MAX: usize = 400;
 
 thread_local! {
     /// Time this thread spent waiting for apps (settle, wait_for, expect), so a skill replay can
@@ -675,28 +715,64 @@ pub fn app_waited() -> Duration {
     APP_WAIT.with(|w| w.get())
 }
 
-const TEXT_MAX: usize = 6_000;
-const READ_STEP_MAX: usize = 1_600;
+const TEXT_MAX: usize = 10_000;
+const READ_STEP_MAX: usize = 4_000;
 
-/// Compact visible text captured mid-batch by `act` `op: "read"`.
+/// Compact visible text captured mid-batch by `act` `op: "read"`, preserving line boundaries.
 fn compact_read_text(raw: &str, max_chars: usize) -> String {
-    let mut out = String::new();
-    let mut prev = String::new();
-    for line in raw.lines() {
-        let cleaned = line.split_whitespace().collect::<Vec<_>>().join(" ");
-        if cleaned.is_empty() || cleaned == prev {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&cleaned);
-        prev = cleaned;
-        if out.chars().count() >= max_chars {
-            break;
+    model::clip_lines(raw, max_chars)
+}
+
+/// Remove contiguous boundary overlap between consecutive `op: "read"` snapshots inside one `act`
+/// batch (handles both downward scroll suffix->prefix overlap and upward scroll prefix->suffix
+/// overlap without deleting repeated short lines like timestamps or replies).
+fn dedup_consecutive_read(prev: &str, cur: &str) -> String {
+    if prev.is_empty() || cur.is_empty() {
+        return cur.to_string();
+    }
+    if prev == cur {
+        return "(unchanged)".to_string();
+    }
+    let pl: Vec<&str> = prev.lines().collect();
+    let cl: Vec<&str> = cur.lines().collect();
+    let max_k = pl.len().min(cl.len());
+    // Scroll down: suffix of `prev` matches prefix of `cur`.
+    for k in (2..=max_k).rev() {
+        if pl[pl.len() - k..] == cl[..k] {
+            let rest = &cl[k..];
+            return if rest.is_empty() {
+                "(unchanged)".to_string()
+            } else {
+                format!("(...{k} overlapping lines omitted)\n{}", rest.join("\n"))
+            };
         }
     }
-    model::clip(&out, max_chars)
+    // Scroll up: prefix of `prev` matches suffix of `cur` (allow 1 sticky header line at index 0).
+    for skip in 0..=1usize {
+        if pl.len() <= skip || cl.len() <= skip {
+            continue;
+        }
+        let pm = &pl[skip..];
+        let cm = &cl[skip..];
+        let mk = pm.len().min(cm.len());
+        for k in (2..=mk).rev() {
+            if pm[..k] == cm[cm.len() - k..] {
+                let head = &cm[..cm.len() - k];
+                if head.is_empty() {
+                    return "(unchanged)".to_string();
+                }
+                let mut out = String::new();
+                if skip == 1 && cl[0] == pl[0] {
+                    out.push_str(cl[0]);
+                    out.push('\n');
+                }
+                out.push_str(&head.join("\n"));
+                out.push_str(&format!("\n(...{k} overlapping lines omitted)"));
+                return out;
+            }
+        }
+    }
+    cur.to_string()
 }
 
 fn arg_str<'a>(args: &'a Value, k: &str) -> Option<&'a str> {
@@ -742,6 +818,7 @@ impl Engine {
             live_net_write_allow: Mutex::new((None, Vec::new())),
             skills,
             graph: crate::graph::UiGraph::in_memory(),
+            profiles: crate::profile::Profiles::new(),
             gone: Mutex::new(std::collections::VecDeque::new()),
             foreground_blocker: crate::hud::foreground_blocker,
             started: Instant::now(),
@@ -795,6 +872,7 @@ impl Engine {
             live_net_write_allow: Mutex::new((None, Vec::new())),
             skills: crate::skill::Skills::new(),
             graph: crate::graph::UiGraph::in_memory(),
+            profiles: crate::profile::Profiles::new(),
             gone: Mutex::new(std::collections::VecDeque::new()),
             foreground_blocker: blocker,
             started: Instant::now(),
@@ -958,6 +1036,7 @@ impl Engine {
         self.err_cursors.lock().unwrap().retain(|(_, t), _| t != id);
         self.leases.lock().unwrap().remove(id);
         lock_or_recover(&self.locks).remove(id);
+        self.profiles.forget_target(id);
         crate::vision::forget(id);
         if let Some(info) = info {
             if info.kind == Kind::User
@@ -1162,6 +1241,10 @@ impl Engine {
         let title = raw.title.clone();
         let loc = raw.location.clone();
         let r = lock_or_recover(&self.views).entry(id.to_string()).or_default().ingest(raw);
+        if matches!(info.kind, Kind::Window | Kind::Session(_)) {
+            let content_els = if crate::profile::is_pixel_only_tree(&r.1.elements) { 0 } else { r.1.elements.len() };
+            self.profiles.record_uia(&info.app, content_els, false);
+        }
         let mut reg = lock_or_recover(&self.reg);
         if let Some(e) = reg.entries.get_mut(id) {
             if !title.is_empty() {

@@ -238,6 +238,55 @@ impl WebDriver {
         Ok(out)
     }
 
+    pub(super) fn text_at(&self, handle: &str, at: &crate::engine::Pointer) -> Result<String, String> {
+        let v = match at {
+            crate::engine::Pointer::Key(k) => match super::parse_frame_key(k) {
+                Some((fid, ik)) => self.eval_subframe(handle, fid, &format!("__cua.textIn({}, null, null)", js_str(ik)), false, T_CALL)?,
+                None => self.eval(handle, &format!("__cua.textIn({}, null, null)", js_str(k)), false, T_CALL)?,
+            },
+            crate::engine::Pointer::Pixel(x, y) => {
+                let (cx, cy) = self.view(handle).map(|v| v.css(*x, *y)).unwrap_or((*x, *y));
+                // If (cx, cy) falls inside a cross-origin OOPIF iframe, read that subframe's container directly.
+                if let Ok(ps) = self.page_state(handle) {
+                    let now = Instant::now();
+                    let fids: Vec<String> = ps
+                        .data
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .subframes
+                        .iter()
+                        .filter(|(_, sf)| sf.skip_until.is_none_or(|u| now >= u))
+                        .map(|(fid, _)| fid.clone())
+                        .collect();
+                    if !fids.is_empty()
+                        && let Ok((cdp, parent_sid, _)) = self.attach(handle)
+                    {
+                        for fid in fids {
+                            if let Some((ox, oy, ow, oh)) = self.subframe_box(&cdp, &parent_sid, &fid)
+                                && cx >= ox
+                                && cx <= ox + ow
+                                && cy >= oy
+                                && cy <= oy + oh
+                                && let Ok(sv) = self.eval_subframe(
+                                    handle,
+                                    &fid,
+                                    &format!("__cua.textIn(null, {:.2}, {:.2})", cx - ox, cy - oy),
+                                    false,
+                                    Duration::from_millis(1200),
+                                )
+                                && let Some(s) = sv.as_str().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                return Ok(s.to_string());
+                            }
+                        }
+                    }
+                }
+                self.eval(handle, &format!("__cua.textIn(null, {cx:.2}, {cy:.2})"), false, T_CALL)?
+            }
+        };
+        Ok(v.as_str().unwrap_or("").to_string())
+    }
+
     pub(super) fn fingerprint(&self, handle: &str) -> Result<String, String> {
         let ps = self.page_state(handle)?;
         if let Some(d) = ps.data.lock().unwrap_or_else(|e| e.into_inner()).dialog.clone() {
@@ -374,6 +423,81 @@ impl WebDriver {
         Ok((frame, (cx * dpr).round() as u32, (cy * dpr).round() as u32))
     }
 
+    /// Fast direct JPEG screenshot via CDP `Page.captureScreenshot` with native `clip` + `scale`,
+    /// avoiding full-resolution PNG transport, decode, software downscale, and re-encode.
+    pub(super) fn capture_crop_encoded(
+        &self,
+        handle: &str,
+        region: Option<crate::vision::Region>,
+        max_side: u32,
+    ) -> Result<crate::engine::EncodedCrop, String> {
+        let t0 = Instant::now();
+        let (cdp, sid, _) = self.attach(handle)?;
+        let dpr = self.view(handle).ok().map_or(1.0, |v| v.dpr);
+        let metrics = cdp.call(Some(&sid), "Page.getLayoutMetrics", json!({}), Duration::from_secs(3))?;
+        let vp = metrics.get("cssVisualViewport").ok_or("no cssVisualViewport")?;
+        let vw = vp["clientWidth"].as_f64().filter(|w| *w >= 1.0).ok_or("bad viewport width")?;
+        let vh = vp["clientHeight"].as_f64().filter(|h| *h >= 1.0).ok_or("bad viewport height")?;
+        let page_x = vp["pageX"].as_f64().unwrap_or(0.0).max(0.0);
+        let page_y = vp["pageY"].as_f64().unwrap_or(0.0).max(0.0);
+        let (cx, cy, cw, ch) = match region {
+            Some(r) => {
+                let rx = (r.x as f64 / dpr).floor().max(0.0);
+                let ry = (r.y as f64 / dpr).floor().max(0.0);
+                if rx >= vw || ry >= vh {
+                    (0.0, 0.0, vw, vh)
+                } else {
+                    let rw = (r.w as f64 / dpr).ceil().max(1.0).min((vw - rx).max(1.0));
+                    let rh = (r.h as f64 / dpr).ceil().max(1.0).min((vh - ry).max(1.0));
+                    (rx, ry, rw, rh)
+                }
+            }
+            None => (0.0, 0.0, vw, vh),
+        };
+        let scale = dpr.min(max_side as f64 / cw.max(ch).max(1.0));
+        let params = json!({
+            "format": "jpeg",
+            "quality": 82,
+            "fromSurface": true,
+            "captureBeyondViewport": true,
+            "clip": {"x": page_x + cx, "y": page_y + cy, "width": cw, "height": ch, "scale": scale}
+        });
+        let timeout = if self.is_live() { Duration::from_secs(10) } else { Duration::from_secs(20) };
+        let r = cdp
+            .call(Some(&sid), "Page.captureScreenshot", params, timeout)
+            .map_err(|e| {
+                if self.is_live() && (e.contains("no answer in") || e.contains("timed out")) {
+                    format!("BACKGROUND_TAB: {e}")
+                } else {
+                    e
+                }
+            })?;
+        let b64 = r["data"].as_str().ok_or("no screenshot data")?.to_string();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&b64).map_err(|e| e.to_string())?;
+        let (out_w, out_h) = jpeg_dimensions(&bytes).ok_or("could not parse jpeg dimensions")?;
+        let elapsed = t0.elapsed().as_millis();
+        if elapsed >= 300 {
+            crate::log!(
+                "web: capture_crop {}x{} jpeg={}KB in {}ms",
+                out_w,
+                out_h,
+                bytes.len().div_ceil(1024),
+                elapsed
+            );
+        }
+        Ok(crate::engine::EncodedCrop {
+            data_b64: b64,
+            byte_len: bytes.len(),
+            mime: "image/jpeg",
+            tx: (cx * dpr).round() as u32,
+            ty: (cy * dpr).round() as u32,
+            tw: (cw * dpr).round().max(1.0) as u32,
+            th: (ch * dpr).round().max(1.0) as u32,
+            out_w,
+            out_h,
+        })
+    }
+
     pub(super) fn find(&self, handle: &str, locator: &str) -> Result<Option<String>, String> {
         if let Some(k) = self.eval(handle, &format!("__cua.findLoc({})", js_str(locator)), false, T_CALL)?.as_str() {
             return Ok(Some(k.to_string()));
@@ -427,5 +551,64 @@ pub(super) fn collect_closed_shadow_roots(node: &Value, out: &mut Vec<i64>) {
         && doc.is_object()
     {
         collect_closed_shadow_roots(doc, out);
+    }
+}
+
+/// Extract `(width, height)` from a JPEG byte stream by scanning SOF0/SOF1/SOF2 markers.
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 3 < bytes.len() {
+        while i < bytes.len() && bytes[i] != 0xFF {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] == 0xFF {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        // Standalone markers without length
+        if marker == 0xD9 || marker == 0xDA || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            continue;
+        }
+        if i + 1 >= bytes.len() {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i], bytes[i + 1]]) as usize;
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        if matches!(marker, 0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB) && seg_len >= 7 {
+            let h = u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]) as u32;
+            let w = u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]) as u32;
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::jpeg_dimensions;
+
+    #[test]
+    fn jpeg_dimensions_parses_real_encoded_jpeg() {
+        let (w, h) = (320u16, 180u16);
+        let rgba = vec![128u8; (w as usize) * (h as usize) * 4];
+        let mut out = Vec::new();
+        jpeg_encoder::Encoder::new(&mut out, 80)
+            .encode(&rgba, w, h, jpeg_encoder::ColorType::Rgba)
+            .unwrap();
+        assert_eq!(jpeg_dimensions(&out), Some((320, 180)));
+        assert_eq!(jpeg_dimensions(b"not a jpeg"), None);
     }
 }

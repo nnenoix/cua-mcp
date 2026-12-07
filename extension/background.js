@@ -89,6 +89,7 @@ chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
     prevActiveTabByWindow.set(windowId, cur);
   }
   activeTabByWindow.set(windowId, tabId);
+  if (!port) connect();
 });
 
 async function pickAgentWindow(groupTitle) {
@@ -388,7 +389,7 @@ function connect() {
   });
   try {
     port.postMessage({
-      hello: { version: '0.3.6', browser: navigator.userAgent, cdp: !!chrome.debugger },
+      hello: { version: '0.3.7', browser: navigator.userAgent, cdp: !!chrome.debugger },
     });
   } catch (e) {}
 }
@@ -405,6 +406,9 @@ chrome.alarms.create('cua-keepalive', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'cua-keepalive' && !port) connect();
 });
+chrome.runtime.onStartup.addListener(() => { if (!port) connect(); });
+chrome.runtime.onInstalled.addListener(() => { if (!port) connect(); });
+chrome.windows.onFocusChanged.addListener(() => { if (!port) connect(); });
 
 async function handleCdp(method, params, sessionId) {
   if (sessionId) {

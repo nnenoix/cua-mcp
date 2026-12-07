@@ -341,12 +341,19 @@ pub fn shutdown() -> bool {
 pub fn session_factory(inst: Instance) -> IsolateFactory {
     Box::new(move |mode| {
         ensure_agent(&inst, mode)?;
-        Ok(Arc::new(AgentDriver { inst: inst.clone(), mode, launched: Mutex::new(std::collections::HashSet::new()) }) as Arc<dyn Driver>)
+        Ok(Arc::new(AgentDriver {
+            inst: inst.clone(),
+            mode,
+            launched: Mutex::new(std::collections::HashSet::new()),
+            action_notes: Mutex::new(std::collections::HashMap::new()),
+        }) as Arc<dyn Driver>)
     })
 }
 
 fn ensure_agent(inst: &Instance, mode: Isolate) -> Result<Arc<Link>, String> {
-    if let Some(l) = LINKS.current(mode) {
+    if let Some(l) = LINKS.current(mode)
+        && (mode != Isolate::Child || crate::child::session_ready(l.session))
+    {
         return Ok(l);
     }
     match mode {
@@ -362,7 +369,9 @@ fn ensure_agent(inst: &Instance, mode: Isolate) -> Result<Arc<Link>, String> {
         }
         Isolate::Child => {
             let _life = crate::child::LIFECYCLE.lock().unwrap();
-            if let Some(l) = LINKS.current(mode) {
+            if let Some(l) = LINKS.current(mode)
+                && crate::child::session_ready(l.session)
+            {
                 return Ok(l);
             }
             crate::child::bring_up(inst, AGENT_START_TIMEOUT)?;
@@ -439,26 +448,31 @@ fn region_hash_call(link: &Link, handle: &str, region: Option<crate::vision::Reg
     }
 }
 
-/// Perform and settle in one round trip; the agent's settle time counts as the app's here.
-fn perform_settle_call(link: &Link, handle: &str, action: &DAction, settle: Option<Duration>) -> Result<(), String> {
+fn perform_settle_call_with_note(link: &Link, handle: &str, action: &DAction, settle: Option<Duration>) -> Result<Option<String>, String> {
     let ms = settle.map(|t| t.as_millis() as u64);
     match link.call("perform_settle", json!({"h": handle, "action": action, "ms": ms}), CALL_TIMEOUT + settle.unwrap_or_default()) {
         Ok(v) => {
             crate::engine::count_app_wait(Duration::from_micros(v["waited_us"].as_u64().unwrap_or(0)));
-            Ok(())
+            Ok(v["note"].as_str().map(str::to_string))
         }
         Err(e) if unknown_method(&e, "perform_settle") => {
-            perform_call(link, handle, action)?;
+            let note = perform_call_with_note(link, handle, action)?;
             if let Some(t) = settle {
                 let t0 = Instant::now();
                 settle_call(link, handle, t);
                 crate::engine::count_app_wait(t0.elapsed());
             }
-            Ok(())
+            Ok(note)
         }
         Err(e) if unanswered(&e) => Err(format!("{e}; the action may have run")),
         Err(e) => Err(e),
     }
+}
+
+/// Perform and settle in one round trip; the agent's settle time counts as the app's here.
+#[cfg_attr(not(test), allow(dead_code))]
+fn perform_settle_call(link: &Link, handle: &str, action: &DAction, settle: Option<Duration>) -> Result<(), String> {
+    perform_settle_call_with_note(link, handle, action, settle).map(|_| ())
 }
 
 /// A batch of actions with their settles in one round trip; an older agent gets one call per
@@ -482,8 +496,9 @@ fn run_batch_call(link: &Link, handle: &str, items: &[crate::engine::BatchItem],
     }
 }
 
-fn perform_call(link: &Link, handle: &str, action: &DAction) -> Result<(), String> {
-    link.call("perform", json!({"h": handle, "action": action}), CALL_TIMEOUT).map(|_| ())
+fn perform_call_with_note(link: &Link, handle: &str, action: &DAction) -> Result<Option<String>, String> {
+    link.call("perform", json!({"h": handle, "action": action}), CALL_TIMEOUT)
+        .map(|v| v.get("note").and_then(Value::as_str).map(str::to_string))
 }
 
 /// A settle that fails is as good as one that timed out.
@@ -525,6 +540,8 @@ pub struct AgentDriver {
     mode: Isolate,
     /// Windows started through `isolate`: kept here, so a restarted agent may still close them.
     launched: Mutex<std::collections::HashSet<String>>,
+    /// Per-window action note returned by the isolated agent's last `perform` / `perform_settle`.
+    action_notes: Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl AgentDriver {
@@ -587,14 +604,37 @@ impl Driver for AgentDriver {
         self.call("text", json!({"h": handle}))
     }
 
-    fn perform(&self, handle: &str, action: &DAction) -> Result<(), String> {
+    fn text_at(&self, handle: &str, at: &crate::engine::Pointer) -> Result<String, String> {
         let link = ensure_agent(&self.inst, self.mode)?;
-        perform_call(&link, handle, action)
+        match link.call("text_at", json!({"h": handle, "at": at}), CALL_TIMEOUT) {
+            Ok(v) => serde_json::from_value(v).map_err(|e| format!("session agent reply to text_at: {e}")),
+            Err(e) if unknown_method(&e, "text_at") => self.text(handle),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn perform(&self, handle: &str, action: &DAction) -> Result<(), String> {
+        self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
+        let link = ensure_agent(&self.inst, self.mode)?;
+        let note = perform_call_with_note(&link, handle, action)?;
+        if let Some(n) = note {
+            self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).insert(handle.to_string(), n);
+        }
+        Ok(())
     }
 
     fn perform_and_settle(&self, handle: &str, action: &DAction, settle: Option<Duration>) -> Result<(), String> {
+        self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
         let link = ensure_agent(&self.inst, self.mode)?;
-        perform_settle_call(&link, handle, action, settle)
+        let note = perform_settle_call_with_note(&link, handle, action, settle)?;
+        if let Some(n) = note {
+            self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).insert(handle.to_string(), n);
+        }
+        Ok(())
+    }
+
+    fn take_action_note(&self, handle: &str) -> Option<String> {
+        self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle)
     }
 
     fn perform_batch(&self, handle: &str, items: &[crate::engine::BatchItem], snapshot: bool) -> crate::engine::BatchDone {
@@ -646,6 +686,7 @@ impl Driver for AgentDriver {
 
     fn forget(&self, handle: &str) {
         self.launched.lock().unwrap().remove(handle);
+        self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
         let _ = self.call_if_connected::<Value>("forget", json!({"h": handle}), Duration::from_secs(2));
     }
 
@@ -910,13 +951,23 @@ fn handle_driver(d: &dyn Driver, m: &str, p: &Value) -> Result<Value, String> {
         "launch" => val(serde_json::to_value(d.launch(p["app"].as_str().unwrap_or(""), p["args"].as_str().unwrap_or(""))?)),
         "snapshot" => val(serde_json::to_value(d.snapshot(h()?, p["all"].as_bool().unwrap_or(false))?)),
         "text" => Ok(json!(d.text(h()?)?)),
-        "perform" => d.perform(h()?, &arg::<DAction>(p, "action")?).map(|_| Value::Null),
+        "text_at" => Ok(json!(d.text_at(h()?, &arg::<crate::engine::Pointer>(p, "at")?)?)),
+        "perform" => {
+            let handle = h()?;
+            d.perform(handle, &arg::<DAction>(p, "action")?)?;
+            Ok(d.take_action_note(handle).map_or(Value::Null, |n| json!({"note": n})))
+        }
         "wait" => Ok(json!(d.wait(h()?, &arg::<DCond>(p, "cond")?, ms("ms"))?)),
         "perform_settle" => {
+            let handle = h()?;
             let settle = p["ms"].as_u64().map(Duration::from_millis);
             let waited = crate::engine::app_waited();
-            d.perform_and_settle(h()?, &arg::<DAction>(p, "action")?, settle)?;
-            Ok(json!({"waited_us": crate::engine::app_waited().saturating_sub(waited).as_micros() as u64}))
+            d.perform_and_settle(handle, &arg::<DAction>(p, "action")?, settle)?;
+            let mut rep = json!({"waited_us": crate::engine::app_waited().saturating_sub(waited).as_micros() as u64});
+            if let Some(n) = d.take_action_note(handle) {
+                rep["note"] = json!(n);
+            }
+            Ok(rep)
         }
         "run_batch" => {
             let waited = crate::engine::app_waited();
@@ -975,13 +1026,15 @@ mod tests {
                 mods: crate::steps::Mods::default(),
                 duration_ms: Some(300),
                 human: false,
+                relative: false,
+                path: Vec::new(),
             },
             DAction::MouseDown { at: crate::engine::Pointer::Pixel(5.0, 6.0), button: Button::Back, mods: crate::steps::Mods::default() },
             DAction::MouseUp { at: crate::engine::Pointer::Pixel(15.0, 16.0), button: Button::Forward, mods: crate::steps::Mods::default() },
             DAction::Key { chord: Chord::parse("Ctrl+S").unwrap() },
             DAction::KeyDown { chord: Chord::parse("ShiftLeft").unwrap() },
             DAction::KeyUp { chord: Chord::parse("ShiftLeft").unwrap() },
-            DAction::Type { into: Some("k1".into()), text: "héllo\n".into(), keystrokes: true },
+            DAction::Type { into: Some("k1".into()), text: "héllo\n".into(), keystrokes: true, clear: false },
             DAction::Wheel { at: Some(crate::engine::Pointer::Pixel(100.0, 200.0)), dx: 0.0, dy: 300.0, mods: crate::steps::Mods { ctrl: true, ..Default::default() } },
         ];
         for a in actions {
@@ -1101,7 +1154,10 @@ mod tests {
             Ok(RawSnapshot::default())
         }
         fn text(&self, _: &str) -> Result<String, String> {
-            Ok(String::new())
+            Ok("full window".into())
+        }
+        fn text_at(&self, _: &str, at: &crate::engine::Pointer) -> Result<String, String> {
+            Ok(format!("pane:{at:?}"))
         }
         fn perform(&self, h: &str, a: &DAction) -> Result<(), String> {
             self.log.lock().unwrap().push(format!("perform {h}"));
@@ -1109,6 +1165,9 @@ mod tests {
                 DAction::Click { .. } => Err("element is gone".into()),
                 _ => Ok(()),
             }
+        }
+        fn take_action_note(&self, _: &str) -> Option<String> {
+            Some("scroll: y 80%->50%".into())
         }
         fn wait(&self, _: &str, _: &DCond, _: Duration) -> Result<bool, String> {
             Ok(true)
@@ -1385,6 +1444,7 @@ mod tests {
             inst: Instance { name: "cua-never-wake-test".into() },
             mode: Isolate::Child,
             launched: Mutex::new(std::collections::HashSet::from(["dead".to_string()])),
+            action_notes: Mutex::new(std::collections::HashMap::new()),
         };
         let t0 = Instant::now();
         assert_eq!(d.list(None), Ok(Vec::new()));
@@ -1424,5 +1484,23 @@ mod tests {
         assert!(!first.alive(), "replaced link must be closed and marked dead");
         assert!(first.call("ping", Value::Null, Duration::from_millis(50)).is_err());
         assert!(first.state.lock().unwrap().pending.is_empty());
+    }
+
+    #[test]
+    fn text_at_and_scroll_action_note_cross_the_agent_pipe() {
+        let link = wired(blank_painted());
+        let txt = link
+            .call("text_at", json!({"h": "w1", "at": crate::engine::Pointer::Pixel(600.0, 300.0)}), CALL_TIMEOUT)
+            .unwrap();
+        assert_eq!(txt, json!("pane:Pixel(600.0, 300.0)"));
+        let note = perform_settle_call_with_note(
+            &link,
+            "w1",
+            &DAction::Wheel { at: Some(crate::engine::Pointer::Pixel(600.0, 300.0)), dx: 0.0, dy: -400.0, mods: crate::steps::Mods::default() },
+            Some(Duration::from_millis(50)),
+        )
+        .unwrap();
+        assert_eq!(note.as_deref(), Some("scroll: y 80%->50%"));
+        link.pipe.close_now();
     }
 }

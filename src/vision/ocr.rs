@@ -16,12 +16,22 @@ use super::Region;
 use crate::engine::Frame;
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct Word {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct Line {
     pub text: String,
     pub x: f64,
     pub y: f64,
     pub w: f64,
     pub h: f64,
+    pub words: Vec<Word>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,8 +220,45 @@ fn resample(frame: &Frame, r: Region, w: u32, h: u32) -> Vec<u8> {
     buf
 }
 
+/// Rotate `(x, y)` clockwise by `rad` around `(cx, cy)` in Y-down pixel coordinates.
+fn rotate_pt(x: f64, y: f64, cx: f64, cy: f64, sin_a: f64, cos_a: f64) -> (f64, f64) {
+    let dx = x - cx;
+    let dy = y - cy;
+    (cx + dx * cos_a - dy * sin_a, cy + dx * sin_a + dy * cos_a)
+}
+
+/// Undo `Windows.Media.Ocr` `TextAngle` rotation on a word bounding rect so diagonal 3D grids,
+/// charts, or game graphics behind horizontal UI text never shift OCR click coordinates.
+fn unrotate_rect(bx: f64, by: f64, bw: f64, bh: f64, cx: f64, cy: f64, angle_deg: f64) -> (f64, f64, f64, f64) {
+    if angle_deg.abs() <= 0.25 {
+        return (bx, by, bx + bw, by + bh);
+    }
+    let rad = angle_deg.to_radians();
+    let (sin_a, cos_a) = rad.sin_cos();
+    let corners = [
+        rotate_pt(bx, by, cx, cy, sin_a, cos_a),
+        rotate_pt(bx + bw, by, cx, cy, sin_a, cos_a),
+        rotate_pt(bx, by + bh, cx, cy, sin_a, cos_a),
+        rotate_pt(bx + bw, by + bh, cx, cy, sin_a, cos_a),
+    ];
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for (px, py) in corners {
+        x0 = x0.min(px);
+        y0 = y0.min(py);
+        x1 = x1.max(px);
+        y1 = y1.max(py);
+    }
+    (x0, y0, x1, y1)
+}
+
 fn read(engine: &OcrEngine, bmp: &SoftwareBitmap, r: Region, k: f64) -> Result<Vec<Line>, String> {
     let result = engine.RecognizeAsync(bmp).map_err(|e| e.to_string())?.join().map_err(|e| format!("ocr: {e}"))?;
+    let angle_deg = result.TextAngle().and_then(|v| v.Value()).unwrap_or(0.0);
+    let bmp_cx = bmp.PixelWidth().unwrap_or(0) as f64 / 2.0;
+    let bmp_cy = bmp.PixelHeight().unwrap_or(0) as f64 / 2.0;
+    if angle_deg.abs() > 0.5 {
+        crate::log!("ocr TextAngle={angle_deg:.2}deg on {}x{} crop (un-rotating word boxes)", r.w, r.h);
+    }
     let lines = result.Lines().map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     for i in 0..lines.Size().unwrap_or(0) {
@@ -219,18 +266,41 @@ fn read(engine: &OcrEngine, bmp: &SoftwareBitmap, r: Region, k: f64) -> Result<V
         let text = line.Text().map(|t| t.to_string()).unwrap_or_default();
         let Ok(words) = line.Words() else { continue };
         let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+        let mut word_boxes = Vec::with_capacity(words.Size().unwrap_or(0) as usize);
         for j in 0..words.Size().unwrap_or(0) {
-            if let Ok(b) = words.GetAt(j).and_then(|wd| wd.BoundingRect()) {
-                x0 = x0.min(b.X as f64);
-                y0 = y0.min(b.Y as f64);
-                x1 = x1.max((b.X + b.Width) as f64);
-                y1 = y1.max((b.Y + b.Height) as f64);
+            let Ok(wd) = words.GetAt(j) else { continue };
+            if let Ok(b) = wd.BoundingRect() {
+                let (wx0, wy0, wx1, wy1) =
+                    unrotate_rect(b.X as f64, b.Y as f64, b.Width as f64, b.Height as f64, bmp_cx, bmp_cy, angle_deg);
+                x0 = x0.min(wx0);
+                y0 = y0.min(wy0);
+                x1 = x1.max(wx1);
+                y1 = y1.max(wy1);
+                if let Ok(wt) = wd.Text() {
+                    let wt = wt.to_string();
+                    if !wt.is_empty() {
+                        word_boxes.push(Word {
+                            text: wt,
+                            x: r.x as f64 + wx0 * k,
+                            y: r.y as f64 + wy0 * k,
+                            w: (wx1 - wx0).max(1.0) * k,
+                            h: (wy1 - wy0).max(1.0) * k,
+                        });
+                    }
+                }
             }
         }
         if x0 == f64::MAX {
             continue;
         }
-        out.push(Line { text, x: r.x as f64 + x0 * k, y: r.y as f64 + y0 * k, w: (x1 - x0) * k, h: (y1 - y0) * k });
+        out.push(Line {
+            text,
+            x: r.x as f64 + x0 * k,
+            y: r.y as f64 + y0 * k,
+            w: (x1 - x0).max(1.0) * k,
+            h: (y1 - y0).max(1.0) * k,
+            words: word_boxes,
+        });
     }
     Ok(out)
 }
@@ -240,7 +310,7 @@ mod tests {
     use super::*;
 
     fn line(text: &str, x: f64, y: f64) -> Line {
-        Line { text: text.into(), x, y, w: 50.0, h: 16.0 }
+        Line { text: text.into(), x, y, w: 50.0, h: 16.0, words: Vec::new() }
     }
 
     #[test]
@@ -280,5 +350,15 @@ mod tests {
         assert_eq!(script_of_tag("en-US"), Script::Latin);
         assert_eq!(script_of_tag("ru"), Script::Cyrillic);
         assert_eq!(script_of_tag("ja"), Script::Other);
+    }
+
+    #[test]
+    fn unrotate_rect_recovers_blender_delete_button_from_skewed_grid() {
+        // Real observed Blender 5.3 crop (450,200 500x450): diagonal 3D grid induced TextAngle=-11.7deg,
+        // placing Delete at (582,377) instead of true (575,401.5) and Cancel at (674,396) instead of (669,401.5).
+        let (x0, y0, x1, y1) = unrotate_rect(582.0 - 450.0 - 16.0, 377.0 - 200.0 - 7.0, 32.0, 14.0, 250.0, 225.0, -11.7);
+        let (cx, cy) = (450.0 + (x0 + x1) / 2.0, 200.0 + (y0 + y1) / 2.0);
+        assert!((cx - 575.0).abs() < 1.5, "got cx={cx}");
+        assert!((cy - 401.5).abs() < 1.5, "got cy={cy}");
     }
 }

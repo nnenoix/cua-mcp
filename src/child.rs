@@ -741,10 +741,13 @@ fn poll(hwnd: HWND) {
             }
             0 if live.was_connected || live.started.elapsed() > Duration::from_secs(3) => {
                 let reason = get(&live.rdp, "ExtendedDisconnectReason").ok().and_then(|v| i32::try_from(&v).ok()).unwrap_or(-1);
+                let disc = get(&live.rdp, "DisconnectReason").ok().and_then(|v| i32::try_from(&v).ok()).unwrap_or(0);
                 let msg = if live.was_connected {
-                    format!("the child session disconnected (extended reason {reason})")
+                    format!("the child session disconnected (reason {disc}, extended {reason})")
+                } else if disc == 3335 {
+                    "the child session refused the connection (RDP reason 3335: account locked out or TLS/CredSSP handshake failed)".into()
                 } else {
-                    format!("the child session refused the connection (extended reason {reason})")
+                    format!("the child session refused the connection (reason {disc}, extended {reason})")
                 };
                 crate::log!("child session: {msg}");
                 live.host.set(State::Failed(msg.clone()));

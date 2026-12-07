@@ -30,7 +30,7 @@ pub const NATIVE_HOST_NAME: &str = "com.cua_mcp.bridge";
 /// Deterministic Chrome extension ID derived from the RSA public key embedded in `extension/manifest.json`.
 pub const EXTENSION_ID: &str = "ekoeaagpafmimjjofkiolidmomcekiaj";
 /// Version shipped in `extension/manifest.json` and `extension/background.js`.
-pub const EXTENSION_VERSION: &str = "0.3.6";
+pub const EXTENSION_VERSION: &str = "0.3.7";
 
 const EXT_MANIFEST: &str = include_str!("../../extension/manifest.json");
 const EXT_BACKGROUND: &str = include_str!("../../extension/background.js");
@@ -326,6 +326,28 @@ impl Slot {
         }
         None
     }
+
+    fn wait_connected(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let mut s = self.state.lock().unwrap();
+        loop {
+            if s.active.as_ref().is_some_and(|a| a.alive()) {
+                return true;
+            }
+            while !s.standby.is_empty() {
+                let next = s.standby.remove(0);
+                if next.alive() {
+                    s.active = Some(next);
+                    return true;
+                }
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            s = self.arrived.wait_timeout(s, left).unwrap().0;
+        }
+    }
 }
 
 static BRIDGE: Slot = Slot::new();
@@ -336,6 +358,10 @@ pub fn current() -> Option<Arc<BridgeLink>> {
 
 pub fn connected() -> bool {
     current().is_some()
+}
+
+pub fn wait_connected(timeout: Duration) -> bool {
+    BRIDGE.wait_connected(timeout)
 }
 
 pub fn supports_cdp() -> bool {
@@ -532,12 +558,16 @@ pub fn run_native_host(inst: &Instance) -> i32 {
                 let mut stdout = std::io::stdout().lock();
                 let _ = write_native_frame(&mut stdout, br#"{"m":"master_disconnected"}"#);
             }
-            // If our binary was hot-swapped (renamed to *.old*), exit cleanly so Chrome's MV3
-            // extension immediately respawns the new binary from disk.
-            if let Some(n) = std::env::current_exe()
+            // If our binary was hot-swapped on disk (Windows `current_exe()` reads the cached PEB
+            // path, while `pipe::process_path` queries the live NTFS path via QueryFullProcessImageNameW),
+            // exit cleanly so Chrome's MV3 extension immediately respawns the new binary.
+            let live_path = pipe::process_path(std::process::id())
                 .ok()
-                .and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()))
-                && n.contains(".old")
+                .or_else(|| std::env::current_exe().ok().map(|p| p.to_string_lossy().into_owned()));
+            if let Some(n) = live_path
+                .and_then(|p| Path::new(&p).file_name().map(|f| f.to_string_lossy().to_ascii_lowercase()))
+                && n != "cua-mcp.exe"
+                && n != "cua-mcp"
             {
                 crate::log!("native-host: binary was hot-swapped ({n}); exiting so Chrome spawns the new build");
                 break;
@@ -694,6 +724,22 @@ impl Driver for BridgeDriver {
         Ok(self.call_agent(handle, "text", json!([]), T_CALL)?.as_str().unwrap_or("").to_string())
     }
 
+    fn text_at(&self, handle: &str, at: &Pointer) -> Result<String, String> {
+        let args = match at {
+            Pointer::Key(k) => json!([k, null, null]),
+            Pointer::Pixel(x, y) => {
+                let v = self.call_agent(handle, "view", json!([]), T_CALL).ok();
+                let dpr = v
+                    .as_ref()
+                    .and_then(|x| x["dpr"].as_f64())
+                    .filter(|d| d.is_finite() && *d > 0.0)
+                    .unwrap_or(1.0);
+                json!([null, x / dpr, y / dpr])
+            }
+        };
+        Ok(self.call_agent(handle, "textIn", args, T_CALL)?.as_str().unwrap_or("").to_string())
+    }
+
     fn perform(&self, handle: &str, action: &DAction) -> Result<(), String> {
         let btn_name = |button: &Button| match button {
             Button::Left => "left",
@@ -721,9 +767,21 @@ impl Driver for BridgeDriver {
                 let v = self.call_agent(handle, "actHover", args, T_CALL)?;
                 check_agent_ok(&v)
             }
-            DAction::Drag { from, to, button, mods, .. } => {
+            DAction::Drag { from, to, button, mods, path, .. } => {
                 let b = btn_name(button);
                 let mj = json!({"ctrl": mods.ctrl, "alt": mods.alt, "shift": mods.shift, "meta": mods.meta});
+                if !path.is_empty() {
+                    let first = path[0];
+                    let v = self.call_agent(handle, "actMouse", json!([null, first.0, first.1, b, true, mj]), T_CALL)?;
+                    check_agent_ok(&v)?;
+                    for &(px, py) in &path[1..] {
+                        let v = self.call_agent(handle, "actHover", json!([null, px, py]), T_CALL)?;
+                        check_agent_ok(&v)?;
+                    }
+                    let last = *path.last().unwrap();
+                    let v = self.call_agent(handle, "actMouse", json!([null, last.0, last.1, b, false, mj]), T_CALL)?;
+                    return check_agent_ok(&v);
+                }
                 let (fk, fx, fy) = match from {
                     Pointer::Key(k) => (Value::from(k.as_str()), 0.0, 0.0),
                     Pointer::Pixel(x, y) => (Value::Null, *x, *y),
@@ -788,8 +846,12 @@ impl Driver for BridgeDriver {
                     Some(e) => Err(e.to_string()),
                 }
             }
-            DAction::Wheel { dx, dy, .. } => {
-                let v = self.call_agent(handle, "actWheel", json!([dx, dy]), T_CALL)?;
+            DAction::Wheel { at, dx, dy, .. } => {
+                let args = match at {
+                    Some(Pointer::Pixel(x, y)) => json!([dx, dy, x, y]),
+                    _ => json!([dx, dy]),
+                };
+                let v = self.call_agent(handle, "actWheel", args, T_CALL)?;
                 check_agent_ok(&v)
             }
             DAction::Select { key, option } => {

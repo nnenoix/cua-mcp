@@ -189,8 +189,21 @@ pub fn is_non_app_window_class(cls: &str) -> bool {
     )
 }
 
+/// True when an owned top-level window is a genuine titled secondary application frame (e.g.
+/// Blender `Window -> New Window`, detached IDE/DAW/graphics windows) rather than a transient
+/// popup, tooltip, or `#32770` modal dialog (which UIA already folds into its owner).
+pub fn is_secondary_app_window(class: &str, style: u32, ex_style: u32, w: i32, h: i32) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::WS_CAPTION;
+    class != "#32770"
+        && (style & WS_CAPTION.0 == WS_CAPTION.0)
+        && (ex_style & WS_EX_TOOLWINDOW.0 == 0)
+        && w >= 200
+        && h >= 150
+}
+
 /// Top-level windows a person would call "an app window".
 pub fn app_windows() -> Vec<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::GWL_STYLE;
     unsafe extern "system" fn cb(h: HWND, l: LPARAM) -> BOOL {
         let v = unsafe { &mut *(l.0 as *mut Vec<HWND>) };
         v.push(h);
@@ -205,19 +218,24 @@ pub fn app_windows() -> Vec<HWND> {
             if !IsWindowVisible(h).as_bool() || is_cloaked(h) {
                 return false;
             }
-            if is_non_app_window_class(&class(h)) {
+            let cls = class(h);
+            if is_non_app_window_class(&cls) {
                 return false;
             }
             let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
             if ex & WS_EX_TOOLWINDOW.0 != 0 && ex & WS_EX_NOACTIVATE.0 != 0 {
                 return false;
             }
-            if GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) && GetAncestor(h, GA_ROOTOWNER) != h {
-                return false;
-            }
             let mut r = RECT::default();
             let _ = GetWindowRect(h, &mut r);
-            (r.right - r.left) >= 50 && (r.bottom - r.top) >= 30 && !title(h).is_empty()
+            let (w, hh) = (r.right - r.left, r.bottom - r.top);
+            if GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid()) && GetAncestor(h, GA_ROOTOWNER) != h {
+                let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+                if !is_secondary_app_window(&cls, style, ex, w, hh) {
+                    return false;
+                }
+            }
+            w >= 50 && hh >= 30 && !title(h).is_empty()
         })
         .collect()
 }
@@ -857,6 +875,15 @@ mod tests {
         assert!(!is_popup("#32770", (WS_POPUP | WS_CAPTION).0, true), "a dialog");
         assert!(!is_popup("FxWin32", WS_OVERLAPPEDWINDOW.0, true), "a main window");
         assert!(!is_popup("Button", WS_CHILD.0, true), "a control");
+    }
+
+    #[test]
+    fn owned_titled_secondary_app_windows_are_admitted_while_dialogs_and_popups_stay_hidden() {
+        assert!(super::is_secondary_app_window("GHOST_WindowClass", WS_OVERLAPPEDWINDOW.0, 0, 1280, 720));
+        assert!(!super::is_secondary_app_window("#32770", (WS_POPUP | WS_CAPTION).0, 0, 800, 600));
+        assert!(!super::is_secondary_app_window("GHOST_WindowClass", WS_POPUP.0, 0, 400, 300));
+        assert!(!super::is_secondary_app_window("GHOST_WindowClass", WS_OVERLAPPEDWINDOW.0, super::WS_EX_TOOLWINDOW.0, 400, 300));
+        assert!(!super::is_secondary_app_window("GHOST_WindowClass", WS_OVERLAPPEDWINDOW.0, 0, 120, 80));
     }
 
     #[test]

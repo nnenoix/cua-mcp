@@ -53,10 +53,26 @@ impl DesktopDriver {
                 let (x, y) = self.screen_point(handle, at)?;
                 input::move_to(x, y)
             }
-            DAction::Drag { from, to, button, mods, duration_ms, human } => {
-                let p1 = self.screen_point(handle, from)?;
-                let p2 = self.screen_point(handle, to)?;
-                input::drag(p1, p2, *button, *mods, *duration_ms, *human)
+            DAction::Drag { from, to, button, mods, duration_ms, human, relative, path } => {
+                if !path.is_empty() {
+                    let (cx, cy, _, _) = win::client_rect_screen(h).ok_or("window is gone")?;
+                    let pts: Vec<(i32, i32)> = path.iter().map(|&(x, y)| (cx + x.round() as i32, cy + y.round() as i32)).collect();
+                    input::drag_path(&pts, *button, *mods, *duration_ms)
+                } else if *relative {
+                    let p1 = self.screen_point(handle, from)?;
+                    let delta = match to {
+                        Pointer::Pixel(dx, dy) => (dx.round() as i32, dy.round() as i32),
+                        other => {
+                            let p2 = self.screen_point(handle, other)?;
+                            (p2.0 - p1.0, p2.1 - p1.1)
+                        }
+                    };
+                    input::drag(p1, delta, *button, *mods, *duration_ms, false, true)
+                } else {
+                    let p1 = self.screen_point(handle, from)?;
+                    let p2 = self.screen_point(handle, to)?;
+                    input::drag(p1, p2, *button, *mods, *duration_ms, *human, false)
+                }
             }
             DAction::MouseDown { at, button, mods } => {
                 let (x, y) = self.screen_point(handle, at)?;
@@ -66,25 +82,89 @@ impl DesktopDriver {
                 let (x, y) = self.screen_point(handle, at)?;
                 input::mouse_up(x, y, *button, *mods)
             }
-            DAction::Type { into, text, .. } => {
+            DAction::Type { into, text, keystrokes, clear } => {
+                // Classic Win32 `Edit` controls (e.g. #32770 File Open/Save "File name:", Explorer
+                // address bar, Run dialog) ignore Ctrl+A or get hijacked by Shell AutoComplete during
+                // SendInput bursts. Set their text atomically via EM_SETSEL + EM_REPLACESEL.
+                let mut target_edit: Option<HWND> = None;
                 if let Some(k) = into {
+                    if !*keystrokes
+                        && let Ok(el) = self.element(handle, k)
+                        && let Some(nh) = Self::native_hwnd(&el)
+                        && matches!(win::class(nh).as_str(), "Edit" | "RichEditD2DPT")
+                    {
+                        target_edit = Some(nh);
+                    }
                     let (x, y) = self.screen_point(handle, &Pointer::Key(k.clone()))?;
                     input::click(x, y, Button::Left, 1, Mods::default())?;
+                } else if !*keystrokes
+                    && let Some(f) = focus_of(h)
+                    && matches!(win::class(f).as_str(), "Edit" | "RichEditD2DPT")
+                {
+                    target_edit = Some(f);
                 }
-                // Windows 11 RichEditD2DPT (Notepad) coalesces SendInput VK_PACKET bursts and drops
-                // long async PostMessageW(WM_CHAR) bursts; synchronous SendMessageTimeoutW(WM_CHAR)
-                // waits for each character to be processed and is lossless for arbitrarily long text.
-                if focus_of(h).is_some_and(|f| win::class(f) == "RichEditD2DPT") {
-                    self.send_chars(handle, text)
+                if let Some(edit_hwnd) = target_edit {
+                    return self.replace_edit_text(edit_hwnd, text, *clear);
+                }
+                if *clear {
+                    if let Ok(ca) = Chord::parse("Ctrl+a") {
+                        let _ = input::chord(&ca);
+                    }
+                    if let Ok(bs) = Chord::parse("Backspace") {
+                        let _ = input::chord(&bs);
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                // On layout mismatch (e.g. English text on Russian HKL or Cyrillic on English HKL),
+                // OpenGL/SDL/GHOST apps silently drop `KEYEVENTF_UNICODE` while accepting spaces/digits.
+                // Route through isolated clipboard paste atomically unless raw `keystrokes` were asked.
+                if !*keystrokes && !text.is_empty() && input::has_unmappable_chars(text) {
+                    let fg = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+                    if win::class(fg) != "ConsoleWindowClass" {
+                        let saved = input::read_clipboard().ok();
+                        if input::write_clipboard(text).is_ok()
+                            && let Ok(paste) = Chord::parse("Ctrl+v")
+                            && input::chord(&paste).is_ok()
+                        {
+                            std::thread::sleep(Duration::from_millis(45));
+                            if let Some(old) = saved {
+                                let _ = input::write_clipboard(&old);
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+                input::type_text(text)
+            }
+            DAction::InjectFile { into, files, drop } => {
+                if *drop {
+                    let (x, y) = match into {
+                        Some(k) => self.screen_point(handle, &Pointer::Key(k.clone()))?,
+                        None => {
+                            let (cx, cy, cw, ch) = win::client_rect_screen(h).ok_or("window is gone")?;
+                            (cx + cw / 2, cy + ch / 2)
+                        }
+                    };
+                    input::drop_files_ole(files, x, y)
                 } else {
-                    input::type_text(text)
+                    if let Some(k) = into {
+                        let (x, y) = self.screen_point(handle, &Pointer::Key(k.clone()))?;
+                        input::click(x, y, Button::Left, 1, Mods::default())?;
+                        std::thread::sleep(Duration::from_millis(30));
+                    }
+                    input::write_clipboard_files(files)?;
+                    let paste = Chord::parse("Ctrl+v")?;
+                    input::chord(&paste)?;
+                    std::thread::sleep(Duration::from_millis(80));
+                    Ok(())
                 }
             }
-            DAction::InjectFile { .. } => Err("paste_file/drop_file works on browser tabs only".into()),
             DAction::Key { chord } => input::chord(chord),
             DAction::KeyDown { chord } => input::key_down(chord),
             DAction::KeyUp { chord } => input::key_up(chord),
             DAction::Wheel { at, dx, dy, mods } => {
+                let sc = if mods.is_empty() { self.scroll_container_at(handle, at.as_ref()) } else { None };
+                let before = sc.as_ref().and_then(read_uia_scroll_pct);
                 let (x, y) = match at {
                     Some(p) => self.screen_point(handle, p)?,
                     None => {
@@ -93,7 +173,11 @@ impl DesktopDriver {
                     }
                 };
                 input::move_to(x, y)?;
-                input::wheel(*dx, *dy, *mods)
+                input::wheel(*dx, *dy, *mods)?;
+                if let (Some(sc), Some(b)) = (sc.as_ref(), before) {
+                    self.record_uia_scroll_note(handle, sc, b, *dx, *dy);
+                }
+                Ok(())
             }
             DAction::ScrollTo { .. } | DAction::Select { .. } | DAction::Navigate { .. } => unreachable!("handled above"),
         }
@@ -315,19 +399,24 @@ impl DesktopDriver {
 
     /// Insert text into a Win32 RichEdit control (`RichEditD2DPT`, Windows 11 Notepad): tries
     /// cross-process `EM_REPLACESEL` first (single atomic message, millisecond latency, preserves
-    /// `\r\n` newlines and Unicode without dropping characters), falling back to synchronous
-    /// `WM_CHAR` + `VK_RETURN` if the control declines `EM_REPLACESEL`.
-    fn send_chars(&self, handle: &str, text: &str) -> Result<(), String> {
+    /// Atomically replace (when `clear`) or insert `text` into a classic Win32 `Edit` / `RichEditD2DPT`
+    /// control via `EM_SETSEL` + `EM_REPLACESEL`, immune to Russian keyboard layout and Shell AutoComplete.
+    fn replace_edit_text(&self, edit_hwnd: HWND, text: &str, clear: bool) -> Result<(), String> {
         use windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN;
+        const EM_SETSEL: u32 = 0x00B1;
         const EM_REPLACESEL: u32 = 0x00C2;
-        let h = hwnd(handle)?;
-        let focus = focus_of(h).unwrap_or(h);
+        if clear {
+            let mut r = 0usize;
+            unsafe {
+                let _ = SendMessageTimeoutW(edit_hwnd, EM_SETSEL, WPARAM(0), LPARAM(-1), SMTO_ABORTIFHUNG, 1000, Some(&mut r));
+            }
+        }
         let crlf = normalize_crlf(text);
         let wide: Vec<u16> = crlf.encode_utf16().chain(Some(0)).collect();
         let mut res = 0usize;
         let ok = unsafe {
             SendMessageTimeoutW(
-                focus,
+                edit_hwnd,
                 EM_REPLACESEL,
                 WPARAM(1),
                 LPARAM(wide.as_ptr() as isize),
@@ -339,12 +428,29 @@ impl DesktopDriver {
         if ok.0 != 0 {
             return Ok(());
         }
+        if clear {
+            let mut r = 0usize;
+            let set = unsafe {
+                SendMessageTimeoutW(
+                    edit_hwnd,
+                    WM_SETTEXT,
+                    WPARAM(0),
+                    LPARAM(wide.as_ptr() as isize),
+                    SMTO_ABORTIFHUNG,
+                    2000,
+                    Some(&mut r),
+                )
+            };
+            if set.0 != 0 {
+                return Ok(());
+            }
+        }
         for ch in text.chars() {
             if ch == '\n' {
                 let mut r = 0usize;
                 unsafe {
-                    let _ = SendMessageTimeoutW(focus, WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(1), SMTO_ABORTIFHUNG, 1000, Some(&mut r));
-                    let _ = SendMessageTimeoutW(focus, WM_KEYUP, WPARAM(VK_RETURN.0 as usize), LPARAM(0xC000_0001u32 as isize), SMTO_ABORTIFHUNG, 1000, Some(&mut r));
+                    let _ = SendMessageTimeoutW(edit_hwnd, WM_KEYDOWN, WPARAM(VK_RETURN.0 as usize), LPARAM(1), SMTO_ABORTIFHUNG, 1000, Some(&mut r));
+                    let _ = SendMessageTimeoutW(edit_hwnd, WM_KEYUP, WPARAM(VK_RETURN.0 as usize), LPARAM(0xC000_0001u32 as isize), SMTO_ABORTIFHUNG, 1000, Some(&mut r));
                 }
                 continue;
             }
@@ -354,9 +460,9 @@ impl DesktopDriver {
             let mut b = [0u16; 2];
             for u in ch.encode_utf16(&mut b) {
                 let mut r = 0usize;
-                let sent = unsafe { SendMessageTimeoutW(focus, WM_CHAR, WPARAM(*u as usize), LPARAM(1), SMTO_ABORTIFHUNG, 1000, Some(&mut r)) };
+                let sent = unsafe { SendMessageTimeoutW(edit_hwnd, WM_CHAR, WPARAM(*u as usize), LPARAM(1), SMTO_ABORTIFHUNG, 1000, Some(&mut r)) };
                 if sent.0 == 0 {
-                    return Err("the control did not accept text input".into());
+                    return input::type_text(text);
                 }
             }
         }
@@ -516,23 +622,43 @@ impl DesktopDriver {
         }
     }
 
-    fn wheel(&self, handle: &str, dx: f64, dy: f64) -> Result<(), String> {
-        ensure_mta();
-        let h = hwnd(handle)?;
-        let u = &self.uia.0;
+    fn wheel_on_pattern(&self, sc: &IUIAutomationElement, dx: f64, dy: f64) -> Result<(), String> {
         unsafe {
-            let root = u.auto.ElementFromHandle(h).map_err(|e| e.to_string())?;
-            let cond = u.auto.CreatePropertyCondition(UIA_IsScrollPatternAvailablePropertyId, &VARIANT::from(true)).map_err(|e| e.to_string())?;
-            let sc = root.FindFirst(TreeScope_Subtree, &cond).map_err(|_| "nothing scrollable in this window".to_string())?;
             let p = sc.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId).map_err(|e| e.to_string())?;
-            let steps = |d: f64| ((d.abs() / 100.0).ceil() as i32).max(if d != 0.0 { 1 } else { 0 });
-            let amt = |d: f64| if d > 0.0 { ScrollAmount_SmallIncrement } else { ScrollAmount_SmallDecrement };
-            for _ in 0..steps(dy) {
-                p.Scroll(ScrollAmount_NoAmount, amt(dy)).map_err(|e| e.to_string())?;
+            let (v_amt, v_steps) = uia_scroll_steps(dy);
+            for _ in 0..v_steps {
+                p.Scroll(ScrollAmount_NoAmount, v_amt).map_err(|e| e.to_string())?;
             }
-            for _ in 0..steps(dx) {
-                p.Scroll(amt(dx), ScrollAmount_NoAmount).map_err(|e| e.to_string())?;
+            let (h_amt, h_steps) = uia_scroll_steps(dx);
+            for _ in 0..h_steps {
+                p.Scroll(h_amt, ScrollAmount_NoAmount).map_err(|e| e.to_string())?;
             }
+        }
+        Ok(())
+    }
+
+    fn record_uia_scroll_note(&self, handle: &str, sc: &IUIAutomationElement, before: (f64, f64), dx: f64, dy: f64) {
+        let mut after = read_uia_scroll_pct(sc);
+        if after == Some(before) {
+            std::thread::sleep(Duration::from_millis(30));
+            after = read_uia_scroll_pct(sc);
+        }
+        if let Some(a) = after
+            && let Some(note) = format_uia_scroll_note(before, a, dx, dy)
+        {
+            self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).insert(handle.to_string(), note);
+        }
+    }
+
+    fn wheel(&self, handle: &str, at: Option<&Pointer>, dx: f64, dy: f64) -> Result<(), String> {
+        ensure_mta();
+        let sc = self
+            .scroll_container_at(handle, at)
+            .ok_or_else(|| "nothing scrollable in this window".to_string())?;
+        let before = read_uia_scroll_pct(&sc);
+        self.wheel_on_pattern(&sc, dx, dy)?;
+        if let Some(b) = before {
+            self.record_uia_scroll_note(handle, &sc, b, dx, dy);
         }
         Ok(())
     }
@@ -799,6 +925,8 @@ impl DesktopDriver {
             DAction::KeyDown { chord } => vf.key_state(chord, true),
             DAction::KeyUp { chord } => vf.key_state(chord, false),
             DAction::Wheel { at, dx, dy, mods } => {
+                let sc = if mods.is_empty() { self.scroll_container_at(handle, at.as_ref()) } else { None };
+                let before = sc.as_ref().and_then(read_uia_scroll_pct);
                 let (x, y) = match at {
                     Some(p) => self.vfocus_client_point(handle, p)?,
                     None => {
@@ -807,7 +935,11 @@ impl DesktopDriver {
                         scale_point(cw / 2, ch / 2, win::logical_scale(h))
                     }
                 };
-                vf.wheel(x, y, wheel_delta_from_px(*dx, false), wheel_delta_from_px(*dy, true), *mods)
+                vf.wheel(x, y, wheel_delta_from_px(*dx, false), wheel_delta_from_px(*dy, true), *mods)?;
+                if let (Some(sc), Some(b)) = (sc.as_ref(), before) {
+                    self.record_uia_scroll_note(handle, sc, b, *dx, *dy);
+                }
+                Ok(())
             }
             other => self.perform_inner(handle, other),
         }
@@ -884,26 +1016,100 @@ impl DesktopDriver {
             }
             DAction::Type { into: Some(k), text, .. } => self.set_text(handle, k, text),
             DAction::Type { into: None, text, .. } => self.post_chars(handle, text),
-            DAction::InjectFile { .. } => Err("paste_file/drop_file works on browser tabs only".into()),
+            DAction::InjectFile { .. } => {
+                Err("paste_file/drop_file needs real input; use target isolate (child session) for this app".into())
+            }
             DAction::Key { chord } => self.post_key(handle, chord),
             DAction::KeyDown { chord } => self.post_key_state(handle, chord, true),
             DAction::KeyUp { chord } => self.post_key_state(handle, chord, false),
             DAction::ScrollTo { key } => self.scroll_into_view(handle, key),
             DAction::Wheel { at, dx, dy, mods } => {
                 if let Some(p) = at {
+                    let sc = if mods.is_empty() { self.scroll_container_at(handle, Some(p)) } else { None };
+                    let before = sc.as_ref().and_then(read_uia_scroll_pct);
                     let (h, x, y) = self.client_point(handle, p)?;
-                    post_wheel(h, x, y, *dx, *dy, *mods)
+                    post_wheel(h, x, y, *dx, *dy, *mods)?;
+                    if let (Some(sc), Some(b)) = (sc.as_ref(), before) {
+                        std::thread::sleep(Duration::from_millis(25));
+                        let after = read_uia_scroll_pct(sc);
+                        // UWP/WinUI/XAML panes silently swallow background WM_MOUSEWHEEL; fall back
+                        // automatically to UIA IUIAutomationScrollPattern on the exact pane under `at`.
+                        let (b_axis, d_axis) = if dy.abs() >= dx.abs() { (b.0, *dy) } else { (b.1, *dx) };
+                        let stuck = after.is_some_and(|a| {
+                            let a_axis = if dy.abs() >= dx.abs() { a.0 } else { a.1 };
+                            b_axis >= 0.0
+                                && (a_axis - b_axis).abs() < 0.05
+                                && !((d_axis < 0.0 && b_axis <= 0.1) || (d_axis > 0.0 && b_axis >= 99.9))
+                        });
+                        if stuck {
+                            let _ = self.wheel_on_pattern(sc, *dx, *dy);
+                        }
+                        self.record_uia_scroll_note(handle, sc, b, *dx, *dy);
+                    }
+                    Ok(())
                 } else if !mods.is_empty() {
                     let h = hwnd(handle)?;
                     let (_, _, cw, ch) = win::client_rect_screen(h).ok_or("window is gone")?;
                     post_wheel(h, cw / 2, ch / 2, *dx, *dy, *mods)
                 } else {
-                    self.wheel(handle, *dx, *dy)
+                    self.wheel(handle, None, *dx, *dy)
                 }
             }
             DAction::Select { key, option } => self.select_option(handle, key, option),
             DAction::Navigate { .. } => Err("navigate works on browser tabs".into()),
         }
+    }
+}
+
+fn read_uia_scroll_pct(sc: &IUIAutomationElement) -> Option<(f64, f64)> {
+    unsafe {
+        let p = sc.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId).ok()?;
+        let v = p.CurrentVerticalScrollPercent().unwrap_or(-1.0);
+        let h = p.CurrentHorizontalScrollPercent().unwrap_or(-1.0);
+        Some((v, h))
+    }
+}
+
+fn uia_scroll_steps(d: f64) -> (ScrollAmount, i32) {
+    if d == 0.0 {
+        return (ScrollAmount_NoAmount, 0);
+    }
+    if d.abs() >= 400.0 {
+        let amt = if d > 0.0 { ScrollAmount_LargeIncrement } else { ScrollAmount_LargeDecrement };
+        let steps = ((d.abs() / 400.0).round() as i32).clamp(1, 6);
+        (amt, steps)
+    } else {
+        let amt = if d > 0.0 { ScrollAmount_SmallIncrement } else { ScrollAmount_SmallDecrement };
+        let steps = ((d.abs() / 100.0).ceil() as i32).clamp(1, 6);
+        (amt, steps)
+    }
+}
+
+fn format_uia_scroll_note(b: (f64, f64), a: (f64, f64), dx: f64, dy: f64) -> Option<String> {
+    let (axis, bp, ap, d) = if dy.abs() >= dx.abs() { ('y', b.0, a.0, dy) } else { ('x', b.1, a.1, dx) };
+    if bp < 0.0 && ap < 0.0 {
+        return None;
+    }
+    let bi = bp.clamp(0.0, 100.0).round() as i64;
+    let ai = ap.clamp(0.0, 100.0).round() as i64;
+    if (ap - bp).abs() < 0.05 {
+        let edge = if ai <= 0 && d < 0.0 {
+            ", at top"
+        } else if ai >= 100 && d > 0.0 {
+            ", at bottom"
+        } else {
+            ""
+        };
+        Some(format!("scroll: no movement ({axis}={ai}%{edge})"))
+    } else {
+        let edge = if ai <= 0 {
+            " (at top)"
+        } else if ai >= 100 {
+            " (at bottom)"
+        } else {
+            ""
+        };
+        Some(format!("scroll: {axis} {bi}%->{ai}%{edge}"))
     }
 }
 
@@ -926,7 +1132,7 @@ mod tests {
             DAction::Click { at: Pointer::Key("e1".into()), button: Button::Left, count: 1, mods: m },
             DAction::Click { at: at(), button: Button::Right, count: 2, mods: m },
             DAction::MouseDown { at: at(), button: Button::Left, mods: m },
-            DAction::Drag { from: at(), to: at(), button: Button::Left, mods: m, duration_ms: None, human: false },
+            DAction::Drag { from: at(), to: at(), button: Button::Left, mods: m, duration_ms: None, human: false, relative: false, path: Vec::new() },
         ] {
             assert!(presses_pointer(&a), "{a:?}");
         }
@@ -935,7 +1141,7 @@ mod tests {
             DAction::Hover { at: at() },
             DAction::Key { chord: chord.clone() },
             DAction::KeyDown { chord },
-            DAction::Type { into: None, text: "hi".into(), keystrokes: false },
+            DAction::Type { into: None, text: "hi".into(), keystrokes: false, clear: false },
             DAction::Wheel { at: Some(at()), dx: 0.0, dy: 120.0, mods: m },
             DAction::Select { key: "e2".into(), option: "x".into() },
         ] {
@@ -1010,5 +1216,20 @@ mod tests {
         assert_eq!(scale_point(150, 300, 1.5), (100, 200));
         assert_eq!(scale_point(100, 200, 1.0), (100, 200));
         assert_eq!(scale_point(100, 200, 0.0), (100, 200));
+    }
+
+    #[test]
+    fn uia_scroll_helpers_step_and_format_telemetry() {
+        assert_eq!(uia_scroll_steps(0.0), (ScrollAmount_NoAmount, 0));
+        assert_eq!(uia_scroll_steps(-120.0), (ScrollAmount_SmallDecrement, 2));
+        assert_eq!(uia_scroll_steps(-800.0), (ScrollAmount_LargeDecrement, 2));
+        assert_eq!(uia_scroll_steps(450.0), (ScrollAmount_LargeIncrement, 1));
+        assert_eq!(format_uia_scroll_note((85.0, -1.0), (62.0, -1.0), 0.0, -600.0).as_deref(), Some("scroll: y 85%->62%"));
+        assert_eq!(format_uia_scroll_note((12.0, -1.0), (0.0, -1.0), 0.0, -600.0).as_deref(), Some("scroll: y 12%->0% (at top)"));
+        assert_eq!(
+            format_uia_scroll_note((0.0, -1.0), (0.0, -1.0), 0.0, -600.0).as_deref(),
+            Some("scroll: no movement (y=0%, at top)")
+        );
+        assert_eq!(format_uia_scroll_note((-1.0, -1.0), (-1.0, -1.0), 0.0, -600.0), None);
     }
 }

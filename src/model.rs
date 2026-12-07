@@ -310,6 +310,40 @@ pub fn clip(s: &str, max: usize) -> String {
     out
 }
 
+/// Multi-line counterpart to [`clip`]: collapses horizontal whitespace inside each line and drops
+/// blank lines, while preserving `\n` boundaries so chats, feeds and tables stay readable.
+pub fn clip_lines(s: &str, max: usize) -> String {
+    let mut out = String::with_capacity(s.len().min(max * 4));
+    let mut count = 0usize;
+    let mut prev = String::new();
+    for raw_line in s.lines() {
+        // Strip Private Use Area icon-font glyphs (Material/FontAwesome/Telegram icons) and collapse runs.
+        let filtered: String = raw_line.chars().filter(|c| !('\u{E000}'..='\u{F8FF}').contains(c)).collect();
+        let cleaned = filtered.split_whitespace().collect::<Vec<_>>().join(" ");
+        if cleaned.is_empty() || cleaned == prev {
+            continue;
+        }
+        if !out.is_empty() {
+            if count + 1 >= max {
+                out.push('…');
+                return out;
+            }
+            out.push('\n');
+            count += 1;
+        }
+        for ch in cleaned.chars() {
+            if count >= max {
+                out.push('…');
+                return out;
+            }
+            out.push(ch);
+            count += 1;
+        }
+        prev = cleaned;
+    }
+    out
+}
+
 fn quote(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {
