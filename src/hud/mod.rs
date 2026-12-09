@@ -363,10 +363,49 @@ pub fn status() -> Value {
     })
 }
 
+fn game_stem(s: &str) -> &str {
+    let base = s.rsplit(['\\', '/']).next().unwrap_or(s).trim();
+    if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    }
+}
+
+/// True when `exe` (filename, path, or bare stem) matches any configured game in `games`.
+pub fn matches_game(exe: &str, games: &[String]) -> bool {
+    let stem = game_stem(exe);
+    !stem.is_empty() && games.iter().any(|g| game_stem(g).eq_ignore_ascii_case(stem))
+}
+
+/// First process name in `procs` matching `games` (testable pure helper).
+pub fn running_game_in<I, S>(procs: I, games: &[String]) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    if games.is_empty() {
+        return None;
+    }
+    for p in procs {
+        let s = p.as_ref();
+        if matches_game(s, games) {
+            return Some(s.rsplit(['\\', '/']).next().unwrap_or(s).to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Any configured game process currently alive on the system (even if windowed/alt-tabbed/minimized).
+/// Uses Toolhelp process snapshot without opening handles to the game process.
+pub fn running_game(games: &[String]) -> Option<String> {
+    running_game_in(crate::win::running_processes().into_iter().map(|(_, n)| n), games)
+}
+
 /// Why the HUD must stay hidden, if it must: a listed game or any full-screen app in front, or
 /// nobody can see the screen. `quns` is SHQueryUserNotificationState.
 pub fn hide_reason(fg_exe: &str, quns: i32, games: &[String]) -> Option<String> {
-    if !fg_exe.is_empty() && games.iter().any(|g| g.eq_ignore_ascii_case(fg_exe)) {
+    if matches_game(fg_exe, games) {
         return Some(format!("{} is in front", fg_exe.to_lowercase()));
     }
     match quns {
@@ -383,6 +422,12 @@ pub fn foreground_blocker(games: &[String]) -> Option<String> {
     let exe = if fg.is_invalid() { String::new() } else { crate::win::exe_name(&crate::win::process_path(crate::win::pid_of(fg))) };
     let quns = unsafe { SHQueryUserNotificationState() }.map_or(5, |q| q.0);
     hide_reason(&exe, quns, games)
+}
+
+/// Why background worker concurrency and network bursts should throttle down: a full-screen app owns
+/// the screen, or a configured game process is running anywhere (including borderless alt-tabbed).
+pub fn resource_cap_reason(games: &[String]) -> Option<String> {
+    foreground_blocker(games).or_else(|| running_game(games).map(|g| format!("{g} is running")))
 }
 
 fn hidden_now(hud: &Hud) -> Option<String> {
@@ -872,5 +917,24 @@ mod tests {
             let _ = DestroyWindow(cover);
             let _ = DestroyWindow(target);
         }
+    }
+
+    #[test]
+    fn background_and_stem_game_matching_catches_windowed_alt_tabbed_games() {
+        let games = vec!["dota2.exe".to_string(), "cs2".to_string()];
+        assert!(matches_game("dota2.exe", &games));
+        assert!(matches_game("DOTA2", &games));
+        assert!(matches_game(r"C:\Steam\steamapps\common\dota 2 beta\game\bin\win64\dota2.exe", &games));
+        assert!(matches_game("cs2.exe", &games));
+        assert!(!matches_game("chrome.exe", &games));
+        assert!(!matches_game("dota2_helper.exe", &games));
+        assert!(!matches_game("", &games));
+
+        assert_eq!(
+            running_game_in(["explorer.exe", "chrome.exe", "Dota2.exe"], &games),
+            Some("dota2.exe".to_string())
+        );
+        assert_eq!(running_game_in(["explorer.exe", "chrome.exe"], &games), None);
+        assert_eq!(hide_reason("dota2", 5, &games), Some("dota2 is in front".to_string()));
     }
 }

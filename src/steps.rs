@@ -373,11 +373,20 @@ pub enum TypeMode {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    Click { at: Point, button: Button, count: u8, mods: Mods },
-    Hover { at: Point },
-    Drag { from: Point, to: Point, button: Button, mods: Mods, duration_ms: Option<u64>, relative: bool, path: Vec<(f64, f64)> },
-    MouseDown { at: Point, button: Button, mods: Mods },
-    MouseUp { at: Point, button: Button, mods: Mods },
+    Click { at: Point, button: Button, count: u8, mods: Mods, warp: bool },
+    Hover { at: Point, warp: bool },
+    Drag {
+        from: Point,
+        to: Point,
+        button: Button,
+        mods: Mods,
+        duration_ms: Option<u64>,
+        relative: bool,
+        path: Vec<(f64, f64)>,
+        warp: bool,
+    },
+    MouseDown { at: Point, button: Button, mods: Mods, warp: bool },
+    MouseUp { at: Point, button: Button, mods: Mods, warp: bool },
     /// `into: None` types at the current focus.
     Type { into: Option<ElemRef>, text: String, mode: TypeMode, clear: bool, submit: Option<Chord> },
     /// One or more chords pressed in sequence (supports `Ctrl+a Backspace` and `Backspace*10`).
@@ -408,6 +417,8 @@ pub enum Button {
     Forward,
 }
 
+pub const MAX_REPEAT: u32 = 25;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Step {
     pub op: Op,
@@ -416,6 +427,16 @@ pub struct Step {
     pub expect: Option<Expect>,
     /// Optional per-step target override for multi-target `act` batches.
     pub target_id: Option<String>,
+    /// Run step only when current visible text / labels contain this substring.
+    pub if_text: Option<String>,
+    /// Run step only when current visible text / labels do NOT contain this substring.
+    pub if_not_text: Option<String>,
+    /// Continue batch instead of failing when this step fails (except security/cancel refusals).
+    pub optional: bool,
+    /// Bounded repeat count (`1..=MAX_REPEAT`), optionally paired with `until`.
+    pub repeat: Option<u32>,
+    /// Stop repeating once this condition holds (checked before state loops, after transition loops).
+    pub until: Option<Expect>,
 }
 
 impl Step {
@@ -424,7 +445,7 @@ impl Step {
         let mut v = Vec::new();
         match &self.action {
             Action::Click { at: Point::Element(id), .. }
-            | Action::Hover { at: Point::Element(id) }
+            | Action::Hover { at: Point::Element(id), .. }
             | Action::MouseDown { at: Point::Element(id), .. }
             | Action::MouseUp { at: Point::Element(id), .. }
             | Action::Wheel { at: Some(Point::Element(id)), .. }
@@ -458,6 +479,9 @@ impl Step {
         if let Some(e) = &self.expect {
             v.extend(cond_id(e));
         }
+        if let Some(u) = &self.until {
+            v.extend(cond_id(u));
+        }
         v
     }
 
@@ -465,7 +489,7 @@ impl Step {
     pub fn name_ref(&self) -> Option<&str> {
         match &self.action {
             Action::Click { at: Point::Named(n), .. }
-            | Action::Hover { at: Point::Named(n) }
+            | Action::Hover { at: Point::Named(n), .. }
             | Action::Drag { from: Point::Named(n), .. }
             | Action::MouseDown { at: Point::Named(n), .. }
             | Action::MouseUp { at: Point::Named(n), .. }
@@ -498,7 +522,7 @@ impl Step {
     pub fn with_id(&self, id: u32) -> Step {
         let mut s = self.clone();
         match &mut s.action {
-            Action::Click { at, .. } | Action::Hover { at } | Action::MouseDown { at, .. } | Action::MouseUp { at, .. } => {
+            Action::Click { at, .. } | Action::Hover { at, .. } | Action::MouseDown { at, .. } | Action::MouseUp { at, .. } => {
                 if matches!(at, Point::Named(_)) {
                     *at = Point::Element(id);
                 }
@@ -527,7 +551,7 @@ impl Step {
     pub fn with_pixel(&self, x: f64, y: f64) -> Step {
         let mut s = self.clone();
         match &mut s.action {
-            Action::Click { at, .. } | Action::Hover { at } | Action::MouseDown { at, .. } | Action::MouseUp { at, .. } => {
+            Action::Click { at, .. } | Action::Hover { at, .. } | Action::MouseDown { at, .. } | Action::MouseUp { at, .. } => {
                 if matches!(at, Point::Named(_)) {
                     *at = Point::Pixel(x, y);
                 }
@@ -573,7 +597,7 @@ impl Step {
         matches!(
             &self.action,
             Action::Click { at: Point::Pixel(..), .. }
-                | Action::Hover { at: Point::Pixel(..) }
+                | Action::Hover { at: Point::Pixel(..), .. }
                 | Action::MouseDown { at: Point::Pixel(..), .. }
                 | Action::MouseUp { at: Point::Pixel(..), .. }
                 | Action::Wheel { at: Some(Point::Pixel(..)), .. }
@@ -656,11 +680,12 @@ fn parse_button(text: Option<&str>) -> Result<Button, String> {
     }
 }
 
-fn parse_drag_key(key: Option<&str>) -> Result<(Mods, bool), String> {
+fn parse_drag_key(key: Option<&str>) -> Result<(Mods, bool, bool), String> {
     let mut mods = Mods::default();
     let mut relative = false;
+    let mut warp = false;
     let Some(raw) = key.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok((mods, false));
+        return Ok((mods, false, false));
     };
     for part in raw.split('+').map(str::trim).filter(|p| !p.is_empty()) {
         match part.to_ascii_lowercase().as_str() {
@@ -669,10 +694,11 @@ fn parse_drag_key(key: Option<&str>) -> Result<(Mods, bool), String> {
             "shift" => mods.shift = true,
             "win" | "meta" | "cmd" | "super" => mods.meta = true,
             "rel" | "relative" => relative = true,
-            other => return Err(format!("drag key '{raw}': unknown option '{other}' (use Ctrl, Shift, Alt, Win, rel)")),
+            "warp" => warp = true,
+            other => return Err(format!("drag key '{raw}': unknown option '{other}' (use Ctrl, Shift, Alt, Win, rel, warp)")),
         }
     }
-    Ok((mods, relative))
+    Ok((mods, relative, warp))
 }
 
 fn parse_drag_path(v: &Value) -> Result<Vec<(f64, f64)>, String> {
@@ -703,21 +729,22 @@ fn parse_drag_path(v: &Value) -> Result<Vec<(f64, f64)>, String> {
     Ok(out)
 }
 
-/// Parse `click`'s `key` (and optional `text` button): modifiers plus optional `triple`, `back`, `forward`.
+/// Parse `click`'s `key` (and optional `text` button): modifiers plus optional `triple`, `back`, `forward`, `warp`.
 fn parse_click_opts(
     base_button: Button,
     base_count: u8,
     text: Option<&str>,
     key: Option<&str>,
-) -> Result<(Button, u8, Mods), String> {
+) -> Result<(Button, u8, Mods, bool), String> {
     let mut button = match text.map(str::trim).filter(|s| !s.is_empty()) {
         Some(t) if base_button == Button::Left => parse_button(Some(t))?,
         _ => base_button,
     };
     let mut count = base_count;
     let mut mods = Mods::default();
+    let mut warp = false;
     let Some(raw) = key.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok((button, count, mods));
+        return Ok((button, count, mods, false));
     };
     for part in raw.split('+').map(str::trim).filter(|p| !p.is_empty()) {
         match part.to_ascii_lowercase().as_str() {
@@ -731,10 +758,41 @@ fn parse_click_opts(
             "forward" | "x2" | "xbutton2" => button = Button::Forward,
             "middle" => button = Button::Middle,
             "right" => button = Button::Right,
-            other => return Err(format!("click key '{raw}': unknown option '{other}' (use Ctrl, Shift, Alt, Win, triple, back, forward)")),
+            "warp" => warp = true,
+            other => return Err(format!("click key '{raw}': unknown option '{other}' (use Ctrl, Shift, Alt, Win, triple, back, forward, warp)")),
         }
     }
-    Ok((button, count, mods))
+    Ok((button, count, mods, warp))
+}
+
+fn parse_mouse_key(op: &str, key: Option<&str>) -> Result<(Mods, bool), String> {
+    let mut mods = Mods::default();
+    let mut warp = false;
+    let Some(raw) = key.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok((mods, false));
+    };
+    for part in raw.split('+').map(str::trim).filter(|p| !p.is_empty()) {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => mods.ctrl = true,
+            "alt" => mods.alt = true,
+            "shift" => mods.shift = true,
+            "win" | "meta" | "cmd" | "super" => mods.meta = true,
+            "warp" => warp = true,
+            other => return Err(format!("{op} key '{raw}': unknown option '{other}' (use Ctrl, Shift, Alt, Win, warp)")),
+        }
+    }
+    Ok((mods, warp))
+}
+
+fn parse_hover_key(key: Option<&str>) -> Result<bool, String> {
+    let Some(raw) = key.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(false);
+    };
+    if raw.eq_ignore_ascii_case("warp") {
+        Ok(true)
+    } else {
+        Err(format!("hover key '{raw}': unknown option (only 'warp' is supported)"))
+    }
 }
 
 /// Parse `type`'s optional `key`: supports `keys` (per-char keystrokes), `clear` (select-all+delete),
@@ -818,6 +876,35 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
         Some(e) if !e.trim().is_empty() => Some(Expect::parse(&e)?),
         _ => None,
     };
+    let if_text = get_str(v, "if_text").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let if_not_text = get_str(v, "if_not_text").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    let optional = v.get("optional").and_then(Value::as_bool).unwrap_or(false);
+    let until = match get_str(v, "until") {
+        Some(u) if !u.trim().is_empty() => Some(Expect::parse(&u)?),
+        _ => None,
+    };
+    let repeat = match v.get("repeat") {
+        None | Some(Value::Null) => None,
+        Some(n) => {
+            let r = n.as_u64().ok_or_else(|| format!("repeat must be an integer in 1..={MAX_REPEAT}"))?;
+            if r == 0 || r > MAX_REPEAT as u64 {
+                return Err(format!("repeat must be in 1..={MAX_REPEAT}"));
+            }
+            Some(r as u32)
+        }
+    };
+    let mk_step = |action: Action, expect_override: Option<Expect>| Step {
+        op,
+        action,
+        timeout_ms,
+        expect: expect_override,
+        target_id: target_id.clone(),
+        if_text: if_text.clone(),
+        if_not_text: if_not_text.clone(),
+        optional,
+        repeat,
+        until: until.clone(),
+    };
     let mods = || match key.as_deref() {
         Some(k) if !k.trim().is_empty() => Mods::parse(k),
         _ => Ok(Mods::default()),
@@ -825,18 +912,24 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
     let need_text = |what: &str| text.clone().ok_or_else(|| format!("{op_s} needs text ({what})"));
     let action = match op {
         Op::Click => {
-            let (button, count, mods) = parse_click_opts(Button::Left, 1, text.as_deref(), key.as_deref())?;
-            Action::Click { at: point(v, &op_s)?, button, count, mods }
+            let (button, count, mods, warp) = parse_click_opts(Button::Left, 1, text.as_deref(), key.as_deref())?;
+            Action::Click { at: point(v, &op_s)?, button, count, mods, warp }
         }
         Op::DblClick => {
-            let (button, count, mods) = parse_click_opts(Button::Left, 2, text.as_deref(), key.as_deref())?;
-            Action::Click { at: point(v, &op_s)?, button, count, mods }
+            let (button, count, mods, warp) = parse_click_opts(Button::Left, 2, text.as_deref(), key.as_deref())?;
+            Action::Click { at: point(v, &op_s)?, button, count, mods, warp }
         }
-        Op::RClick => Action::Click { at: point(v, &op_s)?, button: Button::Right, count: 1, mods: mods()? },
-        Op::MClick => Action::Click { at: point(v, &op_s)?, button: Button::Middle, count: 1, mods: mods()? },
-        Op::Hover => Action::Hover { at: point(v, &op_s)? },
+        Op::RClick => {
+            let (mods, warp) = parse_mouse_key(&op_s, key.as_deref())?;
+            Action::Click { at: point(v, &op_s)?, button: Button::Right, count: 1, mods, warp }
+        }
+        Op::MClick => {
+            let (mods, warp) = parse_mouse_key(&op_s, key.as_deref())?;
+            Action::Click { at: point(v, &op_s)?, button: Button::Middle, count: 1, mods, warp }
+        }
+        Op::Hover => Action::Hover { at: point(v, &op_s)?, warp: parse_hover_key(key.as_deref())? },
         Op::Drag => {
-            let (mods, relative) = parse_drag_key(key.as_deref())?;
+            let (mods, relative, warp) = parse_drag_key(key.as_deref())?;
             let path = parse_drag_path(v)?;
             let (from, to) = if !path.is_empty() {
                 let first = path[0];
@@ -861,10 +954,17 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
                 duration_ms: timeout_ms.filter(|_| expect.is_none()).map(|t| t.clamp(40, 3_000)),
                 relative,
                 path,
+                warp,
             }
         }
-        Op::MouseDown => Action::MouseDown { at: point(v, &op_s)?, button: parse_button(text.as_deref())?, mods: mods()? },
-        Op::MouseUp => Action::MouseUp { at: point(v, &op_s)?, button: parse_button(text.as_deref())?, mods: mods()? },
+        Op::MouseDown => {
+            let (mods, warp) = parse_mouse_key(&op_s, key.as_deref())?;
+            Action::MouseDown { at: point(v, &op_s)?, button: parse_button(text.as_deref())?, mods, warp }
+        }
+        Op::MouseUp => {
+            let (mods, warp) = parse_mouse_key(&op_s, key.as_deref())?;
+            Action::MouseUp { at: point(v, &op_s)?, button: parse_button(text.as_deref())?, mods, warp }
+        }
         Op::Type => {
             let (mode, clear, submit) = parse_type_key(key.as_deref())?;
             let value = match mode {
@@ -938,15 +1038,15 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
             } else if let Some(n) = get_str(v, "name").filter(|s| !s.trim().is_empty()) {
                 Expect::Text(n)
             } else if let Some(ms) = timeout_ms {
-                return Ok(Step { op, action: Action::WaitSettle { ms: ms.min(10_000) }, timeout_ms, expect: None, target_id });
+                return Ok(mk_step(Action::WaitSettle { ms: ms.min(10_000) }, None));
             } else {
                 return Err("wait_for needs text, name, id, expect or timeout_ms".into());
             };
-            return Ok(Step { op, action: Action::WaitFor { cond }, timeout_ms, expect: None, target_id });
+            return Ok(mk_step(Action::WaitFor { cond }, None));
         }
         Op::Assert => {
             let cond = expect.clone().ok_or("assert needs expect")?;
-            return Ok(Step { op, action: Action::Assert { cond }, timeout_ms, expect: None, target_id });
+            return Ok(mk_step(Action::Assert { cond }, None));
         }
         Op::Read => {
             let at = if let Some(r) = elem(v)? {
@@ -965,7 +1065,7 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
             paste: key.as_deref().is_some_and(|k| k.trim().eq_ignore_ascii_case("paste")),
         },
     };
-    Ok(Step { op, action, timeout_ms, expect, target_id })
+    Ok(mk_step(action, expect))
 }
 
 pub fn parse_steps(v: &Value) -> Result<Vec<Step>, String> {
@@ -990,9 +1090,9 @@ mod tests {
     #[test]
     fn click_by_id_or_pixels() {
         let s = parse_step(&json!({"op":"click","id":12})).unwrap();
-        assert_eq!(s.action, Action::Click { at: Point::Element(12), button: Button::Left, count: 1, mods: Mods::default() });
+        assert_eq!(s.action, Action::Click { at: Point::Element(12), button: Button::Left, count: 1, mods: Mods::default(), warp: false });
         let s = parse_step(&json!({"op":"click","x":10.5,"y":20})).unwrap();
-        assert_eq!(s.action, Action::Click { at: Point::Pixel(10.5, 20.0), button: Button::Left, count: 1, mods: Mods::default() });
+        assert_eq!(s.action, Action::Click { at: Point::Pixel(10.5, 20.0), button: Button::Left, count: 1, mods: Mods::default(), warp: false });
         assert!(s.uses_pixels());
         let s = parse_step(&json!({"op":"click","id":4,"key":"Ctrl+Shift"})).unwrap();
         assert_eq!(
@@ -1001,18 +1101,60 @@ mod tests {
                 at: Point::Element(4),
                 button: Button::Left,
                 count: 1,
-                mods: Mods { ctrl: true, shift: true, ..Mods::default() }
+                mods: Mods { ctrl: true, shift: true, ..Mods::default() },
+                warp: false,
             }
         );
         let s = parse_step(&json!({"op":"click","id":4,"key":"triple"})).unwrap();
-        assert_eq!(s.action, Action::Click { at: Point::Element(4), button: Button::Left, count: 3, mods: Mods::default() });
+        assert_eq!(s.action, Action::Click { at: Point::Element(4), button: Button::Left, count: 3, mods: Mods::default(), warp: false });
         let s = parse_step(&json!({"op":"click","id":4,"key":"back"})).unwrap();
-        assert_eq!(s.action, Action::Click { at: Point::Element(4), button: Button::Back, count: 1, mods: Mods::default() });
+        assert_eq!(s.action, Action::Click { at: Point::Element(4), button: Button::Back, count: 1, mods: Mods::default(), warp: false });
         let s = parse_step(&json!({"op":"click","id":4,"text":"forward"})).unwrap();
-        assert_eq!(s.action, Action::Click { at: Point::Element(4), button: Button::Forward, count: 1, mods: Mods::default() });
+        assert_eq!(s.action, Action::Click { at: Point::Element(4), button: Button::Forward, count: 1, mods: Mods::default(), warp: false });
         let s = parse_step(&json!({"op":"mclick","id":7})).unwrap();
-        assert_eq!(s.action, Action::Click { at: Point::Element(7), button: Button::Middle, count: 1, mods: Mods::default() });
+        assert_eq!(s.action, Action::Click { at: Point::Element(7), button: Button::Middle, count: 1, mods: Mods::default(), warp: false });
         assert!(parse_step(&json!({"op":"click"})).is_err());
+    }
+
+    #[test]
+    fn warp_flag_parses_across_mouse_ops() {
+        let s = parse_step(&json!({"op":"click","x":100,"y":200,"key":"Ctrl+warp"})).unwrap();
+        assert_eq!(
+            s.action,
+            Action::Click {
+                at: Point::Pixel(100.0, 200.0),
+                button: Button::Left,
+                count: 1,
+                mods: Mods { ctrl: true, ..Mods::default() },
+                warp: true,
+            }
+        );
+        let r = parse_step(&json!({"op":"rclick","x":50,"y":60,"key":"warp"})).unwrap();
+        assert_eq!(r.action, Action::Click { at: Point::Pixel(50.0, 60.0), button: Button::Right, count: 1, mods: Mods::default(), warp: true });
+        let h = parse_step(&json!({"op":"hover","x":50,"y":60,"key":"warp"})).unwrap();
+        assert_eq!(h.action, Action::Hover { at: Point::Pixel(50.0, 60.0), warp: true });
+        assert!(parse_step(&json!({"op":"hover","x":50,"y":60,"key":"bogus"})).is_err());
+        let d = parse_step(&json!({"op":"mouse_down","x":10,"y":20,"key":"Shift+warp"})).unwrap();
+        assert_eq!(
+            d.action,
+            Action::MouseDown { at: Point::Pixel(10.0, 20.0), button: Button::Left, mods: Mods { shift: true, ..Mods::default() }, warp: true }
+        );
+        let u = parse_step(&json!({"op":"mouse_up","x":10,"y":20,"key":"warp"})).unwrap();
+        assert_eq!(u.action, Action::MouseUp { at: Point::Pixel(10.0, 20.0), button: Button::Left, mods: Mods::default(), warp: true });
+        let dg = parse_step(&json!({"op":"drag","x":10,"y":20,"to_x":80,"to_y":90,"key":"Shift+warp"})).unwrap();
+        assert_eq!(
+            dg.action,
+            Action::Drag {
+                from: Point::Pixel(10.0, 20.0),
+                to: Point::Pixel(80.0, 90.0),
+                button: Button::Left,
+                mods: Mods { shift: true, ..Mods::default() },
+                duration_ms: None,
+                relative: false,
+                path: Vec::new(),
+                warp: true,
+            }
+        );
     }
 
     #[test]
@@ -1028,6 +1170,7 @@ mod tests {
                 duration_ms: None,
                 relative: false,
                 path: Vec::new(),
+                warp: false,
             }
         );
         assert_eq!(s.ids(), vec![2, 5]);
@@ -1052,6 +1195,7 @@ mod tests {
                 duration_ms: None,
                 relative: false,
                 path: Vec::new(),
+                warp: false,
             }
         );
 
@@ -1066,6 +1210,7 @@ mod tests {
                 duration_ms: None,
                 relative: true,
                 path: Vec::new(),
+                warp: false,
             }
         );
 
@@ -1080,6 +1225,7 @@ mod tests {
                 duration_ms: None,
                 relative: false,
                 path: vec![(10.0, 20.0), (50.0, 20.0), (50.0, 60.0)],
+                warp: false,
             }
         );
         assert!(parse_step(&json!({"op":"drag","path":[[10,20]]})).is_err());
@@ -1216,7 +1362,7 @@ mod tests {
         assert_eq!(s.name_ref(), Some("Sign in"));
         assert!(s.ids().is_empty());
         let r = s.with_id(5);
-        assert_eq!(r.action, Action::Click { at: Point::Element(5), button: Button::Left, count: 1, mods: Mods::default() });
+        assert_eq!(r.action, Action::Click { at: Point::Element(5), button: Button::Left, count: 1, mods: Mods::default(), warp: false });
         let t = parse_step(&json!({"op":"type","name":"Email","text":"a@b"})).unwrap().with_id(3);
         assert_eq!(
             t.action,

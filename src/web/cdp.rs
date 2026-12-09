@@ -736,13 +736,33 @@ impl Cdp {
                 let rid = p["requestId"].as_str().unwrap_or("");
                 let status = p["response"]["status"].as_u64().unwrap_or(0) as u16;
                 let mime = p["response"]["mimeType"].as_str().unwrap_or("").to_string();
+                let retry_after = (status == 429)
+                    .then(|| {
+                        p["response"]["headers"].as_object().and_then(|hdrs| {
+                            hdrs.iter()
+                                .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                                .and_then(|(_, v)| v.as_str())
+                                .and_then(crate::net::parse_retry_after_secs)
+                        })
+                    })
+                    .flatten();
                 let mut err_info: Option<(String, String)> = None;
+                let mut rate_feedback: Option<String> = None;
                 if let Some(e) = d.net.iter_mut().rev().find(|e| e.request_id == rid) {
                     e.status = status;
                     e.mime = mime;
                     if status >= 400 && !is_noisy_favicon(&e.url) {
                         err_info = Some((e.method.clone(), e.url.clone()));
                     }
+                    if status == 429
+                        || ((200..400).contains(&status)
+                            && matches!(e.kind.as_str(), "Document" | "XHR" | "Fetch"))
+                    {
+                        rate_feedback = Some(e.url.clone());
+                    }
+                }
+                if let Some(url) = rate_feedback {
+                    crate::net::record_global_http_status(&url, status, retry_after);
                 }
                 if let Some((method, url)) = err_info {
                     d.push_error(format!("http {status}"), format!("{method} {}", crate::model::clip(strip_query(&url), 120)), true);
@@ -751,9 +771,19 @@ impl Cdp {
             "Network.dataReceived" => {
                 d.last_net_activity = Some(Instant::now());
                 let rid = p["requestId"].as_str().unwrap_or("");
-                let len = p["dataLength"].as_u64().or_else(|| p["encodedDataLength"].as_u64()).unwrap_or(0);
+                let data_len = p["dataLength"].as_u64();
+                let enc_len = p["encodedDataLength"].as_u64();
+                let len = data_len.or(enc_len).unwrap_or(0);
+                let wire_len = enc_len.filter(|&n| n > 0).or(data_len).unwrap_or(0);
+                let mut wire_url: Option<String> = None;
                 if let Some(e) = d.net.iter_mut().rev().find(|e| e.request_id == rid) {
                     e.size = e.size.saturating_add(len);
+                    if wire_len > 0 {
+                        wire_url = Some(e.url.clone());
+                    }
+                }
+                if let Some(url) = wire_url {
+                    crate::net::record_global_wire_bytes(&url, wire_len);
                 }
             }
             "Network.eventSourceMessageReceived" => {

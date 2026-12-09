@@ -30,7 +30,7 @@ pub const NATIVE_HOST_NAME: &str = "com.cua_mcp.bridge";
 /// Deterministic Chrome extension ID derived from the RSA public key embedded in `extension/manifest.json`.
 pub const EXTENSION_ID: &str = "ekoeaagpafmimjjofkiolidmomcekiaj";
 /// Version shipped in `extension/manifest.json` and `extension/background.js`.
-pub const EXTENSION_VERSION: &str = "0.3.7";
+pub const EXTENSION_VERSION: &str = "0.3.8";
 
 const EXT_MANIFEST: &str = include_str!("../../extension/manifest.json");
 const EXT_BACKGROUND: &str = include_str!("../../extension/background.js");
@@ -749,7 +749,7 @@ impl Driver for BridgeDriver {
             Button::Forward => "forward",
         };
         match action {
-            DAction::Click { at, button, count, mods } => {
+            DAction::Click { at, button, count, mods, .. } => {
                 let b = btn_name(button);
                 let mj = json!({"ctrl": mods.ctrl, "alt": mods.alt, "shift": mods.shift, "meta": mods.meta});
                 let args = match at {
@@ -759,7 +759,7 @@ impl Driver for BridgeDriver {
                 let v = self.call_agent(handle, "actClick", args, T_CALL)?;
                 check_agent_ok(&v)
             }
-            DAction::Hover { at } => {
+            DAction::Hover { at, .. } => {
                 let args = match at {
                     Pointer::Key(k) => json!([k, 0, 0]),
                     Pointer::Pixel(x, y) => json!([null, x, y]),
@@ -793,7 +793,7 @@ impl Driver for BridgeDriver {
                 let v = self.call_agent(handle, "actDrag", json!([fk, fx, fy, tk, tx, ty, b, mj]), T_CALL)?;
                 check_agent_ok(&v)
             }
-            DAction::MouseDown { at, button, mods } => {
+            DAction::MouseDown { at, button, mods, .. } => {
                 let b = btn_name(button);
                 let mj = json!({"ctrl": mods.ctrl, "alt": mods.alt, "shift": mods.shift, "meta": mods.meta});
                 let args = match at {
@@ -803,7 +803,7 @@ impl Driver for BridgeDriver {
                 let v = self.call_agent(handle, "actMouse", args, T_CALL)?;
                 check_agent_ok(&v)
             }
-            DAction::MouseUp { at, button, mods } => {
+            DAction::MouseUp { at, button, mods, .. } => {
                 let b = btn_name(button);
                 let mj = json!({"ctrl": mods.ctrl, "alt": mods.alt, "shift": mods.shift, "meta": mods.meta});
                 let args = match at {
@@ -859,14 +859,14 @@ impl Driver for BridgeDriver {
                 match r.as_str() {
                     Some("ok") => Ok(()),
                     Some(p) if p.starts_with("pick:") => {
-                        self.perform(handle, &DAction::Click { at: Pointer::Key(p["pick:".len()..].to_string()), button: Button::Left, count: 1, mods: Mods::default() })
+                        self.perform(handle, &DAction::Click { at: Pointer::Key(p["pick:".len()..].to_string()), button: Button::Left, count: 1, mods: Mods::default(), warp: false })
                     }
                     Some("custom") => {
-                        self.perform(handle, &DAction::Click { at: Pointer::Key(key.clone()), button: Button::Left, count: 1, mods: Mods::default() })?;
+                        self.perform(handle, &DAction::Click { at: Pointer::Key(key.clone()), button: Button::Left, count: 1, mods: Mods::default(), warp: false })?;
                         self.settle(handle, Duration::from_millis(800));
                         let opt = self.call_agent(handle, "findOption", json!([option]), T_CALL)?;
                         let k = opt.as_str().ok_or_else(|| format!("no visible option \"{option}\" after opening the list"))?;
-                        self.perform(handle, &DAction::Click { at: Pointer::Key(k.to_string()), button: Button::Left, count: 1, mods: Mods::default() })
+                        self.perform(handle, &DAction::Click { at: Pointer::Key(k.to_string()), button: Button::Left, count: 1, mods: Mods::default(), warp: false })
                     }
                     Some(other) => Err(other.to_string()),
                     None => Err("select failed".into()),

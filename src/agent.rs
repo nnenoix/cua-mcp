@@ -305,6 +305,13 @@ fn greet(inst: &Instance, p: Arc<Pipe>) {
         Ok(path) if pipe::same_path(&path, &me) => {}
         other => {
             crate::log!("agent pipe: refused pid {pid} ({other:?}), not this executable");
+            // Tell a hot-swapped `.old` agent to exit immediately so it releases its single-instance
+            // mutex and the master can start the updated agent without waiting 90s.
+            if let Ok(path) = &other
+                && is_stale_binary_path(path)
+            {
+                let _ = p.write_all(b"{\"bye\":\"stale agent binary; exiting\"}\n");
+            }
             return;
         }
     }
@@ -729,10 +736,10 @@ pub fn run_agent(inst: &Instance, mode: AgentMode) -> i32 {
     unsafe {
         let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    if !single_instance(inst) {
+    let Some(instance_guard) = single_instance(inst) else {
         crate::log!("agent: another agent runs in this session");
         return 0;
-    }
+    };
     let session = crate::win::current_session();
     crate::log!("agent pid {} started in session {session} on desktop {}", std::process::id(), crate::win::thread_desktop());
     if mode == AgentMode::Child {
@@ -744,7 +751,22 @@ pub fn run_agent(inst: &Instance, mode: AgentMode) -> i32 {
     if mode == AgentMode::Hidden {
         let cfg = crate::config::Config::load();
         crate::workers::POOL.set_base_limit(cfg.workers_limit);
-        crate::workers::POOL.set_game_cap(crate::hud::foreground_blocker(&cfg.games).is_some());
+        crate::workers::POOL.set_game_cap(crate::hud::resource_cap_reason(&cfg.games).is_some());
+        let games = cfg.games.clone();
+        let cfg_path = crate::config::data_dir_path().join("config.json");
+        let _ = std::thread::Builder::new().name("agent-guard".into()).spawn(move || {
+            let mut last_mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+            loop {
+                std::thread::sleep(Duration::from_secs(2));
+                crate::workers::POOL.set_game_cap(crate::hud::resource_cap_reason(&games).is_some());
+                let cur = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
+                if cur != last_mtime {
+                    last_mtime = cur;
+                    let lim = crate::config::effective_workers_limit_from_disk(&crate::config::data_dir_path());
+                    crate::workers::POOL.set_base_limit(lim);
+                }
+            }
+        });
     }
     if mode == AgentMode::Hidden
         && let Err(e) = crate::win::kill_on_close_job().and_then(crate::win::join_job)
@@ -757,6 +779,13 @@ pub fn run_agent(inst: &Instance, mode: AgentMode) -> i32 {
             Ok(p) => {
                 match serve(p, session) {
                     Served::Refused => return 0,
+                    Served::Upgrade(new_exe) => {
+                        drop(instance_guard);
+                        if mode == AgentMode::Child {
+                            spawn_upgraded_child_agent(&new_exe, inst);
+                        }
+                        return 0;
+                    }
                     // The hidden desktop belongs to that master: leave with it (and take the apps).
                     Served::Ended if mode == AgentMode::Hidden => return 0,
                     Served::Ended => {}
@@ -774,30 +803,110 @@ pub fn run_agent(inst: &Instance, mode: AgentMode) -> i32 {
     }
 }
 
-fn single_instance(inst: &Instance) -> bool {
-    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
+struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+fn single_instance(inst: &Instance) -> Option<SingleInstanceGuard> {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
     use windows::Win32::System::Threading::CreateMutexW;
     let name = windows::core::HSTRING::from(format!(r"Local\{}-agent", inst.name));
-    // The handle is never closed: the mutex lives as long as this process.
     match unsafe { CreateMutexW(None, true, &name) } {
-        Ok(_) => (unsafe { GetLastError() }) != ERROR_ALREADY_EXISTS,
-        Err(_) => false,
+        Ok(h) if (unsafe { GetLastError() }) != ERROR_ALREADY_EXISTS => Some(SingleInstanceGuard(h)),
+        Ok(h) => {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            None
+        }
+        Err(_) => None,
     }
+}
+
+fn is_stale_binary_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains(".old") || lower.contains(".prev") || (!path.is_empty() && !std::path::Path::new(path).exists())
+}
+
+fn upgrade_target(me: &str, server: Option<&str>) -> Option<std::path::PathBuf> {
+    let s = server?.trim();
+    if s.is_empty() || !is_stale_binary_path(me) || pipe::same_path(s, me) {
+        return None;
+    }
+    let (me_dir, srv_path) = (std::path::Path::new(me).parent()?, std::path::Path::new(s));
+    let srv_dir = srv_path.parent()?;
+    if !pipe::same_path(&me_dir.to_string_lossy(), &srv_dir.to_string_lossy()) || !srv_path.is_file() {
+        return None;
+    }
+    Some(srv_path.to_path_buf())
+}
+
+fn spawn_upgraded_child_agent(new_exe: &std::path::Path, inst: &Instance) {
+    use std::os::windows::process::CommandExt;
+    let data = crate::config::data_dir();
+    match std::process::Command::new(new_exe)
+        .args(["session-agent", "--instance", &inst.name, "--data-dir", &data.to_string_lossy()])
+        .creation_flags(0x0800_0000 | 0x0000_4000) // CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS
+        .spawn()
+    {
+        Ok(child) => crate::log!("agent: handed child session off to upgraded {} (pid {})", new_exe.display(), child.id()),
+        Err(e) => crate::log!("agent: failed to start upgraded {}: {e}", new_exe.display()),
+    }
+}
+
+/// Log off the current child RDP session from inside it, escalating from `EWX_FORCEIFHUNG` to
+/// `EWX_FORCE` if an unsaved window in the headless child session blocks graceful sign-out.
+/// Refuses to run in the physical console session (`SM_REMOTESESSION == 0` or active console ID).
+pub fn logoff_child_session_here(expected_session: Option<u32>) -> i32 {
+    use windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId;
+    use windows::Win32::System::Shutdown::{EWX_FORCE, EWX_FORCEIFHUNG, EWX_LOGOFF, ExitWindowsEx, SHUTDOWN_REASON};
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_REMOTESESSION};
+    let cur = crate::win::current_session();
+    let console = unsafe { WTSGetActiveConsoleSessionId() };
+    let is_remote = unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0;
+    if !is_remote || cur == 0 || cur == console || expected_session.is_some_and(|exp| exp != cur) {
+        crate::log!(
+            "agent: refusing child logoff in session {cur} (remote={is_remote}, console={console}, expected={expected_session:?})"
+        );
+        return 1;
+    }
+    unsafe {
+        let _ = ExitWindowsEx(EWX_LOGOFF | EWX_FORCEIFHUNG, SHUTDOWN_REASON(0));
+    }
+    std::thread::sleep(Duration::from_millis(1_500));
+    unsafe {
+        let _ = ExitWindowsEx(EWX_LOGOFF | EWX_FORCE, SHUTDOWN_REASON(0));
+    }
+    0
 }
 
 enum Served {
     Refused,
+    Upgrade(std::path::PathBuf),
     Ended,
 }
 
 fn serve(p: Pipe, session: u32) -> Served {
-    let me = std::env::current_exe().map(|m| m.to_string_lossy().into_owned()).unwrap_or_default();
+    // Prefer QueryFullProcessImageNameW over std::env::current_exe() (GetModuleFileNameW), which
+    // caches the pre-rename path on Windows and misses hot-swapped `.old.*` upgrades.
+    let me = pipe::process_path(std::process::id())
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::current_exe().ok().map(|m| m.to_string_lossy().into_owned()))
+        .unwrap_or_default();
     let server = p.server_pid().ok().and_then(|pid| pipe::process_path(pid).ok());
     if !server.as_deref().is_some_and(|s| pipe::same_path(s, &me)) {
-        crate::log!("agent: pipe server is {server:?}, not this executable");
-        // If this agent binary was hot-swapped out (*.old.* or removed), exit immediately instead
-        // of spamming reconnect attempts against the newly upgraded master.
-        if me.to_ascii_lowercase().contains(".old") || !std::path::Path::new(&me).exists() {
+        crate::log!("agent: pipe server is {server:?}, not this executable ({me})");
+        if let Some(up) = upgrade_target(&me, server.as_deref()) {
+            return Served::Upgrade(up);
+        }
+        if is_stale_binary_path(&me) {
             return Served::Refused;
         }
         return Served::Ended;
@@ -816,8 +925,13 @@ fn serve(p: Pipe, session: u32) -> Served {
         return Served::Ended;
     }
     let reply: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-    if reply.get("bye").is_some() {
-        crate::log!("agent: master refused: {}", reply["bye"]);
+    if let Some(bye) = reply.get("bye").and_then(Value::as_str) {
+        crate::log!("agent: master refused: {bye}");
+        if bye.contains("stale agent binary")
+            && let Some(up) = upgrade_target(&me, server.as_deref())
+        {
+            return Served::Upgrade(up);
+        }
         return Served::Refused;
     }
     let real_input = reply["welcome"]["real_input"].as_bool().unwrap_or(false);
@@ -926,13 +1040,8 @@ fn handle(d: &crate::desktop::DesktopDriver, m: &str, p: &Value) -> Result<Value
         "logoff" => {
             crate::log!("agent: logging the child session off");
             std::thread::spawn(|| {
-                std::thread::sleep(Duration::from_millis(200));
-                unsafe {
-                    let _ = windows::Win32::System::Shutdown::ExitWindowsEx(
-                        windows::Win32::System::Shutdown::EWX_LOGOFF,
-                        windows::Win32::System::Shutdown::SHUTDOWN_REASON(0),
-                    );
-                }
+                std::thread::sleep(Duration::from_millis(150));
+                let _ = logoff_child_session_here(None);
             });
             Ok(Value::Null)
         }
@@ -1018,6 +1127,11 @@ mod tests {
                 button: Button::Right,
                 count: 2,
                 mods: crate::steps::Mods { ctrl: true, ..Default::default() },
+                warp: true,
+            },
+            DAction::Hover {
+                at: crate::engine::Pointer::Pixel(12.0, 14.0),
+                warp: true,
             },
             DAction::Drag {
                 from: crate::engine::Pointer::Pixel(10.0, 20.0),
@@ -1028,9 +1142,10 @@ mod tests {
                 human: false,
                 relative: false,
                 path: Vec::new(),
+                warp: true,
             },
-            DAction::MouseDown { at: crate::engine::Pointer::Pixel(5.0, 6.0), button: Button::Back, mods: crate::steps::Mods::default() },
-            DAction::MouseUp { at: crate::engine::Pointer::Pixel(15.0, 16.0), button: Button::Forward, mods: crate::steps::Mods::default() },
+            DAction::MouseDown { at: crate::engine::Pointer::Pixel(5.0, 6.0), button: Button::Back, mods: crate::steps::Mods::default(), warp: false },
+            DAction::MouseUp { at: crate::engine::Pointer::Pixel(15.0, 16.0), button: Button::Forward, mods: crate::steps::Mods::default(), warp: false },
             DAction::Key { chord: Chord::parse("Ctrl+S").unwrap() },
             DAction::KeyDown { chord: Chord::parse("ShiftLeft").unwrap() },
             DAction::KeyUp { chord: Chord::parse("ShiftLeft").unwrap() },
@@ -1322,7 +1437,7 @@ mod tests {
         perform_settle_call(&link, "w1", &tab, Some(Duration::from_millis(250))).unwrap();
         assert!(crate::engine::app_waited() - waited >= Duration::from_millis(30), "the agent's settle counts as the app's time");
         perform_settle_call(&link, "w1", &tab, None).unwrap();
-        let click = DAction::Click { at: crate::engine::Pointer::Pixel(1.0, 1.0), button: Button::Left, count: 1, mods: crate::steps::Mods::default() };
+        let click = DAction::Click { at: crate::engine::Pointer::Pixel(1.0, 1.0), button: Button::Left, count: 1, mods: crate::steps::Mods::default(), warp: false };
         assert_eq!(perform_settle_call(&link, "w1", &click, Some(Duration::from_millis(250))), Err("element is gone".into()));
         assert_eq!(*painted.log.lock().unwrap(), ["perform w1", "settle w1 250", "perform w1", "perform w1"], "no settle without one or after a failure");
         link.pipe.close_now();
@@ -1355,7 +1470,7 @@ mod tests {
 
     fn batch(painted: &Painted) -> (Vec<crate::engine::BatchItem>, &Mutex<Vec<String>>) {
         let tab = DAction::Key { chord: Chord::parse("Tab").unwrap() };
-        let click = DAction::Click { at: crate::engine::Pointer::Pixel(1.0, 1.0), button: Button::Left, count: 1, mods: crate::steps::Mods::default() };
+        let click = DAction::Click { at: crate::engine::Pointer::Pixel(1.0, 1.0), button: Button::Left, count: 1, mods: crate::steps::Mods::default(), warp: false };
         let item = |action: &DAction, settle_ms| crate::engine::BatchItem { action: action.clone(), settle_ms };
         (vec![item(&tab, None), item(&tab, Some(250)), item(&click, Some(250)), item(&tab, None)], &painted.log)
     }

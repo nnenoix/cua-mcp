@@ -32,10 +32,44 @@ pub fn status() -> Value {
     json!({"shown": false, "marks": 0, "hidden_for": Value::Null})
 }
 
+fn game_stem(s: &str) -> &str {
+    let base = s.rsplit(['\\', '/']).next().unwrap_or(s).trim();
+    if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+        &base[..base.len() - 4]
+    } else {
+        base
+    }
+}
+
+pub fn matches_game(exe: &str, games: &[String]) -> bool {
+    let stem = game_stem(exe);
+    !stem.is_empty() && games.iter().any(|g| game_stem(g).eq_ignore_ascii_case(stem))
+}
+
+pub fn running_game_in<I, S>(procs: I, games: &[String]) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    if games.is_empty() {
+        return None;
+    }
+    for p in procs {
+        let s = p.as_ref();
+        if matches_game(s, games) {
+            return Some(s.rsplit(['\\', '/']).next().unwrap_or(s).to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+pub fn running_game(games: &[String]) -> Option<String> {
+    running_game_in(crate::win::running_processes().into_iter().map(|(_, n)| n), games)
+}
+
 pub fn hide_reason(fg_exe: &str, _quns: i32, games: &[String]) -> Option<String> {
-    let fg = fg_exe.to_ascii_lowercase();
-    if !fg.is_empty() && games.iter().any(|g| g.eq_ignore_ascii_case(&fg)) {
-        return Some(format!("game {fg}"));
+    if matches_game(fg_exe, games) {
+        return Some(format!("game {}", fg_exe.to_ascii_lowercase()));
     }
     None
 }
@@ -77,6 +111,10 @@ pub fn foreground_blocker(games: &[String]) -> Option<String> {
         return Some("a full-screen app is in front".into());
     }
     None
+}
+
+pub fn resource_cap_reason(games: &[String]) -> Option<String> {
+    foreground_blocker(games).or_else(|| running_game(games).map(|g| format!("{g} is running")))
 }
 
 pub fn monitor_scale(_x: i32, _y: i32) -> f32 {

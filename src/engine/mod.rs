@@ -129,9 +129,13 @@ pub enum DAction {
         count: u8,
         #[serde(default)]
         mods: Mods,
+        #[serde(default)]
+        warp: bool,
     },
     Hover {
         at: Pointer,
+        #[serde(default)]
+        warp: bool,
     },
     Drag {
         from: Pointer,
@@ -147,18 +151,24 @@ pub enum DAction {
         relative: bool,
         #[serde(default)]
         path: Vec<(f64, f64)>,
+        #[serde(default)]
+        warp: bool,
     },
     MouseDown {
         at: Pointer,
         button: Button,
         #[serde(default)]
         mods: Mods,
+        #[serde(default)]
+        warp: bool,
     },
     MouseUp {
         at: Pointer,
         button: Button,
         #[serde(default)]
         mods: Mods,
+        #[serde(default)]
+        warp: bool,
     },
     Type {
         into: Option<String>,
@@ -358,12 +368,158 @@ pub struct SessionSnapshot {
     pub cookies: Vec<SessionCookie>,
 }
 
+/// Factual OS focus and physical input snapshot for a live desktop window, used to report
+/// exact delivery context and detect user keyboard/mouse activity during or after `act`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopState {
+    pub target_is_fg: bool,
+    pub fg_hwnd: isize,
+    pub fg_app: String,
+    pub target_hwnd: isize,
+    pub target_minimized: bool,
+    pub target_visible: bool,
+    /// Win32 `GetLastInputInfo().dwTime` (ms tick of last physical keyboard/mouse event;
+    /// `PostMessageW` and `SetCursorPos` do not bump it, so any change proves real user input).
+    pub last_input_tick: u32,
+    pub now_tick: u32,
+    pub cursor: Option<(i32, i32)>,
+}
+
+impl DesktopState {
+    pub fn last_input_age_ms(&self) -> u32 {
+        self.now_tick.wrapping_sub(self.last_input_tick)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct LastActOs {
+    pub at: Instant,
+    pub last_input_tick: u32,
+    pub fg_hwnd: isize,
+    pub fg_app: String,
+    pub target_is_fg: bool,
+}
+
+fn format_age_ms(ms: u32) -> String {
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms < 60_000 {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    } else {
+        format!("{}m", ms / 60_000)
+    }
+}
+
+fn fg_label(app: &str) -> &str {
+    if app.is_empty() { "unknown" } else { app }
+}
+
+pub(super) fn format_act_os_summary(before: &DesktopState, after: &DesktopState, delivered: &[String]) -> String {
+    let win_part = if before.target_is_fg && after.target_is_fg {
+        "win=fg".to_string()
+    } else if !before.target_is_fg && !after.target_is_fg && before.fg_hwnd == after.fg_hwnd {
+        format!("win=bg(fg={})", fg_label(&after.fg_app))
+    } else {
+        let b_side = if before.target_is_fg { "fg" } else { "bg" };
+        let a_side = if after.target_is_fg { "fg" } else { "bg" };
+        format!("win={b_side}->{a_side}(fg:{}->{})", fg_label(&before.fg_app), fg_label(&after.fg_app))
+    };
+    let mut flags = String::new();
+    if after.target_minimized {
+        flags.push_str(",minimized");
+    }
+    if !after.target_visible {
+        flags.push_str(",hidden");
+    }
+    let mut out = format!("os: {win_part}{flags}");
+    if !delivered.is_empty() {
+        out.push_str(" | delivered: ");
+        out.push_str(&delivered.join("; "));
+    }
+    let hw_changed = after.last_input_tick != before.last_input_tick;
+    let cursor_moved = match (before.cursor, after.cursor) {
+        (Some((x0, y0)), Some((x1, y1))) if (x1 - x0).abs().max((y1 - y0).abs()) > 8 => Some((x0, y0, x1, y1)),
+        _ => None,
+    };
+    if hw_changed {
+        let target_involved = before.target_is_fg || after.target_is_fg || before.fg_hwnd != after.fg_hwnd;
+        let mut details = vec![format!("hw input {} ago", format_age_ms(after.last_input_age_ms()))];
+        if let Some((x0, y0, x1, y1)) = cursor_moved {
+            details.push(format!("cursor {x0},{y0}->{x1},{y1}"));
+        }
+        if before.fg_hwnd != after.fg_hwnd {
+            details.push("fg changed".into());
+        }
+        if target_involved {
+            out.push_str(&format!(
+                " | USER_INPUT during act ({}) — screen state may reflect user input, not app ignoring action",
+                details.join(", ")
+            ));
+        } else {
+            out.push_str(&format!(
+                " | user active in {} ({})",
+                fg_label(&after.fg_app),
+                details.join(", ")
+            ));
+        }
+    } else if let Some((x0, y0, x1, y1)) = cursor_moved {
+        out.push_str(&format!(" | cursor moved {x0},{y0}->{x1},{y1} (no hw input)"));
+    }
+    out
+}
+
+pub(super) fn format_vision_os_summary(now: &DesktopState, last_act: Option<&LastActOs>) -> String {
+    let win_part = if now.target_is_fg {
+        "win=fg".to_string()
+    } else {
+        format!("win=bg(fg={})", fg_label(&now.fg_app))
+    };
+    let mut flags = String::new();
+    if now.target_minimized {
+        flags.push_str(",minimized");
+    }
+    if !now.target_visible {
+        flags.push_str(",hidden");
+    }
+    let mut out = format!("os: {win_part}{flags}");
+    if let Some(la) = last_act
+        && la.at.elapsed() < Duration::from_secs(120)
+    {
+        let act_age = format_age_ms(la.at.elapsed().as_millis().min(u32::MAX as u128) as u32);
+        if now.last_input_tick != la.last_input_tick {
+            let target_involved = now.target_is_fg || la.target_is_fg || now.fg_hwnd != la.fg_hwnd;
+            if target_involved {
+                let fg_part = if now.fg_hwnd != la.fg_hwnd {
+                    format!("; fg:{}->{}", fg_label(&la.fg_app), fg_label(&now.fg_app))
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    " | USER_INPUT since last act ({act_age} ago; hw input {} ago{fg_part}) — current frame may reflect user action",
+                    format_age_ms(now.last_input_age_ms())
+                ));
+            } else {
+                out.push_str(&format!(
+                    " | user active in {} since last act ({act_age} ago; hw input {} ago)",
+                    fg_label(&now.fg_app),
+                    format_age_ms(now.last_input_age_ms())
+                ));
+            }
+        } else {
+            out.push_str(&format!(" | no hw input since last act ({act_age} ago)"));
+        }
+    } else if now.last_input_age_ms() < 5_000 {
+        out.push_str(&format!(" | user active (hw input {} ago)", format_age_ms(now.last_input_age_ms())));
+    }
+    out
+}
+
 pub trait Driver: Send + Sync {
     fn list(&self, filter: Option<&str>) -> Result<Vec<TargetInfo>, String>;
     fn open_url(&self, _url: &str) -> Result<TargetInfo, String> {
         Err("this driver cannot open urls".into())
     }
-    /// Open `url` placed inside Chrome tab group `group` (e.g. `cua #<session>`).
+    /// Open `url` placed inside Chrome tab group `group`.
     fn open_url_in_group(&self, url: &str, _group: Option<&str>) -> Result<TargetInfo, String> {
         self.open_url(url)
     }
@@ -383,6 +539,10 @@ pub trait Driver: Send + Sync {
     fn perform(&self, handle: &str, action: &DAction) -> Result<(), String>;
     /// Concise per-action feedback (e.g. scroll position telemetry) consumed right after `perform`.
     fn take_action_note(&self, _handle: &str) -> Option<String> {
+        None
+    }
+    /// Live OS focus/input snapshot for a user-desktop window (None for web/isolated drivers).
+    fn desktop_state(&self, _handle: &str) -> Option<DesktopState> {
         None
     }
     /// Perform, then settle unless `settle` is None (an agent does both in one round trip).
@@ -632,6 +792,12 @@ struct Lease {
     until: Instant,
 }
 
+#[derive(Clone, Debug)]
+struct SessionGroup {
+    title: String,
+    explicit: bool,
+}
+
 pub struct Engine {
     pub cfg: Config,
     drivers: Drivers,
@@ -644,6 +810,7 @@ pub struct Engine {
     reg: Mutex<Registry>,
     views: Mutex<HashMap<String, TargetView>>,
     baselines: Mutex<HashMap<(u64, String), u64>>,
+    pub(super) pixel_baselines: Mutex<HashMap<(u64, String), u64>>,
     err_cursors: Mutex<HashMap<(u64, String), u64>>,
     dl_cursors: Mutex<HashMap<(u64, Kind), u64>>,
     leases: Mutex<HashMap<String, Lease>>,
@@ -660,6 +827,8 @@ pub struct Engine {
     net_write_grants: Mutex<HashMap<(u64, String, String), Instant>>,
     /// Active sessions (`session_id -> client_name`), removed on `session_closed`.
     live_sessions: Mutex<HashMap<u64, String>>,
+    /// Per-session Chrome tab group name for `Kind::User` tabs, removed on `session_closed`.
+    session_groups: Mutex<HashMap<u64, SessionGroup>>,
     /// Sessions granted CAPTCHA interaction for their entire lifetime (revoked automatically on `session_closed`).
     captcha_sessions: Mutex<std::collections::HashSet<u64>>,
     /// Data directory for `config.json` hot-reload and `passwords.json`.
@@ -676,6 +845,12 @@ pub struct Engine {
     gone: Mutex<std::collections::VecDeque<String>>,
     /// Reports when a game or full-screen app owns the user's screen (overridable in tests).
     foreground_blocker: fn(&[String]) -> Option<String>,
+    /// Reports when background workers/network bursts should throttle down (foreground fullscreen or running game process).
+    resource_blocker: fn(&[String]) -> Option<String>,
+    /// External navigation bulkhead, wire-bandwidth limiter, and per-host HTTP-429 / anti-bot pacer.
+    pub net_guard: Arc<crate::net::NetGuard>,
+    /// Last OS focus/input snapshot recorded at the end of `act` per desktop target id.
+    last_act_os: Mutex<HashMap<String, LastActOs>>,
     pub started: Instant,
 }
 
@@ -790,6 +965,7 @@ impl Engine {
 
     pub fn with_skills(cfg: Config, drivers: Drivers, skills: crate::skill::Skills) -> Arc<Engine> {
         let app_cdp = Arc::new(crate::web::app_cdp::AppCdpDriver::new(cfg.clone()));
+        let net_guard = Arc::new(crate::net::NetGuard::from_config(&cfg));
         Arc::new(Engine {
             cfg,
             drivers,
@@ -801,6 +977,7 @@ impl Engine {
             reg: Mutex::new(Registry::default()),
             views: Mutex::new(HashMap::new()),
             baselines: Mutex::new(HashMap::new()),
+            pixel_baselines: Mutex::new(HashMap::new()),
             err_cursors: Mutex::new(HashMap::new()),
             dl_cursors: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
@@ -810,6 +987,7 @@ impl Engine {
             upload_grants: Mutex::new(HashMap::new()),
             net_write_grants: Mutex::new(HashMap::new()),
             live_sessions: Mutex::new(HashMap::new()),
+            session_groups: Mutex::new(HashMap::new()),
             captcha_sessions: Mutex::new(std::collections::HashSet::new()),
             data_dir: crate::config::data_dir(),
             watch_config: false,
@@ -821,6 +999,9 @@ impl Engine {
             profiles: crate::profile::Profiles::new(),
             gone: Mutex::new(std::collections::VecDeque::new()),
             foreground_blocker: crate::hud::foreground_blocker,
+            resource_blocker: crate::hud::resource_cap_reason,
+            net_guard,
+            last_act_os: Mutex::new(HashMap::new()),
             started: Instant::now(),
         })
     }
@@ -828,6 +1009,7 @@ impl Engine {
     pub fn new_live(cfg: Config, drivers: Drivers) -> Arc<Engine> {
         let mut e = Arc::try_unwrap(Self::new(cfg, drivers)).ok().expect("unique engine");
         e.watch_config = true;
+        e.net_guard = crate::net::global_guard(&e.cfg);
         e.graph = crate::graph::UiGraph::load(&e.data_dir);
         Arc::new(e)
     }
@@ -844,6 +1026,7 @@ impl Engine {
     #[cfg(test)]
     pub fn with_foreground_blocker(cfg: Config, drivers: Drivers, blocker: fn(&[String]) -> Option<String>) -> Arc<Engine> {
         let app_cdp = Arc::new(crate::web::app_cdp::AppCdpDriver::new(cfg.clone()));
+        let net_guard = Arc::new(crate::net::NetGuard::from_config(&cfg));
         Arc::new(Engine {
             cfg,
             drivers,
@@ -855,6 +1038,7 @@ impl Engine {
             reg: Mutex::new(Registry::default()),
             views: Mutex::new(HashMap::new()),
             baselines: Mutex::new(HashMap::new()),
+            pixel_baselines: Mutex::new(HashMap::new()),
             err_cursors: Mutex::new(HashMap::new()),
             dl_cursors: Mutex::new(HashMap::new()),
             leases: Mutex::new(HashMap::new()),
@@ -864,6 +1048,7 @@ impl Engine {
             upload_grants: Mutex::new(HashMap::new()),
             net_write_grants: Mutex::new(HashMap::new()),
             live_sessions: Mutex::new(HashMap::new()),
+            session_groups: Mutex::new(HashMap::new()),
             captcha_sessions: Mutex::new(std::collections::HashSet::new()),
             data_dir: crate::config::data_dir(),
             watch_config: false,
@@ -875,6 +1060,9 @@ impl Engine {
             profiles: crate::profile::Profiles::new(),
             gone: Mutex::new(std::collections::VecDeque::new()),
             foreground_blocker: blocker,
+            resource_blocker: blocker,
+            net_guard,
+            last_act_os: Mutex::new(HashMap::new()),
             started: Instant::now(),
         })
     }
@@ -996,15 +1184,7 @@ impl Engine {
         self.reg.lock().unwrap().id_for(info)
     }
 
-    /// Register a target the master itself opened, launched or isolated.
-    fn register_opened(&self, info: TargetInfo) -> String {
-        let mut reg = self.reg.lock().unwrap();
-        let id = reg.id_for(info);
-        reg.opened.insert(id.clone());
-        reg.last_used.insert(id.clone(), Instant::now());
-        id
-    }
-
+    /// Register a target the master itself opened, launched or isolated for `session`.
     fn register_opened_by(&self, info: TargetInfo, session: u64) -> String {
         let mut reg = self.reg.lock().unwrap();
         let id = reg.id_for(info);
@@ -1033,10 +1213,12 @@ impl Engine {
         let info = self.reg.lock().unwrap().remove(id);
         self.views.lock().unwrap().remove(id);
         self.baselines.lock().unwrap().retain(|(_, t), _| t != id);
+        lock_or_recover(&self.pixel_baselines).retain(|(_, t), _| t != id);
         self.err_cursors.lock().unwrap().retain(|(_, t), _| t != id);
         self.leases.lock().unwrap().remove(id);
         lock_or_recover(&self.locks).remove(id);
         self.profiles.forget_target(id);
+        self.last_act_os.lock().unwrap().remove(id);
         crate::vision::forget(id);
         if let Some(info) = info {
             if info.kind == Kind::User
@@ -1081,12 +1263,76 @@ impl Engine {
         Ok(())
     }
 
-    fn session_group(session: u64) -> String {
-        format!("cua #{session}")
+    pub(super) fn set_session_group(&self, session: u64, raw: &str, move_existing: bool) -> Option<String> {
+        let title = sanitize_group_name(raw)?;
+        let should_move = {
+            let mut groups = lock_or_recover(&self.session_groups);
+            let prev = groups.insert(session, SessionGroup { title: title.clone(), explicit: true });
+            move_existing || prev.as_ref().is_some_and(|p| !p.explicit && p.title != title)
+        };
+        if should_move {
+            self.move_session_user_tabs_to_group(session, &title);
+        }
+        Some(title)
+    }
+
+    pub(super) fn resolve_session_group(
+        &self,
+        session: u64,
+        explicit_arg: Option<&str>,
+        url_hint: Option<&str>,
+        fallback_hint: Option<&str>,
+    ) -> String {
+        if let Some(raw) = explicit_arg
+            && let Some(title) = self.set_session_group(session, raw, false)
+        {
+            return title;
+        }
+        let live = lock_or_recover(&self.live_sessions);
+        let mut groups = lock_or_recover(&self.session_groups);
+        if let Some(existing) = groups.get(&session) {
+            return existing.title.clone();
+        }
+        let client = live.get(&session).and_then(|c| humanize_client_name(c));
+        let topic = fallback_hint
+            .and_then(sanitize_group_name)
+            .or_else(|| url_hint.and_then(host_label_from_url));
+        let base = match (client, topic) {
+            (Some(c), Some(t)) => model::clip(&format!("{c} · {t}"), 36),
+            (None, Some(t)) => model::clip(&t, 36),
+            (Some(c), None) => c,
+            (None, None) => format!("Agent #{session}"),
+        };
+        let mut title = base.clone();
+        let mut n = 2usize;
+        while groups.iter().any(|(s, g)| *s != session && g.title.eq_ignore_ascii_case(&title)) {
+            let suffix = format!(" ({n})");
+            let max_base = 36usize.saturating_sub(suffix.chars().count());
+            title = format!("{}{suffix}", model::clip(&base, max_base));
+            n += 1;
+        }
+        groups.insert(session, SessionGroup { title: title.clone(), explicit: false });
+        title
+    }
+
+    fn move_session_user_tabs_to_group(&self, session: u64, group: &str) {
+        let Some(drv) = self.running(Kind::User) else { return };
+        let handles: Vec<String> = {
+            let reg = lock_or_recover(&self.reg);
+            reg.opened_by
+                .iter()
+                .filter(|(_, s)| **s == session)
+                .filter(|(id, _)| reg.opened.contains(*id))
+                .filter_map(|(id, _)| reg.entries.get(id).filter(|i| i.kind == Kind::User).map(|i| i.handle.clone()))
+                .collect()
+        };
+        for handle in handles {
+            drv.assign_tab_group(&handle, group, true);
+        }
     }
 
     pub fn session_closed(&self, session: u64) {
-        let detached_user: Vec<String> = {
+        let owned_user: Vec<(String, TargetInfo)> = {
             let mut reg = lock_or_recover(&self.reg);
             let owned: Vec<String> = reg
                 .opened_by
@@ -1094,42 +1340,32 @@ impl Engine {
                 .filter(|(_, s)| **s == session)
                 .map(|(id, _)| id.clone())
                 .collect();
-            let mut user_ids = Vec::new();
+            let mut user_tabs = Vec::new();
             for id in owned {
                 reg.opened_by.remove(&id);
-                if reg.entries.get(&id).is_some_and(|i| i.kind == Kind::User) {
-                    reg.reusable.insert(id.clone());
-                    user_ids.push(id);
+                if reg.opened.contains(&id)
+                    && let Some(info) = reg.entries.get(&id).filter(|i| i.kind == Kind::User).cloned()
+                {
+                    reg.reusable.remove(&id);
+                    user_tabs.push((id, info));
                 }
             }
-            user_ids
+            user_tabs
         };
         lock_or_recover(&self.leases).retain(|_, l| l.session != session);
         lock_or_recover(&self.baselines).retain(|(s, _), _| *s != session);
+        lock_or_recover(&self.pixel_baselines).retain(|(s, _), _| *s != session);
         lock_or_recover(&self.err_cursors).retain(|(s, _), _| *s != session);
         lock_or_recover(&self.dl_cursors).retain(|(s, _), _| *s != session);
         lock_or_recover(&self.auth_grants).retain(|(s, _, _), _| *s != session);
         lock_or_recover(&self.upload_grants).retain(|(s, _, _), _| *s != session);
         lock_or_recover(&self.net_write_grants).retain(|(s, _, _), _| *s != session);
         lock_or_recover(&self.live_sessions).remove(&session);
+        lock_or_recover(&self.session_groups).remove(&session);
         lock_or_recover(&self.captcha_sessions).remove(&session);
         self.skills.session_closed(session);
+        self.close_session_user_tabs(owned_user);
         self.trim_user_tab_pool();
-        // Move any surviving warm-pool tabs out of the closed session's `cua #<id>` group into idle `cua`.
-        if !detached_user.is_empty()
-            && let Some(drv) = self.running(Kind::User)
-        {
-            let surviving: Vec<String> = {
-                let reg = lock_or_recover(&self.reg);
-                detached_user
-                    .into_iter()
-                    .filter_map(|id| reg.entries.get(&id).map(|i| i.handle.clone()))
-                    .collect()
-            };
-            for handle in surviving {
-                drv.assign_tab_group(&handle, "cua", true);
-            }
-        }
     }
 
     pub fn session_opened(&self, session: u64, client: String) {
@@ -1190,6 +1426,10 @@ impl Engine {
     /// Targets the master opened that still exist; the ones that went away are forgotten here.
     pub fn is_game_foreground(&self) -> bool {
         (self.foreground_blocker)(&self.cfg.games).is_some()
+    }
+
+    pub fn resource_cap_active(&self) -> bool {
+        (self.resource_blocker)(&self.cfg.games).is_some()
     }
 
     pub fn held_targets(&self) -> usize {
@@ -1339,6 +1579,83 @@ impl Engine {
     pub fn view_get(&self, id: &str, rev: u64) -> Option<Arc<Snapshot>> {
         lock_or_recover(&self.views).get(id).and_then(|v| v.get(rev))
     }
+}
+
+const GROUP_NAME_MAX_CHARS: usize = 36;
+
+fn sanitize_group_name(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(model::clip(trimmed, GROUP_NAME_MAX_CHARS))
+}
+
+fn humanize_client_name(raw: &str) -> Option<String> {
+    let cleaned = sanitize_group_name(raw)?;
+    let low = cleaned.to_ascii_lowercase();
+    for (needle, label) in [
+        ("antigravity", "Antigravity"),
+        ("claude", "Claude"),
+        ("codex", "Codex"),
+        ("cursor", "Cursor"),
+        ("windsurf", "Windsurf"),
+        ("cline", "Cline"),
+        ("copilot", "Copilot"),
+    ] {
+        if low.contains(needle) {
+            return Some(label.to_string());
+        }
+    }
+    let mut base = cleaned.as_str();
+    for suffix in ["-client", "_client", "-mcp", "_mcp"] {
+        if base.len() > suffix.len() && base[base.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+            base = &base[..base.len() - suffix.len()];
+            break;
+        }
+    }
+    let base = base.trim_matches(|c: char| c.is_whitespace() || c == '-' || c == '_');
+    if base.is_empty() {
+        return None;
+    }
+    let mut s = model::clip(base, 20);
+    if s.chars().all(|c| !c.is_ascii_uppercase())
+        && let Some(first) = s.chars().next()
+        && first.is_ascii_lowercase()
+    {
+        s = format!("{}{}", first.to_ascii_uppercase(), &s[first.len_utf8()..]);
+    }
+    Some(s)
+}
+
+fn host_label_from_url(url: &str) -> Option<String> {
+    let host = crate::net::host_of(url)?;
+    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        return Some("localhost".to_string());
+    }
+    let mut label = host.as_str();
+    for prefix in ["www.", "m.", "mobile.", "web."] {
+        if let Some(rest) = label.strip_prefix(prefix)
+            && rest.contains('.')
+        {
+            label = rest;
+            break;
+        }
+    }
+    Some(model::clip(label, 28))
 }
 
 #[cfg(test)]

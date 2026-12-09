@@ -337,10 +337,21 @@
     return false;
   };
 
+  let fltWoken = false;
   // Device px per CSS px now (browser zoom and monitor moves change it) and the viewport in CSS px.
   const view = () => ({ dpr: devicePixelRatio, vw: innerWidth, vh: innerHeight });
 
   const snap = (all) => {
+    if (!fltWoken) {
+      const flt = document.querySelector('flt-semantics-placeholder');
+      if (flt) {
+        fltWoken = true;
+        try {
+          flt.click();
+          flt.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true }));
+        } catch (e) {}
+      }
+    }
     prune();
     const vw = innerWidth, vh = innerHeight;
     const els = [];

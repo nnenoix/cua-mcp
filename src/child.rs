@@ -313,22 +313,49 @@ fn shell_in(session: u32) -> bool {
     crate::win::running_processes().into_iter().any(|(pid, name)| name.eq_ignore_ascii_case("explorer.exe") && crate::win::session_of(pid) == Some(session))
 }
 
-/// Log the child session off through its agent and wait until Windows has removed it: a session
-/// still logging off would pass for a ready one. Whether it is gone.
+/// Log the child session off (via its agent when connected, falling back to `WTSLogoffSession` and
+/// a one-shot `session-logoff` Task Scheduler helper when orphaned) and wait until Windows has
+/// removed it: a session still logging off would pass for a ready one. Whether it is gone.
 pub fn log_off(timeout: Duration) -> bool {
+    use windows::Win32::System::RemoteDesktop::{WTS_CURRENT_SERVER_HANDLE, WTSLogoffSession};
     let Some(s) = session_id() else { return true };
-    if !crate::agent::shutdown() {
+    if s == crate::win::current_session() {
         return false;
     }
     let t = Instant::now();
-    while session_id() == Some(s) {
-        if t.elapsed() >= timeout {
-            return false;
+    let wait_gone = |cap: Duration| -> bool {
+        let step_t = Instant::now();
+        while session_id() == Some(s) {
+            if step_t.elapsed() >= cap || t.elapsed() >= timeout {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
         }
-        std::thread::sleep(Duration::from_millis(100));
+        true
+    };
+    if crate::agent::shutdown() && wait_gone(Duration::from_secs(4)) {
+        crate::log!("child session {s}: logged off via agent in {} ms", t.elapsed().as_millis());
+        return true;
     }
-    crate::log!("child session {s}: logged off in {} ms", t.elapsed().as_millis());
-    true
+    if session_id() == Some(s) {
+        let wts_ok = unsafe { WTSLogoffSession(Some(WTS_CURRENT_SERVER_HANDLE), s, false) }.is_ok();
+        if wts_ok && wait_gone(Duration::from_millis(500)) {
+            crate::log!("child session {s}: logged off via WTS in {} ms", t.elapsed().as_millis());
+            return true;
+        }
+    }
+    if session_id() == Some(s)
+        && let Err(e) = crate::child_logon::start_logoff(s)
+    {
+        crate::log!("child session {s}: fallback logoff task failed: {e}");
+    }
+    if wait_gone(timeout) {
+        crate::log!("child session {s}: logged off in {} ms", t.elapsed().as_millis());
+        true
+    } else {
+        crate::log!("child session {s}: still present after {} ms logoff wait", t.elapsed().as_millis());
+        false
+    }
 }
 
 /// Connect, sign in and start the agent. The session id and account.

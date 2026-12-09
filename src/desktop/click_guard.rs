@@ -210,11 +210,326 @@ impl Mouse for UserMouse {
 }
 
 /// Hold a click on the user's desktop until the user's own mouse is quiet; logs only a real hold.
-pub fn yield_to_user() {
+pub fn yield_to_user() -> Verdict {
     let v = wait_for_quiet(&mut UserMouse { start: Instant::now() });
     if let Some(h) = v.held {
         crate::log!("click guard: held {} ms ({h:?}), fired: {:?}", v.waited.as_millis(), v.cause);
     }
+    v
+}
+
+/// Bitmask of physically held user keyboard modifier keys.
+pub const MOD_CTRL: u8 = 1;
+pub const MOD_ALT: u8 = 2;
+pub const MOD_SHIFT: u8 = 4;
+pub const MOD_WIN: u8 = 8;
+
+/// Poll step while waiting for a user modifier key (`Alt`/`Ctrl`/`Shift`/`Win`) to be released.
+pub const MOD_STEP: Duration = Duration::from_millis(5);
+/// Hard cap waiting for held modifiers before refusing so posted keys/clicks never merge into
+/// `Alt+Enter`/`Ctrl+W`/`Ctrl+Wheel` while allowing human `Alt+Tab` switcher holds (0.7-1.8 s).
+pub const MOD_MAX_WAIT: Duration = Duration::from_millis(2_000);
+/// Brief settle after modifier release so Windows finishes routing the user's own `WM_KEYUP` / `Alt+Tab`.
+pub const MOD_SETTLE: Duration = Duration::from_millis(30);
+
+pub fn format_modifiers(mask: u8) -> String {
+    let mut parts = Vec::with_capacity(4);
+    if mask & MOD_CTRL != 0 {
+        parts.push("Ctrl");
+    }
+    if mask & MOD_ALT != 0 {
+        parts.push("Alt");
+    }
+    if mask & MOD_SHIFT != 0 {
+        parts.push("Shift");
+    }
+    if mask & MOD_WIN != 0 {
+        parts.push("Win");
+    }
+    parts.join("+")
+}
+
+/// Physical keyboard modifier reader and clock, injectable for deterministic tests.
+pub trait Modifiers {
+    fn held(&mut self) -> u8;
+    fn elapsed(&self) -> Duration;
+    fn sleep(&mut self, d: Duration);
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModVerdict {
+    /// No modifier key was held at entry (zero wait).
+    Clear,
+    /// User released `seen` after `waited` (including settle); safe to post.
+    Released { seen: u8, waited: Duration },
+    /// User kept holding `still_held` past `MOD_MAX_WAIT` (or call cancelled); refuse to avoid unintended chords.
+    StillHeld { still_held: u8, waited: Duration },
+}
+
+/// Wait until physical `Ctrl`/`Alt`/`Shift`/`Win` keys are released (plus a brief settle),
+/// returning immediately with zero sleep when none are held.
+pub fn wait_for_modifiers_clear(m: &mut impl Modifiers) -> ModVerdict {
+    let first = m.held();
+    if first == 0 {
+        return ModVerdict::Clear;
+    }
+    let mut seen = first;
+    let mut cur = first;
+    loop {
+        if m.cancelled() || m.elapsed() >= MOD_MAX_WAIT {
+            return ModVerdict::StillHeld { still_held: if cur != 0 { cur } else { seen }, waited: m.elapsed() };
+        }
+        m.sleep(MOD_STEP);
+        cur = m.held();
+        seen |= cur;
+        if cur == 0 {
+            let settle = MOD_SETTLE.min(MOD_MAX_WAIT.saturating_sub(m.elapsed()));
+            if !settle.is_zero() {
+                m.sleep(settle);
+            }
+            cur = m.held();
+            if cur == 0 {
+                return ModVerdict::Released { seen, waited: m.elapsed() };
+            }
+            seen |= cur;
+        }
+    }
+}
+
+/// Instant read of currently held physical `Ctrl`/`Alt`/`Shift`/`Win` keys (0 when none; ~1 us).
+pub fn held_modifiers_now() -> u8 {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    let down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0;
+    let mut mask = 0u8;
+    if down(VK_CONTROL) {
+        mask |= MOD_CTRL;
+    }
+    if down(VK_MENU) {
+        mask |= MOD_ALT;
+    }
+    if down(VK_SHIFT) {
+        mask |= MOD_SHIFT;
+    }
+    if down(VK_LWIN) || down(VK_RWIN) {
+        mask |= MOD_WIN;
+    }
+    mask
+}
+
+struct UserModifiers {
+    start: Instant,
+}
+
+impl Modifiers for UserModifiers {
+    fn held(&mut self) -> u8 {
+        held_modifiers_now()
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.start.elapsed()
+    }
+
+    fn sleep(&mut self, d: Duration) {
+        std::thread::sleep(d);
+    }
+
+    fn cancelled(&self) -> bool {
+        crate::workers::is_cancelled()
+    }
+}
+
+/// Instant check (zero sleep when idle) and bounded wait for physical `Ctrl`/`Alt`/`Shift`/`Win`
+/// release on the user's desktop so posted keys/clicks never combine with user-held modifiers.
+pub fn yield_to_user_modifiers() -> ModVerdict {
+    let v = wait_for_modifiers_clear(&mut UserModifiers { start: Instant::now() });
+    match v {
+        ModVerdict::Clear => {}
+        ModVerdict::Released { seen, waited } => {
+            crate::log!("modifier guard: waited {} ms for {} release", waited.as_millis(), format_modifiers(seen));
+        }
+        ModVerdict::StillHeld { still_held, waited } => {
+            crate::log!("modifier guard: refused after {} ms, user still holds {}", waited.as_millis(), format_modifiers(still_held));
+        }
+    }
+    v
+}
+
+/// Poll step while waiting for a quiet cursor window before a brief `SetCursorPos` warp.
+pub const WARP_QUIET_STEP: Duration = Duration::from_millis(5);
+/// Hard cap waiting for the user's cursor and modifiers to settle before refusing a `warp` action.
+pub const WARP_QUIET_MAX_WAIT: Duration = Duration::from_millis(2_000);
+/// Hardware idle threshold (`GetLastInputInfo`) for the zero-sleep pre-warp fast path.
+pub const WARP_FAST_IDLE_MS: u64 = 90;
+/// Stationary cursor window required after the user moved the mouse or held a mouse button.
+pub const WARP_STILL_AFTER_MOTION: Duration = Duration::from_millis(45);
+/// Short probe confirming recent hardware input was keyboard-only (e.g. typing in PowerShell).
+pub const WARP_STILL_TYPING_ONLY: Duration = Duration::from_millis(15);
+
+/// One read of the user's cursor, mouse buttons, modifiers, and hardware-input idle age.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WarpSample {
+    pub t: Duration,
+    pub x: i32,
+    pub y: i32,
+    pub buttons: u8,
+    pub mods: u8,
+    pub hw_idle_ms: u64,
+}
+
+/// Injectable probe for `wait_for_warp_quiet` so all warp-guard scenarios run deterministically in unit tests.
+pub trait WarpProbe {
+    fn sample(&mut self) -> WarpSample;
+    fn sleep(&mut self, d: Duration);
+    fn cancelled(&self) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WarpQuietVerdict {
+    Clear { waited: Duration, reason: &'static str },
+    Busy { waited: Duration, reason: String },
+}
+
+/// Wait for a genuinely stationary mouse (`buttons == 0`, cursor still for `45 ms` after any
+/// motion/click) and released keyboard modifiers (`mods == 0` for `MOD_SETTLE`) before warping the
+/// cursor. Never fires mid-move on a cruising mouse, while returning in `0 ms` when idle and in
+/// `15 ms` when the user is typing regular keys in another window without touching the mouse.
+pub fn wait_for_warp_quiet(p: &mut impl WarpProbe) -> WarpQuietVerdict {
+    let first = p.sample();
+    if first.buttons == 0 && first.mods == 0 && first.hw_idle_ms >= WARP_FAST_IDLE_MS {
+        return WarpQuietVerdict::Clear { waited: Duration::ZERO, reason: "idle" };
+    }
+    let start_t = first.t;
+    let (mut anchor_x, mut anchor_y) = (first.x, first.y);
+    let mut still_since = first.t;
+    let mut saw_motion = false;
+    let mut saw_button = first.buttons != 0;
+    let mut last_mod_down_t: Option<Duration> = (first.mods != 0).then_some(first.t);
+    let mut cur = first;
+    loop {
+        let waited = cur.t.saturating_sub(start_t);
+        if waited > Duration::ZERO && cur.buttons == 0 && cur.mods == 0 {
+            let mod_settled = last_mod_down_t.is_none_or(|mt| cur.t.saturating_sub(mt) >= MOD_SETTLE);
+            let needed_still = if saw_motion || saw_button {
+                WARP_STILL_AFTER_MOTION
+            } else {
+                WARP_STILL_TYPING_ONLY
+            };
+            if mod_settled && cur.t.saturating_sub(still_since) >= needed_still {
+                let reason = if saw_motion || saw_button {
+                    "mouse_settled"
+                } else if last_mod_down_t.is_some() {
+                    "modifiers_released"
+                } else {
+                    "keyboard_only"
+                };
+                return WarpQuietVerdict::Clear { waited, reason };
+            }
+        }
+        if p.cancelled() || waited >= WARP_QUIET_MAX_WAIT {
+            let reason = if p.cancelled() {
+                "cancelled".to_string()
+            } else if cur.buttons != 0 {
+                "user is holding a mouse button".to_string()
+            } else if cur.mods != 0 {
+                format!("user is holding {}", format_modifiers(cur.mods))
+            } else if saw_motion {
+                "user is actively moving the mouse".to_string()
+            } else {
+                "user input remained active".to_string()
+            };
+            return WarpQuietVerdict::Busy { waited, reason };
+        }
+        p.sleep(WARP_QUIET_STEP);
+        cur = p.sample();
+        let moved = (cur.x - anchor_x).abs() > 1 || (cur.y - anchor_y).abs() > 1;
+        if moved {
+            saw_motion = true;
+            anchor_x = cur.x;
+            anchor_y = cur.y;
+            still_since = cur.t;
+        }
+        if cur.buttons != 0 {
+            saw_button = true;
+            anchor_x = cur.x;
+            anchor_y = cur.y;
+            still_since = cur.t;
+        }
+        if cur.mods != 0 {
+            last_mod_down_t = Some(cur.t);
+        }
+    }
+}
+
+/// Raw `LASTINPUTINFO.dwTime` tick of the user's last physical mouse/keyboard event.
+pub fn last_hardware_input_tick() -> Option<u32> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut lii = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+    unsafe { GetLastInputInfo(&mut lii) }.as_bool().then_some(lii.dwTime)
+}
+
+/// Milliseconds elapsed since the user's last physical mouse or keyboard event.
+pub fn hardware_idle_ms() -> u64 {
+    use windows::Win32::System::SystemInformation::GetTickCount;
+    last_hardware_input_tick().map_or(u64::MAX, |dw| u64::from(unsafe { GetTickCount() }.wrapping_sub(dw)))
+}
+
+struct UserWarpProbe {
+    start: Instant,
+}
+
+impl WarpProbe for UserWarpProbe {
+    fn sample(&mut self) -> WarpSample {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            GetAsyncKeyState, VIRTUAL_KEY, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut p = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut p) };
+        let down = |vk: VIRTUAL_KEY| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0;
+        let buttons = [(VK_LBUTTON, LEFT), (VK_RBUTTON, RIGHT), (VK_MBUTTON, MIDDLE)]
+            .into_iter()
+            .filter(|&(vk, _)| down(vk))
+            .fold(0, |b, (_, bit)| b | bit);
+        WarpSample {
+            t: self.start.elapsed(),
+            x: p.x,
+            y: p.y,
+            buttons,
+            mods: held_modifiers_now(),
+            hw_idle_ms: hardware_idle_ms(),
+        }
+    }
+
+    fn sleep(&mut self, d: Duration) {
+        std::thread::sleep(d);
+    }
+
+    fn cancelled(&self) -> bool {
+        crate::workers::is_cancelled()
+    }
+}
+
+/// Pre-warp cursor + modifier quiet guard on the user's live desktop.
+pub fn yield_for_warp() -> WarpQuietVerdict {
+    let v = wait_for_warp_quiet(&mut UserWarpProbe { start: Instant::now() });
+    match &v {
+        WarpQuietVerdict::Clear { waited, .. } if waited.is_zero() => {}
+        WarpQuietVerdict::Clear { waited, reason } => {
+            crate::log!("warp guard: waited {} ms ({reason})", waited.as_millis());
+        }
+        WarpQuietVerdict::Busy { waited, reason } => {
+            crate::log!("warp guard: refused after {} ms ({reason})", waited.as_millis());
+        }
+    }
+    v
 }
 
 #[cfg(test)]
@@ -361,5 +676,155 @@ mod tests {
         // Same 20 ms stall with only 8 px slow drift (8 / 20 = 0.4 < FAST): must stay Decelerating, not fire SpedUp.
         let slow_stall = [s(0, 0), s(2, 6), s(4, 7), s(6, 7), s(26, 15)];
         assert_eq!(decide(&slow_stall), Decision::Wait(Hold::Decelerating));
+    }
+
+    struct ModScript<F: Fn(u64) -> u8> {
+        at: F,
+        now: Duration,
+        sleeps: Vec<Duration>,
+    }
+    impl<F: Fn(u64) -> u8> ModScript<F> {
+        fn new(at: F) -> Self {
+            Self { at, now: Duration::ZERO, sleeps: Vec::new() }
+        }
+    }
+    impl<F: Fn(u64) -> u8> Modifiers for ModScript<F> {
+        fn held(&mut self) -> u8 {
+            (self.at)(self.now.as_millis() as u64)
+        }
+        fn elapsed(&self) -> Duration {
+            self.now
+        }
+        fn sleep(&mut self, d: Duration) {
+            self.sleeps.push(d);
+            self.now += d;
+        }
+    }
+
+    #[test]
+    fn modifiers_clear_adds_zero_wait() {
+        let mut s = ModScript::new(|_| 0);
+        assert_eq!(wait_for_modifiers_clear(&mut s), ModVerdict::Clear);
+        assert!(s.sleeps.is_empty(), "zero sleep when no modifier is held");
+    }
+
+    #[test]
+    fn brief_alt_tab_waits_for_release_plus_settle_before_posting() {
+        // Simulates user holding Alt for 120 ms (e.g. Alt+Tab) right as agent tries to post Enter.
+        let mut s = ModScript::new(|t| if t < 120 { MOD_ALT } else { 0 });
+        assert_eq!(
+            wait_for_modifiers_clear(&mut s),
+            ModVerdict::Released { seen: MOD_ALT, waited: ms(120) + MOD_SETTLE }
+        );
+    }
+
+    #[test]
+    fn re_pressed_modifier_during_settle_keeps_waiting() {
+        // User releases Alt at 50 ms, then presses Ctrl from 60..95 ms during the settle window.
+        let mut s = ModScript::new(|t| if t < 50 { MOD_ALT } else if (60..95).contains(&t) { MOD_CTRL } else { 0 });
+        let v = wait_for_modifiers_clear(&mut s);
+        assert_eq!(
+            v,
+            ModVerdict::Released { seen: MOD_ALT | MOD_CTRL, waited: ms(95) + MOD_SETTLE }
+        );
+    }
+
+    #[test]
+    fn continuously_held_modifier_refuses_instead_of_colliding() {
+        let mut s = ModScript::new(|_| MOD_CTRL | MOD_SHIFT);
+        assert_eq!(
+            wait_for_modifiers_clear(&mut s),
+            ModVerdict::StillHeld { still_held: MOD_CTRL | MOD_SHIFT, waited: MOD_MAX_WAIT }
+        );
+        assert_eq!(format_modifiers(MOD_CTRL | MOD_ALT | MOD_SHIFT | MOD_WIN), "Ctrl+Alt+Shift+Win");
+    }
+
+    struct WarpScript<F: Fn(u64) -> (i32, i32, u8, u8, u64)> {
+        at: F,
+        now: Duration,
+        sleeps: Vec<Duration>,
+    }
+
+    impl<F: Fn(u64) -> (i32, i32, u8, u8, u64)> WarpScript<F> {
+        fn new(at: F) -> Self {
+            Self { at, now: Duration::ZERO, sleeps: Vec::new() }
+        }
+    }
+
+    impl<F: Fn(u64) -> (i32, i32, u8, u8, u64)> WarpProbe for WarpScript<F> {
+        fn sample(&mut self) -> WarpSample {
+            let (x, y, buttons, mods, hw_idle_ms) = (self.at)(self.now.as_millis() as u64);
+            WarpSample { t: self.now, x, y, buttons, mods, hw_idle_ms }
+        }
+        fn sleep(&mut self, d: Duration) {
+            self.sleeps.push(d);
+            self.now += d;
+        }
+    }
+
+    #[test]
+    fn warp_guard_idle_desktop_fires_with_zero_sleep() {
+        let mut s = WarpScript::new(|_| (500, 300, UP, 0, 250));
+        assert_eq!(
+            wait_for_warp_quiet(&mut s),
+            WarpQuietVerdict::Clear { waited: Duration::ZERO, reason: "idle" }
+        );
+        assert!(s.sleeps.is_empty());
+    }
+
+    #[test]
+    fn warp_guard_never_fires_mid_move_on_cruising_mouse() {
+        // User moves mouse steadily at 2 px/ms for 220 ms, then stops at (940, 300).
+        let mut s = WarpScript::new(|t| {
+            if t < 220 {
+                (500 + (t as i32) * 2, 300, UP, 0, 0)
+            } else {
+                (940, 300, UP, 0, t - 220)
+            }
+        });
+        assert_eq!(
+            wait_for_warp_quiet(&mut s),
+            WarpQuietVerdict::Clear {
+                waited: ms(220) + WARP_STILL_AFTER_MOTION,
+                reason: "mouse_settled",
+            }
+        );
+    }
+
+    #[test]
+    fn warp_guard_allows_typing_in_powershell_and_waits_for_shift_release() {
+        // Plain typing (no modifiers, mouse untouched, hw_idle_ms=10) clears after 15 ms probe.
+        let mut plain = WarpScript::new(|_| (400, 400, UP, 0, 10));
+        assert_eq!(
+            wait_for_warp_quiet(&mut plain),
+            WarpQuietVerdict::Clear { waited: WARP_STILL_TYPING_ONLY, reason: "keyboard_only" }
+        );
+
+        // Typing uppercase / pipe with Shift held 0..60 ms waits for Shift release + 30 ms settle.
+        let mut shifted = WarpScript::new(|t| (400, 400, UP, if t < 60 { MOD_SHIFT } else { 0 }, 5));
+        assert_eq!(
+            wait_for_warp_quiet(&mut shifted),
+            WarpQuietVerdict::Clear { waited: ms(85), reason: "modifiers_released" }
+        );
+    }
+
+    #[test]
+    fn warp_guard_waits_out_human_alt_tab_and_refuses_nonstop_drag() {
+        // Human holds Alt in Alt+Tab switcher for 1100 ms, then releases.
+        let mut alt_tab = WarpScript::new(|t| (600, 500, UP, if t < 1_100 { MOD_ALT } else { 0 }, 0));
+        assert_eq!(
+            wait_for_warp_quiet(&mut alt_tab),
+            WarpQuietVerdict::Clear { waited: ms(1_125), reason: "modifiers_released" }
+        );
+
+        // User drags continuously past WARP_QUIET_MAX_WAIT: refuses cleanly without yanking cursor.
+        let mut drag = WarpScript::new(|t| (100 + t as i32, 200, LEFT, 0, 0));
+        assert_eq!(
+            wait_for_warp_quiet(&mut drag),
+            WarpQuietVerdict::Busy {
+                waited: WARP_QUIET_MAX_WAIT,
+                reason: "user is holding a mouse button".into(),
+            }
+        );
     }
 }

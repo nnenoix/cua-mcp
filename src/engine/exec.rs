@@ -25,6 +25,11 @@ pub(crate) fn batchable(kind: Kind, step: &Step, recording: bool) -> bool {
     matches!(kind, Kind::Session(_))
         && !recording
         && step.expect.is_none()
+        && step.if_text.is_none()
+        && step.if_not_text.is_none()
+        && !step.optional
+        && step.repeat.is_none()
+        && step.until.is_none()
         && step.name_ref().is_none()
         && step.to_name_ref().is_none()
         && match &step.action {
@@ -71,9 +76,9 @@ fn settle_skippable(step: &Step, next: Option<&Step>) -> bool {
     })
 }
 
-/// How long a step settles after acting, unless the next one needs no settle.
+/// How long a step settles after acting, unless the next one needs no settle or `timeout_ms` is 0.
 fn step_settle(step: &Step, skip: bool) -> Option<Duration> {
-    if skip {
+    if skip || step.timeout_ms == Some(0) {
         return None;
     }
     let default_ms = match &step.action {
@@ -101,7 +106,12 @@ struct NameWait {
 
 impl NameWait {
     fn of(step: &Step, poll: Poll) -> NameWait {
-        NameWait { timeout: Duration::from_millis(step.timeout_ms.unwrap_or(NAME_WAIT_MS)), poll }
+        // `timeout_ms: 0` opts out of post-action settle while keeping normal name-mount resolution.
+        let ms = match step.timeout_ms {
+            None | Some(0) => NAME_WAIT_MS,
+            Some(t) => t,
+        };
+        NameWait { timeout: Duration::from_millis(ms), poll }
     }
 }
 
@@ -169,7 +179,22 @@ pub(super) fn one_named(name: &str, v: Vec<&model::Element>) -> Result<Option<u3
 
 /// A step failed because the element it names is not (or no longer) on screen.
 pub(super) fn element_missing(err: &str) -> bool {
-    err.contains("no visible element named") || err.contains("element is gone")
+    err.contains("no visible element named")
+        || err.contains("no visible UIA or OCR label named")
+        || err.contains("element is gone")
+}
+
+/// Security, policy, or cancellation refusals must never be swallowed by `optional: true`.
+fn is_non_skippable_error(err: &str) -> bool {
+    let low = err.to_ascii_lowercase();
+    low.contains("cancelled")
+        || low.contains("denied")
+        || low.contains("confirmation")
+        || low.contains("allow_captcha")
+        || low.contains("auth allow")
+        || low.contains("upload allow")
+        || low.contains("allowlist")
+        || low.contains("refused focus-risking")
 }
 
 /// Most of the page's elements went away and nothing took their place: a view is loading.
@@ -446,9 +471,10 @@ impl Engine {
         let mut had_captcha_action = false;
         let recording = record && self.skills.is_recording(session);
         // Tag active user Chrome tab with this session's group so target="_blank" child popups
-        // spawned by this act batch land directly in `cua #<session>` (never moving user-owned tabs).
+        // spawned by this act batch land directly in the session's named group (never moving user-owned tabs).
         if info.kind == Kind::User {
-            d.assign_tab_group(&info.handle, &Self::session_group(session), false);
+            let grp = self.resolve_session_group(session, None, Some(&info.app), None);
+            d.assign_tab_group(&info.handle, &grp, false);
         }
         // Pages report what text appeared (a confirmation, an error) along with the element changes.
         // When an act batch only scrolls one container, scope `new text` to that container so live
@@ -498,7 +524,10 @@ impl Engine {
             None
         };
         let desktop = matches!(info.kind, Kind::Window | Kind::Session(_));
+        let os_before = d.desktop_state(&info.handle);
+        let mut delivered_notes: Vec<String> = Vec::new();
         let pixel_first = desktop && crate::profile::is_pixel_only_tree(&now.elements);
+        batch_ctx.pixel_first = pixel_first;
         let mut frame_before = if pixel_first && !has_reads { d.capture(&info.handle).ok() } else { None };
         let mut step_frame = frame_before.clone();
         // Batches may start again from `batch_from` (not at the step a batch stopped at).
@@ -515,6 +544,17 @@ impl Engine {
             if i >= batch_from
                 && let Some(b) = self.run_batched(id, &info, d.as_ref(), steps, i, recording, !held_keys.is_empty(), &menus)
             {
+                for s in &steps[i..i + b.done] {
+                    match &s.action {
+                        Action::MouseDown { at, button, mods, warp } => {
+                            if let Ok(ptr) = self.resolve_point(id, at) {
+                                batch_ctx.held_mouse = Some((ptr, *button, *mods, *warp));
+                            }
+                        }
+                        Action::MouseUp { .. } => batch_ctx.held_mouse = None,
+                        _ => {}
+                    }
+                }
                 done += b.done;
                 batch_from = i + b.done + 1;
                 carried = b.failed;
@@ -522,6 +562,33 @@ impl Engine {
                     i += b.done;
                     continue;
                 }
+            }
+            if step.if_text.is_some() || step.if_not_text.is_some() {
+                let vis = self.visible_text_for_guard(id, &info, d.as_ref());
+                let cond_ok = step.if_text.as_ref().is_none_or(|t| vis.contains(&t.to_lowercase()))
+                    && step.if_not_text.as_ref().is_none_or(|t| !vis.contains(&t.to_lowercase()));
+                if !cond_ok {
+                    done += 1;
+                    notes.push(format!("step {}: skipped (condition false)", i + 1));
+                    if recording {
+                        let locs: HashMap<u32, String> =
+                            step.all_ids().into_iter().filter_map(|e| self.locator_of(id, e).map(|l| (e, l))).collect();
+                        self.skills.record_step(session, id, &info, step, &|e| locs.get(&e).cloned());
+                    }
+                    i += 1;
+                    continue;
+                }
+            }
+            let max_iters = step.repeat.unwrap_or(if step.until.is_some() { 10 } else { 1 });
+            let is_transition_until = matches!(step.until, Some(Expect::Changed | Expect::PixelChanged(_)));
+            if let Some(ref u) = step.until
+                && !is_transition_until
+                && self.check_until(id, &info, d.as_ref(), u, 0).unwrap_or(false)
+            {
+                done += 1;
+                notes.push(format!("step {}: until already met (0 repeats)", i + 1));
+                i += 1;
+                continue;
             }
             // On pixel-first (OpenGL/GPU) windows, compute connected-component diff before pull-based
             // named steps and before standalone Type steps (so popup OCR scopes cleanly and dropped
@@ -548,7 +615,9 @@ impl Engine {
             let (poll, leads_on) = (menus.poll(i), menus.leads_on(i));
             let mut attempt = |cur_info: &TargetInfo, cur_d: &dyn Driver, locks: &mut StepLocks<'_, '_>, ctx: &mut BatchCtx| {
                 let mut ocr_note: Option<String> = None;
-                let allow_ocr = matches!(cur_info.kind, Kind::Window | Kind::Session(_))
+                let web_canvas_only = matches!(cur_info.kind, Kind::Tab | Kind::User | Kind::AppCdp)
+                    && self.latest(id).is_some_and(|s| s.elements.is_empty());
+                let allow_ocr = (matches!(cur_info.kind, Kind::Window | Kind::Session(_)) || web_canvas_only)
                     && matches!(
                         step.action,
                         Action::Click { .. }
@@ -618,33 +687,95 @@ impl Engine {
                     })
                 })
             };
-            let mut outcome = match carried.take() {
-                Some(e) => Err(e),
-                None => attempt(&info, d.as_ref(), &mut locks, &mut batch_ctx),
-            };
-            // Auto-promote a freshly launched hidden-desktop target (0 prior mutations) to child
-            // session if the very first mutating action needs real keyboard/pointer/clipboard.
-            if let Err(ref e) = outcome
-                && !e.starts_with(AFTER_PERFORM_PREFIX)
-                && Self::is_desktop_capability_refusal(e)
-                && self.can_auto_promote_to_child(id, info.kind)
-                && let Ok((new_info, new_drv)) = self.promote_in_place(id, Isolate::Child)
-            {
-                info = new_info;
-                d = new_drv;
-                if info.kind == Kind::Session(Isolate::Child) {
-                    locks.ensure_child();
+            let mut outcome = Err("repeat count was 0".to_string());
+            for rep in 0..max_iters {
+                if rep > 0 && crate::workers::is_cancelled() {
+                    outcome = Err("request cancelled".into());
+                    break;
                 }
-                let _ = self.snap(id, &info, d.as_ref(), false);
-                notes.push(format!("auto-promoted {id} to child session for real input"));
-                outcome = attempt(&info, d.as_ref(), &mut locks, &mut batch_ctx);
-            }
-            // The page rendered the element again between finding it and acting (nothing was done):
-            // a fresh look finds it again, by name, or for an id as the same role and name.
-            if matches!(&outcome, Err(e) if !e.starts_with(AFTER_PERFORM_PREFIX) && e.contains("element is gone"))
-                && self.snap(id, &info, d.as_ref(), false).is_ok()
-            {
-                outcome = attempt(&info, d.as_ref(), &mut locks, &mut batch_ctx);
+                let base_fp = if matches!(step.until, Some(Expect::Changed)) {
+                    d.fingerprint(&info.handle).ok()
+                } else {
+                    None
+                };
+                let base_px = match step.until {
+                    Some(Expect::PixelChanged(reg)) => d.region_hash(&info.handle, reg).ok().map(|h| (reg, h)),
+                    _ => None,
+                };
+                let mut iter_out = match carried.take() {
+                    Some(e) => Err(e),
+                    None => attempt(&info, d.as_ref(), &mut locks, &mut batch_ctx),
+                };
+                // Auto-promote a freshly launched hidden-desktop target (0 prior mutations) to child
+                // session if the very first mutating action needs real keyboard/pointer/clipboard.
+                if rep == 0
+                    && let Err(ref e) = iter_out
+                    && !e.starts_with(AFTER_PERFORM_PREFIX)
+                    && Self::is_desktop_capability_refusal(e)
+                    && self.can_auto_promote_to_child(id, info.kind)
+                    && let Ok((new_info, new_drv)) = self.promote_in_place(id, Isolate::Child)
+                {
+                    info = new_info;
+                    d = new_drv;
+                    if info.kind == Kind::Session(Isolate::Child) {
+                        locks.ensure_child();
+                    }
+                    let _ = self.snap(id, &info, d.as_ref(), false);
+                    notes.push(format!("auto-promoted {id} to child session for real input"));
+                    iter_out = attempt(&info, d.as_ref(), &mut locks, &mut batch_ctx);
+                }
+                // The page rendered the element again between finding it and acting (nothing was done):
+                // a fresh look finds it again, by name, or for an id as the same role and name.
+                if matches!(&iter_out, Err(e) if !e.starts_with(AFTER_PERFORM_PREFIX) && e.contains("element is gone"))
+                    && self.snap(id, &info, d.as_ref(), false).is_ok()
+                {
+                    iter_out = attempt(&info, d.as_ref(), &mut locks, &mut batch_ctx);
+                }
+                match iter_out {
+                    Err(e) => {
+                        outcome = Err(e);
+                        break;
+                    }
+                    Ok(ok_val) => {
+                        if let Some(ref u) = step.until {
+                            let poll_ms = match step.timeout_ms {
+                                Some(0) => 40,
+                                Some(ms) => ms.min(1_500),
+                                None => 220,
+                            };
+                            let met = match u {
+                                Expect::Changed => match base_fp {
+                                    Some(fp0) => app_wait(|| {
+                                        d.wait(&info.handle, &DCond::Changed(fp0), Duration::from_millis(poll_ms))
+                                    })
+                                    .unwrap_or(false),
+                                    None => false,
+                                },
+                                Expect::PixelChanged(_) => match base_px {
+                                    Some((reg, h0)) => app_wait(|| {
+                                        Self::wait_pixel_changed(d.as_ref(), &info.handle, reg, h0, Duration::from_millis(poll_ms))
+                                    })
+                                    .unwrap_or(false),
+                                    None => false,
+                                },
+                                other => self.check_until(id, &info, d.as_ref(), other, poll_ms).unwrap_or(false),
+                            };
+                            if met {
+                                if rep > 0 {
+                                    notes.push(format!("step {}: until met after {} repeats", i + 1, rep + 1));
+                                }
+                                outcome = Ok(ok_val);
+                                break;
+                            }
+                            if rep + 1 == max_iters {
+                                outcome = Err(format!("{AFTER_PERFORM_PREFIX}until not met after {max_iters} repeats"));
+                                break;
+                            }
+                        } else {
+                            outcome = Ok(ok_val);
+                        }
+                    }
+                }
             }
             match outcome {
                 Ok((res, step, locs, opening)) => {
@@ -665,6 +796,13 @@ impl Engine {
                     let already_pasted = res.note.as_deref().is_some_and(|n| n.contains("learned clipboard paste"));
                     if let Some(n) = res.note {
                         notes.push(format!("step {}: {n}", i + 1));
+                    }
+                    if let Some(del) = res.delivery {
+                        if os_before.is_some() {
+                            delivered_notes.push(format!("#{} {del}", i + 1));
+                        } else {
+                            notes.push(format!("step {}: {del}", i + 1));
+                        }
                     }
                     // Mid-batch verified text escalation: if `op:"type"` on a pixel-first child window
                     // produced zero visual change (e.g. non-layout Cyrillic/English chars dropped by
@@ -710,6 +848,18 @@ impl Engine {
                         i = from;
                         continue;
                     }
+                    if step.optional && !is_non_skippable_error(&e) {
+                        done += 1;
+                        let clean_e = e.strip_prefix(AFTER_PERFORM_PREFIX).unwrap_or(&e);
+                        notes.push(format!("step {}: skipped optional ({clean_e})", i + 1));
+                        if recording {
+                            let locs: HashMap<u32, String> =
+                                step.all_ids().into_iter().filter_map(|eid| self.locator_of(id, eid).map(|l| (eid, l))).collect();
+                            self.skills.record_step(session, id, &info, step, &|eid| locs.get(&eid).cloned());
+                        }
+                        i += 1;
+                        continue;
+                    }
                     failed = Some(if let Some(rest) = e.strip_prefix(AFTER_PERFORM_PREFIX) {
                         format!("step {}/{} {} done; {rest} (not retried)", i + 1, steps.len(), step.op.name())
                     } else {
@@ -720,9 +870,15 @@ impl Engine {
             }
             i += 1;
         }
-        // Release any keys left held by `key_down` so neither error nor batch exit leaves sticky keys.
+        // Release any keys left held by `key_down` (and any mouse button left held on batch error)
+        // so neither error nor batch exit leaves sticky inputs.
         for chord in held_keys.iter().rev() {
             let _ = d.perform(&info.handle, &DAction::KeyUp { chord: chord.clone() });
+        }
+        if failed.is_some()
+            && let Some((at, button, mods, warp)) = batch_ctx.held_mouse.take()
+        {
+            let _ = d.perform(&info.handle, &DAction::MouseUp { at, button, mods, warp });
         }
         // An expect can be met while the page is still loading; let it finish before the final look.
         if failed.is_none() && steps.last().is_some_and(|s| s.expect.is_some() || matches!(s.action, Action::WaitFor { .. })) {
@@ -764,6 +920,22 @@ impl Engine {
         for n in &notes {
             let _ = writeln!(text, "{n}");
         }
+        if let Some(ref ob) = os_before
+            && let Some(oa) = d.desktop_state(&info.handle)
+        {
+            let os_line = super::format_act_os_summary(ob, &oa, &delivered_notes);
+            let _ = writeln!(text, "{os_line}");
+            self.last_act_os.lock().unwrap().insert(
+                id.to_string(),
+                super::LastActOs {
+                    at: Instant::now(),
+                    last_input_tick: oa.last_input_tick,
+                    fg_hwnd: oa.fg_hwnd,
+                    fg_app: oa.fg_app,
+                    target_is_fg: oa.target_is_fg,
+                },
+            );
+        }
         // On pixel-first (OpenGL/GPU) windows, compute connected-component pixel diff and run
         // scoped OCR strictly inside dense localized clusters (never across hollow multi-panel spans).
         let mut pixel_summary: Option<String> = None;
@@ -774,51 +946,86 @@ impl Engine {
             && let Some(ref before_img) = frame_before
             && let Ok(after_img) = d.capture(&info.handle)
         {
-            let mut diff = crate::vision::diff::compute(before_img, &after_img);
+            let pre = crate::vision::diff::precompute(before_img, &after_img);
+            let mut diff = pre.finish(None);
+            let mut ambient_only = false;
+            let mut continuous_pct: Option<f32> = None;
             // If a wide or multi-cluster change occurred, sample one quiet 55ms frame to detect
             // continuous 60-FPS ambient motion (animated viewports, playheads, video playback) and
             // subtract those tiles so static UI popups/menus still isolate cleanly.
-            if (diff.clusters.len() >= 2 || diff.changed_pct > 3.0)
+            if (diff.clusters.len() >= 2 || diff.changed_pct > 1.0)
                 && !crate::workers::is_cancelled()
             {
                 app_wait(|| std::thread::sleep(Duration::from_millis(55)));
                 if let Ok(after2) = d.capture(&info.handle)
-                    && let Some(ambient) = crate::vision::diff::ambient_motion_tiles(&after_img, &after2)
+                    && let Some(ambient) = crate::vision::diff::ambient_motion(&after_img, &after2)
                 {
-                    let filtered = crate::vision::diff::compute_filtered(before_img, &after_img, Some(&ambient));
-                    if !filtered.clusters.is_empty() {
+                    let filtered = pre.finish(Some(&ambient.mask));
+                    if filtered.clusters.is_empty() {
+                        diff = filtered;
+                        ambient_only = true;
+                    } else if crate::vision::diff::is_continuous_animation(
+                        ambient.moved_ratio,
+                        &filtered,
+                        after_img.width,
+                        after_img.height,
+                    ) {
+                        diff = filtered;
+                        continuous_pct = Some(ambient.moved_ratio * 100.0);
+                    } else {
                         diff = filtered;
                     }
                 }
             }
-            if let Some(popup) = diff.primary_popup(after_img.width, after_img.height) {
-                self.profiles.set_last_dirty(id, popup.padded(&after_img, 10));
-            } else if diff.dirty_rect.is_some() {
+            if let Some(pct) = continuous_pct {
                 self.profiles.set_last_dirty(id, None);
-            }
-            let mut cluster_texts = Vec::new();
-            let mut budget = NEW_TEXT_MAX;
-            for c in diff.clusters.iter().take(2) {
-                if !c.is_ocr_worthy(after_img.width, after_img.height) || budget < 40 {
-                    continue;
+                let static_hint = match diff.clusters.first() {
+                    Some(c) => format!(
+                        "; top static diff {},{} {}x{} fill={:.0}%",
+                        c.region.x,
+                        c.region.y,
+                        c.region.w,
+                        c.region.h,
+                        c.fill_ratio * 100.0
+                    ),
+                    None => "; 0% static diff".to_string(),
+                };
+                pixel_summary = Some(format!(
+                    "pixel: continuous animation (~{pct:.0}% moving{static_hint}); use vision crop to verify"
+                ));
+            } else if ambient_only {
+                self.profiles.set_last_dirty(id, None);
+                pixel_summary = Some("pixel: no visual change (ambient animation)".into());
+            } else {
+                if let Some(popup) = diff.primary_popup(after_img.width, after_img.height) {
+                    self.profiles.set_last_dirty(id, popup.padded(&after_img, 10));
+                } else if diff.dirty_rect.is_some() {
+                    self.profiles.set_last_dirty(id, None);
                 }
-                if let Some(pad) = c.padded(&after_img, 8)
-                    && let Ok(lines) = crate::vision::ocr_cached(id, &after_img, pad, &info.title)
-                {
-                    let mut seen = HashSet::new();
-                    let joined: Vec<String> = lines
-                        .into_iter()
-                        .map(|l| l.text.trim().to_string())
-                        .filter(|t| !t.is_empty() && seen.insert(t.clone()))
-                        .collect();
-                    if !joined.is_empty() {
-                        let clipped = model::clip(&joined.join(" | "), budget);
-                        budget = budget.saturating_sub(clipped.chars().count() + 16);
-                        cluster_texts.push((c.region, c.zone, clipped));
+                let mut cluster_texts = Vec::new();
+                let mut budget = NEW_TEXT_MAX;
+                for c in diff.clusters.iter().take(2) {
+                    if !c.is_ocr_worthy(after_img.width, after_img.height) || budget < 40 {
+                        continue;
+                    }
+                    if let Some(pad) = c.padded(&after_img, 8)
+                        && let Ok(lines) = crate::vision::ocr_cached(id, &after_img, pad, &info.title)
+                    {
+                        let mut seen = HashSet::new();
+                        let joined: Vec<String> = lines
+                            .into_iter()
+                            .map(|l| l.text.trim().to_string())
+                            .filter(|t| !t.is_empty() && seen.insert(t.clone()))
+                            .collect();
+                        if !joined.is_empty() {
+                            let clipped = model::clip(&joined.join(" | "), budget);
+                            budget = budget.saturating_sub(clipped.chars().count() + 16);
+                            cluster_texts.push((c.region, c.zone, clipped));
+                        }
                     }
                 }
+                pixel_summary = Some(crate::vision::diff::format_summary(&diff, &after_img, &cluster_texts));
             }
-            pixel_summary = Some(crate::vision::diff::format_summary(&diff, &after_img, &cluster_texts));
             let _ = frame_before.take();
         }
         if has_reads && failed.is_none() {
@@ -945,11 +1152,11 @@ impl Engine {
     /// performs a key sequence or a type with a submit key).
     fn batch_items(&self, id: &str, step: &Step, settle: Option<Duration>) -> Result<Vec<BatchItem>, String> {
         let actions = match &step.action {
-            Action::Click { at, button, count, mods } => {
-                vec![DAction::Click { at: self.resolve_point(id, at)?, button: *button, count: *count, mods: *mods }]
+            Action::Click { at, button, count, mods, warp } => {
+                vec![DAction::Click { at: self.resolve_point(id, at)?, button: *button, count: *count, mods: *mods, warp: *warp }]
             }
-            Action::Hover { at } => vec![DAction::Hover { at: self.resolve_point(id, at)? }],
-            Action::Drag { from, to, button, mods, duration_ms, relative, path } => vec![DAction::Drag {
+            Action::Hover { at, warp } => vec![DAction::Hover { at: self.resolve_point(id, at)?, warp: *warp }],
+            Action::Drag { from, to, button, mods, duration_ms, relative, path, warp } => vec![DAction::Drag {
                 from: self.resolve_point(id, from)?,
                 to: self.resolve_point(id, to)?,
                 button: *button,
@@ -958,9 +1165,14 @@ impl Engine {
                 human: false,
                 relative: *relative,
                 path: path.clone(),
+                warp: *warp,
             }],
-            Action::MouseDown { at, button, mods } => vec![DAction::MouseDown { at: self.resolve_point(id, at)?, button: *button, mods: *mods }],
-            Action::MouseUp { at, button, mods } => vec![DAction::MouseUp { at: self.resolve_point(id, at)?, button: *button, mods: *mods }],
+            Action::MouseDown { at, button, mods, warp } => {
+                vec![DAction::MouseDown { at: self.resolve_point(id, at)?, button: *button, mods: *mods, warp: *warp }]
+            }
+            Action::MouseUp { at, button, mods, warp } => {
+                vec![DAction::MouseUp { at: self.resolve_point(id, at)?, button: *button, mods: *mods, warp: *warp }]
+            }
             Action::Wheel { at, dx, dy, mods } => vec![DAction::Wheel {
                 at: at.as_ref().map(|p| self.resolve_point(id, p)).transpose()?,
                 dx: *dx,
@@ -1111,7 +1323,10 @@ impl Engine {
             }
             let now = Instant::now();
             if now >= deadline {
-                if let Some(snap) = last_snap.as_ref().filter(|s| !crate::profile::is_pixel_only_tree(&s.elements)) {
+                if let Some(snap) = last_snap.as_ref().filter(|s| {
+                    matches!(info.kind, Kind::Tab | Kind::User | Kind::AppCdp)
+                        || !crate::profile::is_pixel_only_tree(&s.elements)
+                }) {
                     return Err(names::name_miss(snap, name, option));
                 }
                 return Err(format!("no visible UIA or OCR label named \"{name}\"; use vision mode=\"ocr\" or \"crop\""));
@@ -1289,6 +1504,77 @@ impl Engine {
         })
     }
 
+    pub(super) fn visible_text_for_guard(&self, id: &str, info: &TargetInfo, d: &dyn Driver) -> String {
+        let mut vis = d.text(&info.handle).unwrap_or_default().to_lowercase();
+        let snap = self.snap(id, info, d, false).ok().map(|(_, s)| s);
+        if let Some(ref s) = snap {
+            for e in &s.elements {
+                if !e.name.is_empty() {
+                    vis.push('\n');
+                    vis.push_str(&e.name.to_lowercase());
+                }
+                if let Some(ref v) = e.value
+                    && !v.is_empty()
+                {
+                    vis.push('\n');
+                    vis.push_str(&v.to_lowercase());
+                }
+            }
+        }
+        let pixel_only = match info.kind {
+            Kind::Window | Kind::Session(_) => {
+                snap.as_ref().is_none_or(|s| crate::profile::is_pixel_only_tree(&s.elements))
+            }
+            Kind::Tab | Kind::AppCdp => snap.as_ref().is_some_and(|s| s.elements.is_empty()),
+            Kind::User => false,
+        };
+        if pixel_only
+            && let Ok(frame) = d.capture(&info.handle)
+        {
+            let full = crate::vision::Region { x: 0, y: 0, w: frame.width, h: frame.height };
+            if let Ok(lines) = crate::vision::ocr_cached(id, &frame, full, "") {
+                for l in lines {
+                    if !l.text.is_empty() {
+                        vis.push('\n');
+                        vis.push_str(&l.text.to_lowercase());
+                    }
+                }
+            }
+        }
+        vis
+    }
+
+    fn check_until(&self, id: &str, info: &TargetInfo, d: &dyn Driver, u: &Expect, wait_ms: u64) -> Result<bool, String> {
+        let pixel_only = match info.kind {
+            Kind::Window | Kind::Session(_) => {
+                self.latest(id).is_some_and(|s| crate::profile::is_pixel_only_tree(&s.elements))
+            }
+            Kind::Tab | Kind::AppCdp => self.latest(id).is_some_and(|s| s.elements.is_empty()),
+            Kind::User => false,
+        };
+        match u {
+            Expect::Text(needle) => {
+                if app_wait(|| d.wait(&info.handle, &DCond::Text(needle.clone()), Duration::from_millis(wait_ms)))? {
+                    return Ok(true);
+                }
+                if pixel_only {
+                    return Ok(self.visible_text_for_guard(id, info, d).contains(&needle.to_lowercase()));
+                }
+                Ok(false)
+            }
+            Expect::NoText(needle) => {
+                if pixel_only {
+                    return Ok(!self.visible_text_for_guard(id, info, d).contains(&needle.to_lowercase()));
+                }
+                app_wait(|| d.wait(&info.handle, &DCond::NoText(needle.clone()), Duration::from_millis(wait_ms)))
+            }
+            other => {
+                let c = self.resolve_cond(id, other, d, &info.handle)?;
+                app_wait(|| d.wait(&info.handle, &c, Duration::from_millis(wait_ms)))
+            }
+        }
+    }
+
     fn wait_pixel_changed(d: &dyn Driver, handle: &str, region: Option<crate::vision::Region>, base: u64, timeout: Duration) -> Result<bool, String> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -1405,7 +1691,18 @@ impl Engine {
             }
             Action::WaitSettle { ms } => {
                 if *ms > 0 {
-                    locks.without_locks_and_slot(|| app_wait(|| d.settle(h, Duration::from_millis(*ms))));
+                    // Pixel-first windows emit zero UIA WinEvents so DesktopDriver::settle exits
+                    // after SETTLE_FIRST (~80 ms); held keys/buttons also require the full pause.
+                    if ctx.pixel_first || !held_keys.is_empty() || ctx.held_mouse.is_some() {
+                        let dur = Duration::from_millis(*ms);
+                        if *ms >= 200 {
+                            locks.without_locks_and_slot(|| app_wait(|| sleep_cancellable(dur)))?;
+                        } else {
+                            app_wait(|| sleep_cancellable(dur))?;
+                        }
+                    } else {
+                        locks.without_locks_and_slot(|| app_wait(|| d.settle(h, Duration::from_millis(*ms))));
+                    }
                 }
                 return Ok(StepResult::default());
             }
@@ -1482,11 +1779,11 @@ impl Engine {
                     }
                 }
             }
-            Action::Click { at, button, count, mods } => {
-                DAction::Click { at: self.resolve_point(id, at)?, button: *button, count: *count, mods: *mods }
+            Action::Click { at, button, count, mods, warp } => {
+                DAction::Click { at: self.resolve_point(id, at)?, button: *button, count: *count, mods: *mods, warp: *warp }
             }
-            Action::Hover { at } => DAction::Hover { at: self.resolve_point(id, at)? },
-            Action::Drag { from, to, button, mods, duration_ms, relative, path } => DAction::Drag {
+            Action::Hover { at, warp } => DAction::Hover { at: self.resolve_point(id, at)?, warp: *warp },
+            Action::Drag { from, to, button, mods, duration_ms, relative, path, warp } => DAction::Drag {
                 from: self.resolve_point(id, from)?,
                 to: self.resolve_point(id, to)?,
                 button: *button,
@@ -1495,12 +1792,13 @@ impl Engine {
                 human: false,
                 relative: *relative,
                 path: path.clone(),
+                warp: *warp,
             },
-            Action::MouseDown { at, button, mods } => {
-                DAction::MouseDown { at: self.resolve_point(id, at)?, button: *button, mods: *mods }
+            Action::MouseDown { at, button, mods, warp } => {
+                DAction::MouseDown { at: self.resolve_point(id, at)?, button: *button, mods: *mods, warp: *warp }
             }
-            Action::MouseUp { at, button, mods } => {
-                DAction::MouseUp { at: self.resolve_point(id, at)?, button: *button, mods: *mods }
+            Action::MouseUp { at, button, mods, warp } => {
+                DAction::MouseUp { at: self.resolve_point(id, at)?, button: *button, mods: *mods, warp: *warp }
             }
             Action::Type { into, text, mode: TypeMode::PasteFile | TypeMode::DropFile, .. } => {
                 if !is_browser && info.kind != Kind::Session(Isolate::Child) {
@@ -1600,7 +1898,7 @@ impl Engine {
                 }
                 Some(el) => {
                     step_note = Some(format!("selected {} \"{}\"", el.role.code(), model::clip(&el.name, 60)));
-                    DAction::Click { at: Pointer::Key(self.resolve_ref(id, at)?), button: Button::Left, count: 1, mods: Mods::default() }
+                    DAction::Click { at: Pointer::Key(self.resolve_ref(id, at)?), button: Button::Left, count: 1, mods: Mods::default(), warp: false }
                 }
                 None => DAction::Select { key: self.resolve_ref(id, at)?, option: option.clone() },
             },
@@ -1740,6 +2038,7 @@ impl Engine {
             }
         // Without an expect, a step settles after acting unless the next one needs no settle.
         let settle = step_settle(step, skip_settle);
+        let mut delivery: Option<String> = None;
         match &step.action {
             Action::Key { chords } => {
                 for (idx, chord) in chords.iter().enumerate() {
@@ -1764,6 +2063,7 @@ impl Engine {
                     }
                     d.perform(h, &DAction::Key { chord: chord.clone() })
                         .map_err(|e| if idx > 0 { format!("{AFTER_PERFORM_PREFIX}{e}") } else { e })?;
+                    merge_note(&mut delivery, d.take_action_note(h));
                 }
             }
             Action::Type {
@@ -1778,38 +2078,46 @@ impl Engine {
                     && matches!(action, DAction::Type { clear: true, .. });
                 if *clear && !driver_handles_clear {
                     if let DAction::Type { into: Some(k), .. } = &action {
-                        let _ = d.perform(h, &DAction::Click { at: Pointer::Key(k.clone()), button: Button::Left, count: 1, mods: Mods::default() });
+                        let _ = d.perform(h, &DAction::Click { at: Pointer::Key(k.clone()), button: Button::Left, count: 1, mods: Mods::default(), warp: false });
                     }
                     let _ = d.perform(h, &DAction::Key { chord: Chord::parse("Ctrl+a")? });
                     let _ = d.perform(h, &DAction::Key { chord: Chord::parse("Backspace")? });
                 }
                 d.perform(h, &action)?;
+                merge_note(&mut delivery, d.take_action_note(h));
                 if let Some(chord) = submit {
                     d.perform(h, &DAction::Key { chord: chord.clone() })
                         .map_err(|e| format!("{AFTER_PERFORM_PREFIX}{e}"))?;
+                    merge_note(&mut delivery, d.take_action_note(h));
                 }
             }
             // One action and nothing to wait for: an agent performs and settles in one round trip.
             _ if cond.is_none() && pixel_wait.is_none() => {
+                let _nav_permit = match &action {
+                    DAction::Navigate { url } => Some(self.net_guard.acquire(url, info.kind == Kind::User, false)?),
+                    _ => None,
+                };
                 d.perform_and_settle(h, &action, settle)?;
+                drop(_nav_permit);
                 if matches!(&step.action, Action::Hover { .. })
                     && let Some(ms) = step.timeout_ms
                     && ms > 0
                 {
                     app_wait(|| std::thread::sleep(Duration::from_millis(ms.min(3_000))));
                 }
-                if step_note.is_none() {
-                    step_note = d.take_action_note(h);
-                }
-                track_held_key(&action, held_keys);
-                return Ok(StepResult { note: step_note, captured: None, captcha_action, sensitive_input });
+                merge_note(&mut delivery, d.take_action_note(h));
+                track_held_input(&action, held_keys, ctx);
+                return Ok(StepResult { note: step_note, delivery, captured: None, captcha_action, sensitive_input });
             }
             _ => {
+                let _nav_permit = match &action {
+                    DAction::Navigate { url } => Some(self.net_guard.acquire(url, info.kind == Kind::User, false)?),
+                    _ => None,
+                };
                 d.perform(h, &action)?;
-                if step_note.is_none() {
-                    step_note = d.take_action_note(h);
-                }
-                track_held_key(&action, held_keys);
+                drop(_nav_permit);
+                merge_note(&mut delivery, d.take_action_note(h));
+                track_held_input(&action, held_keys, ctx);
             }
         }
         if let Some((region, base)) = pixel_wait {
@@ -1819,7 +2127,7 @@ impl Engine {
             if !met {
                 return Err(format!("{AFTER_PERFORM_PREFIX}pixels did not change within {t}ms"));
             }
-            return Ok(StepResult { note: step_note, captured: None, captcha_action, sensitive_input });
+            return Ok(StepResult { note: step_note, delivery, captured: None, captcha_action, sensitive_input });
         }
         match cond {
             Some(c) => {
@@ -1836,7 +2144,7 @@ impl Engine {
                 }
             }
         }
-        Ok(StepResult { note: step_note, captured: None, captcha_action, sensitive_input })
+        Ok(StepResult { note: step_note, delivery, captured: None, captcha_action, sensitive_input })
     }
 
     fn resolve_point_with_fallback(&self, id: &str, p: &Point, ctx: &BatchCtx) -> Result<Pointer, String> {
@@ -1865,6 +2173,10 @@ struct BatchCtx {
     last_scroll_ptr: Option<Pointer>,
     /// Pre-dedup compacted text of the previous `op: "read"` in this batch.
     last_read_body: Option<String>,
+    /// Desktop target has a pixel-only UIA tree (0 interactive controls, 0 WinEvents).
+    pixel_first: bool,
+    /// A `mouse_down` step currently held down in this batch (auto-released on batch error).
+    held_mouse: Option<(Pointer, Button, Mods, bool)>,
 }
 
 impl BatchCtx {
@@ -1874,7 +2186,21 @@ impl BatchCtx {
     }
 }
 
-fn track_held_key(action: &DAction, held_keys: &mut Vec<Chord>) {
+fn sleep_cancellable(dur: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + dur;
+    loop {
+        if crate::workers::is_cancelled() {
+            return Err("request cancelled".into());
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(20).min(deadline - now));
+    }
+}
+
+fn track_held_input(action: &DAction, held_keys: &mut Vec<Chord>, ctx: &mut BatchCtx) {
     match action {
         DAction::KeyDown { chord } if !held_keys.iter().any(|k| k.key.eq_ignore_ascii_case(&chord.key)) => {
             held_keys.push(chord.clone());
@@ -1882,6 +2208,10 @@ fn track_held_key(action: &DAction, held_keys: &mut Vec<Chord>) {
         DAction::KeyUp { chord } => {
             held_keys.retain(|k| !k.key.eq_ignore_ascii_case(&chord.key));
         }
+        DAction::MouseDown { at, button, mods, warp } => {
+            ctx.held_mouse = Some((at.clone(), *button, *mods, *warp));
+        }
+        DAction::MouseUp { .. } => ctx.held_mouse = None,
         _ => {}
     }
 }
@@ -1892,9 +2222,23 @@ enum ResolvedName {
     Pixel(f64, f64, String),
 }
 
+fn merge_note(dst: &mut Option<String>, extra: Option<String>) {
+    let Some(e) = extra.filter(|s| !s.is_empty()) else {
+        return;
+    };
+    match dst {
+        Some(prev) if !prev.is_empty() => {
+            prev.push_str("; ");
+            prev.push_str(&e);
+        }
+        _ => *dst = Some(e),
+    }
+}
+
 #[derive(Default)]
 struct StepResult {
     note: Option<String>,
+    delivery: Option<String>,
     captured: Option<(String, String)>,
     captcha_action: bool,
     sensitive_input: bool,
@@ -1909,11 +2253,12 @@ pub struct RunOutcome {
     pub images: Vec<(String, String)>,
 }
 
-/// Actions on the user's visible desktop that can show a popup menu or steal focus from a game.
+/// Actions on the user's visible desktop that can show a popup menu, warp the cursor, or steal focus from a game.
 fn action_risks_focus(action: &DAction) -> bool {
     matches!(
         action,
         DAction::Click { button: Button::Right, .. }
+            | DAction::Click { warp: true, .. }
             | DAction::Hover { .. }
             | DAction::Drag { .. }
             | DAction::MouseDown { .. }

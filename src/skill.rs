@@ -214,7 +214,14 @@ impl Skills {
 }
 
 fn to_skill_step(step: &Step, locate: &dyn Fn(u32) -> Option<String>) -> SkillStep {
-    let mut s = SkillStep { op: step.op.name().to_string(), timeout_ms: step.timeout_ms, ..SkillStep::default() };
+    let mut s = SkillStep {
+        op: step.op.name().to_string(),
+        timeout_ms: step.timeout_ms,
+        if_text: step.if_text.clone(),
+        if_not_text: step.if_not_text.clone(),
+        optional: step.optional,
+        ..SkillStep::default()
+    };
     let at = |id: u32| locate(id).or_else(|| Some(format!("#id={id}")));
     let by_ref = |r: &ElemRef| match r {
         ElemRef::Id(id) => at(*id),
@@ -228,7 +235,7 @@ fn to_skill_step(step: &Step, locate: &dyn Fn(u32) -> Option<String>) -> SkillSt
         crate::steps::Button::Forward => Some("forward".to_string()),
     };
     match &step.action {
-        Action::Click { at: p, button, count, mods } => {
+        Action::Click { at: p, button, count, mods, warp } => {
             match p {
                 Point::Element(id) => s.at = at(*id),
                 Point::Named(n) => s.at = by_ref(&ElemRef::Name(n.clone())),
@@ -264,19 +271,27 @@ fn to_skill_step(step: &Step, locate: &dyn Fn(u32) -> Option<String>) -> SkillSt
                     _ => {}
                 }
             }
+            if *warp {
+                kparts.push("warp".to_string());
+            }
             if !kparts.is_empty() {
                 s.key = Some(kparts.join("+"));
             }
         }
-        Action::Hover { at: p } => match p {
-            Point::Element(id) => s.at = at(*id),
-            Point::Named(n) => s.at = by_ref(&ElemRef::Name(n.clone())),
-            Point::Pixel(x, y) => {
-                s.x = Some(*x);
-                s.y = Some(*y);
+        Action::Hover { at: p, warp } => {
+            match p {
+                Point::Element(id) => s.at = at(*id),
+                Point::Named(n) => s.at = by_ref(&ElemRef::Name(n.clone())),
+                Point::Pixel(x, y) => {
+                    s.x = Some(*x);
+                    s.y = Some(*y);
+                }
             }
-        },
-        Action::Drag { from, to, button, mods, .. } => {
+            if *warp {
+                s.key = Some("warp".to_string());
+            }
+        }
+        Action::Drag { from, to, button, mods, relative, warp, .. } => {
             match from {
                 Point::Element(id) => s.at = at(*id),
                 Point::Named(n) => s.at = by_ref(&ElemRef::Name(n.clone())),
@@ -294,11 +309,21 @@ fn to_skill_step(step: &Step, locate: &dyn Fn(u32) -> Option<String>) -> SkillSt
                 }
             }
             s.text = btn_text(*button);
+            let mut kparts = Vec::new();
             if !mods.is_empty() {
-                s.key = Some(mods.format());
+                kparts.push(mods.format());
+            }
+            if *relative {
+                kparts.push("rel".to_string());
+            }
+            if *warp {
+                kparts.push("warp".to_string());
+            }
+            if !kparts.is_empty() {
+                s.key = Some(kparts.join("+"));
             }
         }
-        Action::MouseDown { at: p, button, mods } | Action::MouseUp { at: p, button, mods } => {
+        Action::MouseDown { at: p, button, mods, warp } | Action::MouseUp { at: p, button, mods, warp } => {
             match p {
                 Point::Element(id) => s.at = at(*id),
                 Point::Named(n) => s.at = by_ref(&ElemRef::Name(n.clone())),
@@ -308,8 +333,15 @@ fn to_skill_step(step: &Step, locate: &dyn Fn(u32) -> Option<String>) -> SkillSt
                 }
             }
             s.text = btn_text(*button);
+            let mut kparts = Vec::new();
             if !mods.is_empty() {
-                s.key = Some(mods.format());
+                kparts.push(mods.format());
+            }
+            if *warp {
+                kparts.push("warp".to_string());
+            }
+            if !kparts.is_empty() {
+                s.key = Some(kparts.join("+"));
             }
         }
         Action::Type { into, text, mode, clear, submit } => {
@@ -713,7 +745,7 @@ fn run(engine: &Engine, session: u64, elicit: Option<&crate::session::Session>, 
         Some(t) => t.to_string(),
         None => {
             let start = f.start.as_ref().ok_or("this skill has no start target; pass target_id")?;
-            engine.open_for_skill(session, start)?
+            engine.open_for_skill(session, name, start)?
         }
     };
     let mut live_targets: HashMap<String, String> = HashMap::new();
@@ -734,7 +766,7 @@ fn run(engine: &Engine, session: u64, elicit: Option<&crate::session::Session>, 
             return Ok(bound.clone());
         }
         if let Some(st) = f.targets.get(alias) {
-            let opened = engine.open_for_skill(session, st)?;
+            let opened = engine.open_for_skill(session, name, st)?;
             live.insert(alias.to_string(), opened.clone());
             return Ok(opened);
         }

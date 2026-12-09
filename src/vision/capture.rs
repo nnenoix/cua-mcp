@@ -8,11 +8,12 @@
 //! for a run of captures: every capture leaves GPU memory behind in the process that made it, and
 //! the helper's exit (when idle, or after WGC_MAX_CAPTURES) gives all of it back.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
@@ -405,10 +406,10 @@ fn nearly_blank(f: &Frame) -> bool {
 fn capture_seen(h: HWND) -> Result<Frame, String> {
     let f = capture_own(h)?;
     // Legacy OpenGL draws past WM_PRINT and DWM's copy of the window, yet onto the screen.
-    if uniform(&f)
+    if looks_degenerate(&f)
         && SCREEN_OK.load(std::sync::atomic::Ordering::SeqCst)
         && let Ok(s) = screen(h)
-        && !uniform(&s)
+        && !looks_degenerate(&s)
     {
         return Ok(s);
     }
@@ -461,40 +462,234 @@ fn screen(h: HWND) -> Result<Frame, String> {
     }
 }
 
+/// Window classes backed by DXGI, Vulkan, OpenGL, DirectComposition, Qt RHI/DXGI, WPF, Chromium,
+/// Flutter, or UWP whose GDI redirection surface (`PW_CLIENTONLY`) is either blank/degenerate,
+/// leaves white/black GPU viewport holes (e.g. OBS Studio Qt6 D3D11 canvas), or holds a stale frame.
+fn prefers_dwm_class(cls: &str) -> bool {
+    cls.starts_with("Avalonia-")
+        || cls.starts_with("HwndWrapper[")
+        || ((cls.starts_with("Qt5") || cls.starts_with("Qt6")) && cls.contains("QWindow"))
+        || matches!(
+            cls,
+            "UnrealWindow"
+                | "LaunchUnrealUWindowsClient"
+                | "UnityWndClass"
+                | "Valve001"
+                | "SDL_app"
+                | "GLFW30"
+                | "LWJGL"
+                | "RiotWindowClass"
+                | "CryENGINE"
+                | "grcWindow"
+                | "RAGEWindow"
+                | "Direct3DWindowClass"
+                | "D3DWindowClass"
+                | "GHOST_WindowClass"
+                | "FLUTTER_RUNNER_WIN32_WINDOW"
+                | "Chrome_WidgetWin_0"
+                | "Chrome_WidgetWin_1"
+                | "Chrome_RenderWidgetHostHWND"
+                | "ApplicationFrameWindow"
+                | "Windows.UI.Core.CoreWindow"
+                | "WinUIDesktopWin32WindowClass"
+                | "CASCADIA_HOSTING_WINDOW_CLASS"
+        )
+}
+
+/// Child window classes that host DirectComposition, WinUI 3 / XAML Islands, Direct2D RichEdit,
+/// or Chromium/WebView2/D3D surfaces inside a Win32 host (e.g. Win11 Notepad, Explorer, Paint,
+/// Terminal, WebView2/CEF hosts). When present, `PW_CLIENTONLY` paints only the empty host shell
+/// while missing the real composed content, so the window must go through `Source::Dwm`.
+fn is_composition_bridge_class(cls: &str) -> bool {
+    matches!(
+        cls,
+        "Windows.UI.Composition.DesktopWindowContentBridge"
+            | "Microsoft.UI.Content.DesktopChildSiteBridge"
+            | "DesktopWindowXamlSource"
+            | "RichEditD2DPT"
+            | "Intermediate D3D Window"
+            | "Chrome_WidgetWin_0"
+            | "Chrome_WidgetWin_1"
+            | "Chrome_RenderWidgetHostHWND"
+            | "Windows.UI.Core.CoreWindow"
+    )
+}
+
+fn has_composition_child(h: HWND) -> bool {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::{CS_OWNDC, EnumChildWindows, GCL_STYLE, GetClassLongPtrW};
+    use windows::core::BOOL;
+    unsafe extern "system" fn cb(c: HWND, l: LPARAM) -> BOOL {
+        let found = unsafe { &mut *(l.0 as *mut bool) };
+        let own_dc = (unsafe { GetClassLongPtrW(c, GCL_STYLE) } as u32 & CS_OWNDC.0) != 0;
+        if own_dc || is_composition_bridge_class(&win::class(c)) {
+            *found = true;
+            return false.into();
+        }
+        true.into()
+    }
+    let mut found = false;
+    unsafe {
+        let _ = EnumChildWindows(Some(h), Some(cb), LPARAM(&mut found as *mut bool as isize));
+    }
+    found
+}
+
+/// True for borderless fullscreen `WS_POPUP` windows with no caption and no Win32 child controls
+/// (typical D3D/Vulkan games using custom window classes).
+fn is_borderless_fullscreen(h: HWND) -> bool {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GW_CHILD, GWL_STYLE, GetWindow, GetWindowLongPtrW, GetWindowRect, WS_CAPTION, WS_POPUP,
+    };
+    unsafe {
+        let style = GetWindowLongPtrW(h, GWL_STYLE) as u32;
+        if (style & WS_POPUP.0) == 0 || (style & WS_CAPTION.0) == WS_CAPTION.0 {
+            return false;
+        }
+        if GetWindow(h, GW_CHILD).is_ok_and(|c| !c.is_invalid()) {
+            return false;
+        }
+        let mut wr = RECT::default();
+        if GetWindowRect(h, &mut wr).is_err() {
+            return false;
+        }
+        let mon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        if mon.is_invalid() {
+            return false;
+        }
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return false;
+        }
+        let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
+        let (mw, mh) = (mi.rcMonitor.right - mi.rcMonitor.left, mi.rcMonitor.bottom - mi.rcMonitor.top);
+        mw > 0 && mh > 0 && ww >= mw && wh >= mh
+    }
+}
+
+const DWM_CACHE_MAX: usize = 256;
+
+#[derive(Default)]
+struct DwmCache {
+    entries: HashMap<isize, u32>,
+}
+
+impl DwmCache {
+    fn contains(&mut self, key: isize, pid: u32) -> bool {
+        if pid == 0 {
+            return false;
+        }
+        match self.entries.get(&key).copied() {
+            Some(cached) if cached == pid => true,
+            Some(_) => {
+                self.entries.remove(&key);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn insert(&mut self, key: isize, pid: u32, is_alive: impl Fn(isize, u32) -> bool) {
+        if pid == 0 {
+            return;
+        }
+        if self.entries.len() >= DWM_CACHE_MAX && !self.entries.contains_key(&key) {
+            self.entries.retain(|&k, &mut v| is_alive(k, v));
+            if self.entries.len() >= DWM_CACHE_MAX {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(key, pid);
+    }
+}
+
+static DWM_FIRST: OnceLock<Mutex<DwmCache>> = OnceLock::new();
+
+fn dwm_cache() -> &'static Mutex<DwmCache> {
+    DWM_FIRST.get_or_init(|| Mutex::new(DwmCache::default()))
+}
+
+fn dwm_cache_contains(h: HWND, pid: u32) -> bool {
+    dwm_cache().lock().unwrap_or_else(PoisonError::into_inner).contains(h.0 as isize, pid)
+}
+
+fn dwm_cache_insert(h: HWND, pid: u32) {
+    dwm_cache().lock().unwrap_or_else(PoisonError::into_inner).insert(h.0 as isize, pid, |raw, p| {
+        let cand = HWND(raw as *mut core::ffi::c_void);
+        unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(cand)) }.as_bool() && win::content_pid(cand) == p
+    });
+}
+
+fn capture_dwm_or_wgc(h: HWND, cls: &str) -> Result<Frame, String> {
+    match print(h, Source::Dwm) {
+        Ok(f) if !looks_degenerate(&f) => Ok(f),
+        dwm => {
+            let reason = if dwm.is_ok() { "dwm_degenerate" } else { "dwm_err" };
+            crate::log!("capture fallback to wgc for hwnd={:x} class={cls} reason={reason}", h.0 as usize);
+            match wgc(h) {
+                Ok(f) if !looks_degenerate(&f) => Ok(f),
+                Ok(f) => match dwm {
+                    Ok(d) if !uniform(&d) => Ok(d),
+                    _ if !uniform(&f) => Ok(f),
+                    other => other.or(Ok(f)),
+                },
+                Err(e) => dwm.map_err(|de| format!("{de}; {e}")),
+            }
+        }
+    }
+}
+
 fn capture_own(h: HWND) -> Result<Frame, String> {
     if win::is_minimized(h) {
         return Err("the window is minimized; restore it (parked windows are never minimized)".into());
     }
+    let cls = win::class(h);
     if unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(h) }.as_bool() {
         // Never send synchronous WM_PRINT to a hung/busy UI thread (e.g. shader compilation);
         // WGC reads directly from DWM's last composed surface without blocking on the app thread.
-        return wgc(h).map_err(|e| format!("the window is not responding ({e})"));
+        crate::log!("capture fallback to wgc for hwnd={:x} class={cls} reason=hung", h.0 as usize);
+        return wgc(h).map(opaque).map_err(|e| format!("the window is not responding ({e})"));
     }
     match std::env::var("CUA_CAPTURE").as_deref() {
-        Ok("wgc") => return wgc(h),
+        Ok("wgc") => return wgc(h).map(opaque),
         Ok("print") => return print(h, Source::Dwm).map(opaque),
         Ok("gdi") => return print(h, Source::Gdi).map(opaque),
         _ => {}
     }
-    // GDI first: the app paints its current state into our bitmap, children included.
+    let pid = win::content_pid(h);
+    if prefers_dwm_class(&cls) || is_borderless_fullscreen(h) || dwm_cache_contains(h, pid) {
+        return capture_dwm_or_wgc(h, &cls).map(opaque);
+    }
+    if has_composition_child(h) {
+        dwm_cache_insert(h, pid);
+        return capture_dwm_or_wgc(h, &cls).map(opaque);
+    }
+    // GDI first for classic Win32 windows: the app paints its current state into our bitmap, children included.
     let gdi = print(h, Source::Gdi);
     let holes = gdi.as_ref().map_or(usize::MAX, unpainted);
     if let Ok(g) = &gdi
-        && holes == 0 && !uniform(g) {
-            return Ok(opaque(g.clone()));
-        }
-    // Some area GDI could not draw (Direct3D, DirectComposition): take it from DWM's copy.
-    let fill = match print(h, Source::Dwm) {
-        Ok(f) if !uniform(&f) => Ok(f),
-        dwm => match wgc(h) {
-            Ok(f) if !uniform(&f) => Ok(f),
-            Ok(f) => dwm.or(Ok(f)),
-            Err(e) => dwm.map_err(|de| format!("{de}; {e}")),
-        },
+        && holes == 0
+        && !looks_degenerate(g)
+    {
+        return Ok(opaque(g.clone()));
+    }
+    let gdi_useless = match &gdi {
+        Err(_) => true,
+        Ok(g) => looks_degenerate(g),
     };
+    // Some area GDI could not draw (Direct3D, DirectComposition): take it from DWM's copy.
+    let fill = capture_dwm_or_wgc(h, &cls);
+    if gdi_useless && fill.as_ref().is_ok_and(|f| !looks_degenerate(f)) {
+        dwm_cache_insert(h, pid);
+    }
     match (gdi, fill) {
-        // Nothing (or one flat color) from GDI: a Direct3D or composed window.
-        (Ok(g), Ok(f)) if uniform(&g) => Ok(opaque(if uniform(&f) { g } else { f })),
+        // Nothing (or degenerate flat body) from GDI: prefer a live DWM/WGC frame, and never
+        // discard a non-uniform composed frame in favor of a uniform blank GDI surface.
+        (Ok(g), Ok(f)) if looks_degenerate(&g) => {
+            Ok(opaque(if !looks_degenerate(&f) || (uniform(&g) && !uniform(&f)) { f } else { g }))
+        }
         (Ok(g), Ok(f)) if holes > 0 && same_size(&g, &f) => Ok(merge(g, &f)),
         (Ok(g), _) => Ok(opaque(g)),
         (Err(_), Ok(f)) => Ok(opaque(f)),
@@ -545,6 +740,92 @@ fn uniform(f: &Frame) -> bool {
     }
     let first = &f.bgra[0..3];
     f.bgra.chunks_exact(4).step_by((n / 4096).max(1)).all(|p| p[..3].iter().zip(first).all(|(a, b)| a.abs_diff(*b) <= 2))
+}
+
+fn band_uniform(f: &Frame, x0: u32, x1: u32, y0: u32, y1: u32, ref_bgr: &[u8]) -> bool {
+    let bw = x1.saturating_sub(x0);
+    let bh = y1.saturating_sub(y0);
+    if bw == 0 || bh == 0 {
+        return false;
+    }
+    // Keep vertical step <= 8 px and horizontal step <= ~1% width so sparse text lines cannot hide between samples.
+    let step_x = (bw / 96).max(1);
+    let step_y = (bh / 128).clamp(1, 8);
+    let stride = f.width as usize * 4;
+    let mut y = y0;
+    while y < y1 {
+        let row = y as usize * stride;
+        let mut x = x0;
+        while x < x1 {
+            let i = row + x as usize * 4;
+            if f.bgra[i].abs_diff(ref_bgr[0]) > 2
+                || f.bgra[i + 1].abs_diff(ref_bgr[1]) > 2
+                || f.bgra[i + 2].abs_diff(ref_bgr[2]) > 2
+            {
+                return false;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    true
+}
+
+/// True when every sampled row in `[y0..y1]` is horizontally flat across `[x0..x1]`: a solid
+/// taskbar/letterbox strip has zero horizontal UI transitions, whereas tabs, prompts, menus, or
+/// status-bar text break row flatness immediately.
+fn rows_horizontally_flat(f: &Frame, x0: u32, x1: u32, y0: u32, y1: u32) -> bool {
+    let bw = x1.saturating_sub(x0);
+    let bh = y1.saturating_sub(y0);
+    if bw == 0 || bh == 0 {
+        return true;
+    }
+    let step_x = (bw / 128).clamp(1, 8);
+    let step_y = (bh / 32).clamp(1, 2);
+    let stride = f.width as usize * 4;
+    let mut y = y0;
+    while y < y1 {
+        let row = y as usize * stride;
+        let first = row + x0 as usize * 4;
+        let (b0, g0, r0) = (f.bgra[first], f.bgra[first + 1], f.bgra[first + 2]);
+        let mut x = x0 + step_x;
+        while x < x1 {
+            let i = row + x as usize * 4;
+            if f.bgra[i].abs_diff(b0) > 4 || f.bgra[i + 1].abs_diff(g0) > 4 || f.bgra[i + 2].abs_diff(r0) > 4 {
+                return false;
+            }
+            x += step_x;
+        }
+        y += step_y;
+    }
+    true
+}
+
+/// True when a full-size frame has a completely flat body AND only horizontally solid edge strips
+/// (e.g. a blank GDI redirection bitmap with a 48 px solid black taskbar strip or DWM rounded
+/// corners), rejecting sparse real UIs such as Windows Terminal or Notepad with top-only text.
+fn strip_only(f: &Frame) -> bool {
+    if f.width < 64 || f.height < 64 || f.bgra.len() < (f.width as usize * f.height as usize * 4) {
+        return false;
+    }
+    let ci = (((f.height / 2) * f.width + (f.width / 2)) * 4) as usize;
+    let center = &f.bgra[ci..ci + 3];
+    let mx = (f.width * 2 / 100).max(2);
+    let my_small = (f.height * 2 / 100).max(2);
+    let my_band = (f.height * 8 / 100).max(8);
+    let x0 = mx;
+    let x1 = f.width.saturating_sub(mx);
+    let top_body = band_uniform(f, x0, x1, my_small, f.height.saturating_sub(my_band), center)
+        && rows_horizontally_flat(f, x0, x1, f.height.saturating_sub(my_band), f.height)
+        && rows_horizontally_flat(f, x0, x1, 0, my_small);
+    let bot_body = band_uniform(f, x0, x1, my_band, f.height.saturating_sub(my_small), center)
+        && rows_horizontally_flat(f, x0, x1, 0, my_band)
+        && rows_horizontally_flat(f, x0, x1, f.height.saturating_sub(my_small), f.height);
+    top_body || bot_body
+}
+
+fn looks_degenerate(f: &Frame) -> bool {
+    uniform(f) || strip_only(f)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1003,5 +1284,114 @@ mod tests {
         assert!(decode_frame(&[0, 0, 0, 0, 1, 0, 0, 0]).is_err(), "zero width rejected");
         assert!(decode_frame(&[1, 0, 0, 0, 0, 0, 0, 0]).is_err(), "zero height rejected");
         assert!(decode_frame(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]).is_err(), "overflow rejected");
+    }
+
+    #[test]
+    fn looks_degenerate_catches_white_with_taskbar_strip_and_accepts_drawn_ui() {
+        // White GDI redirection surface with a 48 px black bottom taskbar strip (~3.3% height).
+        let (w, h) = (344, 144);
+        let mut strip = Frame { width: w, height: h, bgra: vec![255; (w * h * 4) as usize] };
+        for y in 139..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                strip.bgra[i..i + 3].fill(0);
+            }
+        }
+        assert!(!uniform(&strip), "bottom strip defeats plain uniform()");
+        assert!(looks_degenerate(&strip), "interior flat white + bottom strip must look degenerate");
+
+        // A real document/UI frame with both top content (e.g. menu/text) and a bottom status bar.
+        let mut doc = strip.clone();
+        for y in 4..10 {
+            for x in 20..120 {
+                let i = ((y * w + x) * 4) as usize;
+                doc.bgra[i..i + 3].copy_from_slice(&[20, 20, 20]);
+            }
+        }
+        assert!(!looks_degenerate(&doc), "top content + bottom bar is a real window");
+
+        // A canvas with a painted button in the middle.
+        let mut canvas = Frame { width: 200, height: 100, bgra: vec![244; 200 * 100 * 4] };
+        for y in 30..50 {
+            for x in 30..90 {
+                let i = ((y * 200 + x) * 4) as usize;
+                canvas.bgra[i..i + 3].copy_from_slice(&[200, 120, 50]);
+            }
+        }
+        // A sparse Windows Terminal (1113x627): tabs + prompt ONLY in top 5%, 95% solid dark body below.
+        let (tw, th) = (1113, 627);
+        let mut term = Frame { width: tw, height: th, bgra: vec![12; (tw * th * 4) as usize] };
+        for y in 10..26 {
+            for x in 40..180 {
+                let i = ((y * tw + x) * 4) as usize;
+                term.bgra[i..i + 3].copy_from_slice(&[210, 210, 210]);
+            }
+        }
+        assert!(!looks_degenerate(&term), "sparse terminal with top-only prompt must NOT look degenerate");
+
+        // Sparse Notepad with a single short 12px text line in the middle of a 1920x1080 white page.
+        let (nw, nh) = (1920, 1080);
+        let mut note = Frame { width: nw, height: nh, bgra: vec![255; (nw * nh * 4) as usize] };
+        for y in 200..212 {
+            for x in 100..160 {
+                let i = ((y * nw + x) * 4) as usize;
+                note.bgra[i..i + 3].copy_from_slice(&[20, 20, 20]);
+            }
+        }
+        assert!(!looks_degenerate(&note), "sparse 12px text line must not be jumped over");
+    }
+
+    #[test]
+    fn prefers_dwm_class_covers_gpu_engines_browsers_and_uwp_only() {
+        for cls in [
+            "UnrealWindow",
+            "UnityWndClass",
+            "Chrome_WidgetWin_1",
+            "ApplicationFrameWindow",
+            "GHOST_WindowClass",
+            "CASCADIA_HOSTING_WINDOW_CLASS",
+            "Avalonia-740ebf52-d1b2-4a70-ad64-064ee1fe3f64",
+            "Qt683QWindowIcon",
+            "Qt5QWindowIcon",
+            "Qt663QWindowOwnDCIcon",
+            "HwndWrapper[fx-wpf.exe;;316dea32-693d-4a34-90e6-cbca37a6f164]",
+            "FLUTTER_RUNNER_WIN32_WINDOW",
+        ] {
+            assert!(prefers_dwm_class(cls), "{cls}");
+        }
+        for cls in ["FxCanvas", "FxWin32", "Notepad", "#32770", "CabinetWClass"] {
+            assert!(!prefers_dwm_class(cls), "{cls}");
+        }
+        for bridge in [
+            "Windows.UI.Composition.DesktopWindowContentBridge",
+            "Microsoft.UI.Content.DesktopChildSiteBridge",
+            "DesktopWindowXamlSource",
+            "RichEditD2DPT",
+            "Intermediate D3D Window",
+            "Chrome_WidgetWin_0",
+            "Chrome_WidgetWin_1",
+        ] {
+            assert!(is_composition_bridge_class(bridge), "{bridge}");
+        }
+        for classic in ["Edit", "Button", "Static", "SysListView32"] {
+            assert!(!is_composition_bridge_class(classic), "{classic}");
+        }
+    }
+
+    #[test]
+    fn dwm_cache_invalidates_recycled_hwnd_and_prunes_when_full() {
+        let mut cache = DwmCache::default();
+        cache.insert(100, 42, |_, _| true);
+        assert!(cache.contains(100, 42));
+        assert!(!cache.contains(100, 99), "recycled hwnd with a new pid must miss and evict");
+        assert!(!cache.contains(100, 42), "evicted entry stays gone");
+        for i in 1..=(DWM_CACHE_MAX as isize) {
+            cache.insert(i, i as u32, |_, _| true);
+        }
+        // Inserting one more prunes dead entries (all except even keys).
+        cache.insert(9999, 9999, |k, _| k % 2 == 0);
+        assert!(cache.contains(9999, 9999));
+        assert!(cache.contains(2, 2));
+        assert!(!cache.contains(1, 1));
     }
 }

@@ -1968,7 +1968,22 @@ fn user_tab_pool_reuses_read_tabs_trims_on_session_close_and_reaps_idle_without_
     let agent_tabs_after_batch = drv.tabs.lock().unwrap().keys().filter(|k| k.starts_with("agent-")).count();
     assert!(agent_tabs_after_batch <= 2, "pool must trim to <= 2, got {agent_tabs_after_batch}");
 
-    // 3. Interactive (non-read) tabs in same session stay distinct (3 open), then trim to 2 on session_closed.
+    // 3. Interactive (non-read) tabs in same session stay distinct (3 open), and session_closed
+    // closes all agent-opened tabs of that session (never touching user-own-tab or another live session).
+    let s2 = Session::new(e.clone(), Arc::new(NoOut));
+    e.session_opened(s2.id, "claude-code".into());
+    let s2_open = e.call(
+        &s2,
+        "target",
+        &json!({"action": "open_url", "browser": "user", "url": "https://web.telegram.org/k/", "group": "Telegram audit"}),
+    );
+    assert!(!s2_open.is_error, "{}", s2_open.first_text());
+    assert!(
+        drv.groups.lock().unwrap().values().any(|g| g == "Telegram audit"),
+        "explicit group must be applied: {:?}",
+        drv.groups.lock().unwrap()
+    );
+
     let mut ids = Vec::new();
     for i in 1..=3 {
         let out = e.call(&s1, "target", &json!({"action": "open_url", "browser": "user", "url": format!("https://site{i}.example/")}));
@@ -1977,30 +1992,19 @@ fn user_tab_pool_reuses_read_tabs_trims_on_session_close_and_reaps_idle_without_
     }
     assert_eq!(ids.iter().collect::<HashSet<_>>().len(), 3, "active non-read tabs must stay distinct: {ids:?}");
     e.session_closed(s1.id);
-    let agent_tabs_after_close = drv.tabs.lock().unwrap().keys().filter(|k| k.starts_with("agent-")).count();
-    assert_eq!(agent_tabs_after_close, 2, "session_closed must trim excess agent tabs to user_tab_pool=2");
-    // Surviving warm-pool tabs move out of closed session's `cua #<s1>` group into idle `cua`.
-    for (h, g) in drv.groups.lock().unwrap().iter() {
-        if drv.tabs.lock().unwrap().contains_key(h) {
-            assert_eq!(g, "cua", "surviving warm tab {h} must move to idle cua group");
-        }
-    }
+    let agent_tabs_after_s1_close = drv.tabs.lock().unwrap().keys().filter(|k| k.starts_with("agent-")).count();
+    assert_eq!(agent_tabs_after_s1_close, 1, "closing s1 must close all s1 tabs while keeping live s2 tab");
+    assert!(drv.tabs.lock().unwrap().contains_key("user-own-tab"), "user's own tab must never be closed");
 
-    // 4. New session reuses one of the warm pooled tabs and moves it into its own `cua #<s2>` group.
-    let opened_before = drv.opened.load(Ordering::SeqCst);
-    let s2 = Session::new(e.clone(), Arc::new(NoOut));
-    let reused = e.call(&s2, "target", &json!({"action": "open_url", "browser": "user", "url": "https://site2.example/next"}));
-    assert!(!reused.is_error);
-    assert_eq!(drv.opened.load(Ordering::SeqCst), opened_before, "new session should reuse warm pooled tab");
-    let expected_s2_group = format!("cua #{}", s2.id);
-    assert!(
-        drv.groups.lock().unwrap().values().any(|g| g == &expected_s2_group),
-        "reused tab must move into {expected_s2_group}: {:?}",
-        drv.groups.lock().unwrap()
+    // 4. Live session idle TTL reaper closes expired reusable tabs while keeping active leased
+    // interactive tabs (and user-own-tab) intact.
+    let s2_read = e.call(
+        &s2,
+        "target",
+        &json!({"action": "open_url", "browser": "user", "url": "https://docs.rs/tokio", "read": true}),
     );
-
-    // 5. Idle TTL reaper closes expired agent tabs, leaving user-own-tab untouched.
-    e.session_closed(s2.id);
+    assert!(!s2_read.is_error);
+    assert_eq!(drv.tabs.lock().unwrap().keys().filter(|k| k.starts_with("agent-")).count(), 2);
     {
         let mut reg = e.reg.lock().unwrap();
         let old = Instant::now() - Duration::from_secs(120);
@@ -2009,8 +2013,178 @@ fn user_tab_pool_reuses_read_tabs_trims_on_session_close_and_reaps_idle_without_
         }
     }
     e.reap_idle_user_tabs();
+    assert_eq!(
+        drv.tabs.lock().unwrap().keys().filter(|k| k.starts_with("agent-")).count(),
+        1,
+        "reaper must close expired reusable tab while keeping active leased tab"
+    );
+    assert!(drv.tabs.lock().unwrap().contains_key("user-own-tab"), "user's own tab must never be closed");
+
+    // 5. Closing s2 closes its remaining active tab as well, leaving zero stray tabs/groups.
+    e.session_closed(s2.id);
     assert_eq!(drv.tabs.lock().unwrap().keys().filter(|k| k.starts_with("agent-")).count(), 0);
     assert!(drv.tabs.lock().unwrap().contains_key("user-own-tab"), "user's own tab must never be closed");
+}
+
+#[test]
+fn user_tab_groups_use_explicit_task_names_and_clean_fallbacks_never_cua() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct GroupFake {
+        next: AtomicUsize,
+        tabs: Mutex<HashMap<String, String>>,
+        groups: Mutex<HashMap<String, String>>,
+        tagged: Mutex<Vec<(String, String, bool)>>,
+    }
+    impl GroupFake {
+        fn new() -> Arc<Self> {
+            let mut tabs = HashMap::new();
+            tabs.insert("user-tab".into(), "https://web.telegram.org/k/".into());
+            Arc::new(Self {
+                next: AtomicUsize::new(1),
+                tabs: Mutex::new(tabs),
+                groups: Mutex::new(HashMap::new()),
+                tagged: Mutex::new(Vec::new()),
+            })
+        }
+    }
+    impl Driver for GroupFake {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> {
+            Ok(self
+                .tabs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(h, u)| TargetInfo { kind: Kind::User, handle: h.clone(), title: u.clone(), app: u.clone() })
+                .collect())
+        }
+        fn open_url_in_group(&self, url: &str, group: Option<&str>) -> Result<TargetInfo, String> {
+            let n = self.next.fetch_add(1, Ordering::SeqCst);
+            let h = format!("tab-{n}");
+            self.tabs.lock().unwrap().insert(h.clone(), url.to_string());
+            if let Some(g) = group {
+                self.groups.lock().unwrap().insert(h.clone(), g.to_string());
+            }
+            Ok(TargetInfo { kind: Kind::User, handle: h, title: url.to_string(), app: url.to_string() })
+        }
+        fn assign_tab_group(&self, handle: &str, group: &str, move_tab: bool) {
+            self.tagged.lock().unwrap().push((handle.to_string(), group.to_string(), move_tab));
+            if move_tab {
+                self.groups.lock().unwrap().insert(handle.to_string(), group.to_string());
+            }
+        }
+        fn close(&self, h: &str) -> Result<(), String> {
+            self.tabs.lock().unwrap().remove(h);
+            Ok(())
+        }
+        fn alive(&self, h: &str) -> bool {
+            self.tabs.lock().unwrap().contains_key(h)
+        }
+        fn snapshot(&self, h: &str, _: bool) -> Result<RawSnapshot, String> {
+            let u = self.tabs.lock().unwrap().get(h).cloned().ok_or("gone")?;
+            Ok(RawSnapshot { title: u.clone(), location: u, elements: Vec::new(), offscreen: 0, scale: 1.0 })
+        }
+        fn text(&self, h: &str) -> Result<String, String> {
+            Ok(self.tabs.lock().unwrap().get(h).cloned().unwrap_or_default())
+        }
+        fn perform(&self, _: &str, _: &DAction) -> Result<(), String> {
+            Ok(())
+        }
+        fn wait(&self, _: &str, _: &DCond, _: Duration) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn settle(&self, _: &str, _: Duration) {}
+        fn fingerprint(&self, _: &str) -> Result<String, String> {
+            Ok("fp".into())
+        }
+    }
+
+    let drv = GroupFake::new();
+    let d2 = drv.clone();
+    let e = Engine::new(
+        Config::default(),
+        Drivers { web: None, desktop: None, isolate: None, user: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))) },
+    );
+
+    // 1. Explicit group name is kept verbatim and inherited by subsequent open_url calls in the session.
+    let s1 = Session::new(e.clone(), Arc::new(NoOut));
+    e.session_opened(s1.id, "antigravity-client".into());
+    let o1 = e.call(
+        &s1,
+        "target",
+        &json!({"action": "open_url", "browser": "user", "url": "https://github.com/a", "group": "  Поиск\nSSD  "}),
+    );
+    assert!(!o1.is_error, "{}", o1.first_text());
+    let o2 = e.call(
+        &s1,
+        "target",
+        &json!({"action": "open_url", "browser": "user", "url": "https://ozon.ru/b"}),
+    );
+    assert!(!o2.is_error, "{}", o2.first_text());
+    assert_eq!(drv.groups.lock().unwrap().get("tab-1").map(String::as_str), Some("Поиск SSD"));
+    assert_eq!(drv.groups.lock().unwrap().get("tab-2").map(String::as_str), Some("Поиск SSD"));
+
+    // 2. Switching to another explicit group keeps previous explicit tabs intact and moves new tabs to the new group.
+    let o3 = e.call(
+        &s1,
+        "target",
+        &json!({"action": "open_url", "browser": "user", "url": "https://docs.rs/c", "group": "Docs"}),
+    );
+    assert!(!o3.is_error);
+    assert_eq!(drv.groups.lock().unwrap().get("tab-1").map(String::as_str), Some("Поиск SSD"));
+    assert_eq!(drv.groups.lock().unwrap().get("tab-3").map(String::as_str), Some("Docs"));
+
+    // 3. `target user` with explicit `group` renames all agent-opened tabs of the session.
+    let ren = e.call(&s1, "target", &json!({"action": "user", "group": "Ресерч"}));
+    assert!(!ren.is_error);
+    assert_eq!(drv.groups.lock().unwrap().get("tab-1").map(String::as_str), Some("Ресерч"));
+    assert_eq!(drv.groups.lock().unwrap().get("tab-2").map(String::as_str), Some("Ресерч"));
+    assert_eq!(drv.groups.lock().unwrap().get("tab-3").map(String::as_str), Some("Ресерч"));
+    assert!(!drv.groups.lock().unwrap().contains_key("user-tab"), "user's own tab must never be moved");
+
+    // 4. Fallback without explicit `group` uses humanized client + clean host (never `cua`),
+    // disambiguates concurrent live sessions, and upgrades/moves auto tabs once explicit group is supplied.
+    let s2 = Session::new(e.clone(), Arc::new(NoOut));
+    e.session_opened(s2.id, "claude-code".into());
+    let s3 = Session::new(e.clone(), Arc::new(NoOut));
+    e.session_opened(s3.id, "claude-code".into());
+
+    assert!(!e.call(&s2, "target", &json!({"action": "open_url", "browser": "user", "url": "https://web.telegram.org/k/"})).is_error);
+    assert!(!e.call(&s3, "target", &json!({"action": "open_url", "browser": "user", "url": "https://www.telegram.org/"})).is_error);
+    assert_eq!(drv.groups.lock().unwrap().get("tab-4").map(String::as_str), Some("Claude · telegram.org"));
+    assert_eq!(drv.groups.lock().unwrap().get("tab-5").map(String::as_str), Some("Claude · telegram.org (2)"));
+
+    // Upgrading s2 from auto group to an explicit name moves s2's auto tab into the new explicit group.
+    assert!(!e.call(&s2, "target", &json!({"action": "open_url", "browser": "user", "url": "https://t.me/x", "group": "Чаты TG"})).is_error);
+    assert_eq!(drv.groups.lock().unwrap().get("tab-4").map(String::as_str), Some("Чаты TG"));
+    assert_eq!(drv.groups.lock().unwrap().get("tab-6").map(String::as_str), Some("Чаты TG"));
+    assert_eq!(drv.groups.lock().unwrap().get("tab-5").map(String::as_str), Some("Claude · telegram.org (2)"));
+
+    // 5. `act` on user's own tab tags it with `move=false` using session's clean group (never `cua`).
+    let uid = e.register(TargetInfo {
+        kind: Kind::User,
+        handle: "user-tab".into(),
+        title: "Telegram Web".into(),
+        app: "https://web.telegram.org/k/".into(),
+    });
+    let act_out = e.call(&s2, "act", &json!({"target_id": uid, "steps": [{"op": "read"}]}));
+    assert!(!act_out.is_error, "{}", act_out.first_text());
+    assert!(
+        drv.tagged.lock().unwrap().iter().any(|(h, g, m)| h == "user-tab" && g == "Чаты TG" && !m),
+        "user tab must be tagged with move=false: {:?}",
+        drv.tagged.lock().unwrap()
+    );
+    assert!(
+        drv.groups.lock().unwrap().values().all(|g| !g.eq_ignore_ascii_case("cua") && !g.to_ascii_lowercase().starts_with("cua ")),
+        "no tab group may ever be named cua: {:?}",
+        drv.groups.lock().unwrap()
+    );
+
+    e.session_closed(s1.id);
+    e.session_closed(s2.id);
+    e.session_closed(s3.id);
+    assert_eq!(drv.tabs.lock().unwrap().len(), 1);
+    assert!(drv.tabs.lock().unwrap().contains_key("user-tab"));
 }
 
 #[test]
@@ -3865,4 +4039,651 @@ fn scroll_only_act_scopes_new_text_away_from_live_sidebar_chatter() {
     let txt = out.first_text();
     assert!(txt.contains("new text: chat msg 2"), "scoped new text should show pane update: {txt}");
     assert!(!txt.contains("freyas is typing"), "sidebar chatter must not leak into scroll new text: {txt}");
+}
+
+#[test]
+fn pixel_first_wait_settle_sleeps_full_duration_instead_of_exiting_early() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct PixelOnlyWin {
+        settle_calls: AtomicUsize,
+    }
+    impl Driver for PixelOnlyWin {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> { Ok(Vec::new()) }
+        fn close(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn snapshot(&self, _: &str, _: bool) -> Result<RawSnapshot, String> {
+            Ok(RawSnapshot { title: "Game".into(), location: String::new(), elements: Vec::new(), offscreen: 0, scale: 1.0 })
+        }
+        fn text(&self, _: &str) -> Result<String, String> { Ok(String::new()) }
+        fn perform(&self, _: &str, _: &DAction) -> Result<(), String> { Ok(()) }
+        fn wait(&self, _: &str, _: &DCond, _: Duration) -> Result<bool, String> { Ok(true) }
+        fn settle(&self, _: &str, _: Duration) {
+            self.settle_calls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn fingerprint(&self, _: &str) -> Result<String, String> { Ok("fp".into()) }
+    }
+
+    let drv = Arc::new(PixelOnlyWin { settle_calls: AtomicUsize::new(0) });
+    let e = Engine::with_foreground_blocker(
+        Config::default(),
+        Drivers { web: None, desktop: Some(drv.clone()), isolate: None, user: None },
+        |_| None,
+    );
+    let id = e.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "Game".into(), app: "game.exe".into() });
+    let t0 = Instant::now();
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "wait_for", "timeout_ms": 220}]})).unwrap();
+    let elapsed = t0.elapsed();
+    assert!(!out.is_error, "{}", out.first_text());
+    assert!(elapsed >= Duration::from_millis(190), "pixel-first wait_for(220ms) returned too early: {elapsed:?}");
+    assert_eq!(drv.settle_calls.load(Ordering::SeqCst), 0, "pixel-first WaitSettle must not call early-exit UIA settle()");
+}
+
+#[test]
+fn pixel_first_diff_reports_ambient_only_and_continuous_3d_animation_cleanly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn solid_frame(w: u32, h: u32, bgr: [u8; 3]) -> Frame {
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for px in bgra.chunks_exact_mut(4) {
+            px[0] = bgr[0];
+            px[1] = bgr[1];
+            px[2] = bgr[2];
+            px[3] = 255;
+        }
+        Frame { width: w, height: h, bgra }
+    }
+    fn paint(f: &mut Frame, x0: u32, y0: u32, rw: u32, rh: u32, bgr: [u8; 3]) {
+        for y in y0..(y0 + rh).min(f.height) {
+            for x in x0..(x0 + rw).min(f.width) {
+                let i = ((y * f.width + x) * 4) as usize;
+                f.bgra[i] = bgr[0];
+                f.bgra[i + 1] = bgr[1];
+                f.bgra[i + 2] = bgr[2];
+            }
+        }
+    }
+
+    struct ScriptedFrames {
+        frames: Vec<Frame>,
+        idx: AtomicUsize,
+    }
+    impl Driver for ScriptedFrames {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> { Ok(Vec::new()) }
+        fn close(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn snapshot(&self, _: &str, _: bool) -> Result<RawSnapshot, String> {
+            Ok(RawSnapshot { title: "Game".into(), location: String::new(), elements: Vec::new(), offscreen: 0, scale: 1.0 })
+        }
+        fn text(&self, _: &str) -> Result<String, String> { Ok(String::new()) }
+        fn perform(&self, _: &str, _: &DAction) -> Result<(), String> { Ok(()) }
+        fn wait(&self, _: &str, _: &DCond, _: Duration) -> Result<bool, String> { Ok(true) }
+        fn settle(&self, _: &str, _: Duration) {}
+        fn fingerprint(&self, _: &str) -> Result<String, String> { Ok("fp".into()) }
+        fn capture(&self, _: &str) -> Result<Frame, String> {
+            let i = self.idx.fetch_add(1, Ordering::SeqCst);
+            Ok(self.frames[i.min(self.frames.len() - 1)].clone())
+        }
+    }
+
+    // 1. Ambient-only sliding solid object (>3% changed, only leading/trailing edges move in 55ms).
+    let f0 = solid_frame(320, 200, [20, 20, 20]);
+    let mut f1 = f0.clone();
+    paint(&mut f1, 20, 20, 80, 60, [200, 100, 50]);
+    let mut f2 = f0.clone();
+    paint(&mut f2, 28, 20, 80, 60, [200, 100, 50]);
+    let drv = Arc::new(ScriptedFrames { frames: vec![f0.clone(), f1, f2], idx: AtomicUsize::new(0) });
+    let e = Engine::with_foreground_blocker(
+        Config::default(),
+        Drivers { web: None, desktop: Some(drv), isolate: None, user: None },
+        |_| None,
+    );
+    let id = e.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "Game".into(), app: "game.exe".into() });
+    let out = e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "click", "x": 10, "y": 10}]})).unwrap();
+    assert!(out.first_text().contains("pixel: no visual change (ambient animation)"), "{}", out.first_text());
+
+    // 2. Fullscreen continuous 3D animation (>=35% tiles moving in 55ms) with sparse residual trail.
+    let mut g1 = f0.clone();
+    paint(&mut g1, 0, 0, 320, 112, [60, 110, 180]);
+    paint(&mut g1, 40, 160, 24, 16, [140, 140, 140]);
+    let mut g2 = f0.clone();
+    paint(&mut g2, 0, 8, 320, 112, [180, 110, 60]);
+    paint(&mut g2, 40, 160, 24, 16, [140, 140, 140]);
+    let drv2 = Arc::new(ScriptedFrames { frames: vec![f0, g1, g2], idx: AtomicUsize::new(0) });
+    let e2 = Engine::with_foreground_blocker(
+        Config::default(),
+        Drivers { web: None, desktop: Some(drv2), isolate: None, user: None },
+        |_| None,
+    );
+    let id2 = e2.register(TargetInfo { kind: Kind::Window, handle: "h2".into(), title: "Game".into(), app: "game.exe".into() });
+    let out2 = e2.tool_act(1, &json!({"target_id": id2, "steps": [{"op": "click", "x": 10, "y": 10}]})).unwrap();
+    assert!(out2.first_text().contains("pixel: continuous animation"), "{}", out2.first_text());
+    assert!(out2.first_text().contains("vision crop"), "{}", out2.first_text());
+}
+
+#[test]
+fn warp_click_is_refused_while_game_is_in_front_and_delivered_when_clear() {
+    let win = Fake::new();
+    let blocked = Engine::with_foreground_blocker(
+        Config::default(),
+        Drivers { web: None, desktop: Some(win.clone()), isolate: None, user: None },
+        |_| Some("cs2.exe is in front".into()),
+    );
+    let id = blocked.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "Login".into(), app: "fake.exe".into() });
+    let refused = blocked
+        .tool_act(1, &json!({"target_id": id, "steps": [{"op": "click", "x": 100, "y": 100, "key": "warp"}]}))
+        .unwrap();
+    assert!(refused.is_error && refused.first_text().contains("refused focus-risking action"), "{}", refused.first_text());
+    assert!(win.actions.lock().unwrap().is_empty(), "blocked warp click must not reach the driver");
+
+    // Plain left click (warp=false) stays allowed in background.
+    let plain = blocked
+        .tool_act(1, &json!({"target_id": id, "steps": [{"op": "click", "x": 100, "y": 100}]}))
+        .unwrap();
+    assert!(!plain.is_error, "{}", plain.first_text());
+
+    // When no game/fullscreen app is in front, warp click delivers warp=true to the desktop driver.
+    let win2 = Fake::new();
+    let clear = Engine::with_foreground_blocker(
+        Config::default(),
+        Drivers { web: None, desktop: Some(win2.clone()), isolate: None, user: None },
+        |_| None,
+    );
+    let id2 = clear.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "Login".into(), app: "fake.exe".into() });
+    let ok = clear
+        .tool_act(1, &json!({"target_id": id2, "steps": [{"op": "click", "x": 120, "y": 240, "key": "warp"}]}))
+        .unwrap();
+    assert!(!ok.is_error, "{}", ok.first_text());
+    assert!(
+        matches!(
+            win2.actions.lock().unwrap().as_slice(),
+            [DAction::Click { at: Pointer::Pixel(120.0, 240.0), button: Button::Left, count: 1, warp: true, .. }]
+        ),
+        "{:?}",
+        win2.actions.lock().unwrap()
+    );
+}
+
+#[test]
+fn batched_mouse_down_keeps_wait_settle_holding_full_duration() {
+    let child = Fake::isolated(Isolate::Child, "Editor");
+    let c2 = child.clone();
+    let e = Engine::with_foreground_blocker(
+        Config::default(),
+        Drivers {
+            web: None,
+            desktop: None,
+            isolate: Some(Isolation {
+                start: Box::new(move |mode| {
+                    assert_eq!(mode, Isolate::Child);
+                    Ok(c2.clone() as Arc<dyn Driver>)
+                }),
+                child_enabled: || true,
+            }),
+            user: None,
+        },
+        |_| None,
+    );
+    // Open an isolated child target that HAS UIA elements (not pixel_first!).
+    let open = e.tool_target(&Session::new(e.clone(), Arc::new(DummyOut)), &json!({"action": "isolate", "app": "ed.exe", "isolate": "child"})).unwrap();
+    let id = open.first_text().split_whitespace().next().unwrap().to_string();
+    let t0 = Instant::now();
+    // Click + MouseDown get batched by run_batched; WaitSettle must still observe held_mouse=true.
+    let out = e
+        .tool_act(
+            1,
+            &json!({
+                "target_id": id,
+                "steps": [
+                    {"op": "click", "x": 10, "y": 10},
+                    {"op": "mouse_down", "x": 20, "y": 20},
+                    {"op": "wait_for", "timeout_ms": 200},
+                    {"op": "mouse_up", "x": 20, "y": 20}
+                ]
+            }),
+        )
+        .unwrap();
+    let elapsed = t0.elapsed();
+    assert!(!out.is_error, "{}", out.first_text());
+    assert!(elapsed >= Duration::from_millis(170), "batched mouse_down + wait_for(200) exited early: {elapsed:?}");
+}
+
+#[test]
+fn act_and_vision_report_factual_os_delivery_and_user_interference() {
+    struct TelemetryDriver {
+        states: Mutex<std::collections::VecDeque<DesktopState>>,
+        notes: Mutex<std::collections::VecDeque<String>>,
+        frame: Frame,
+    }
+    impl Driver for TelemetryDriver {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> {
+            Ok(vec![])
+        }
+        fn close(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn snapshot(&self, _: &str, _: bool) -> Result<RawSnapshot, String> {
+            Ok(RawSnapshot {
+                title: "Fortnite".into(),
+                location: "FortniteClient-Win64-Shipping.exe".into(),
+                elements: vec![],
+                offscreen: 0,
+                scale: 1.0,
+            })
+        }
+        fn text(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn perform(&self, _: &str, _: &DAction) -> Result<(), String> {
+            Ok(())
+        }
+        fn take_action_note(&self, _: &str) -> Option<String> {
+            self.notes.lock().unwrap().pop_front()
+        }
+        fn desktop_state(&self, _: &str) -> Option<DesktopState> {
+            self.states.lock().unwrap().pop_front()
+        }
+        fn wait(&self, _: &str, _: &DCond, _: Duration) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn settle(&self, _: &str, _: Duration) {}
+        fn fingerprint(&self, _: &str) -> Result<String, String> {
+            Ok("fp".into())
+        }
+        fn capture(&self, _: &str) -> Result<Frame, String> {
+            Ok(self.frame.clone())
+        }
+    }
+
+    let mk = |target_is_fg: bool, fg_hwnd: isize, fg_app: &str, last_input_tick: u32, now_tick: u32, cursor: (i32, i32)| DesktopState {
+        target_is_fg,
+        fg_hwnd,
+        fg_app: fg_app.into(),
+        target_hwnd: 0xc0b04,
+        target_minimized: false,
+        target_visible: true,
+        last_input_tick,
+        now_tick,
+        cursor: Some(cursor),
+    };
+
+    // Scenario A: Quiet background delivery, then human input happens BEFORE vision(crop) (e.g. user cancels menu).
+    let drv = Arc::new(TelemetryDriver {
+        states: Mutex::new(std::collections::VecDeque::from([
+            mk(false, 0x1111, "chrome.exe", 10_000, 15_000, (500, 500)),          // act before
+            mk(false, 0x1111, "chrome.exe", 10_000, 15_120, (500, 500)),          // act after (quiet)
+            mk(false, 0x1111, "chrome.exe", 10_000, 15_300, (500, 500)),          // vision #1 (still quiet)
+            mk(true, 0xc0b04, "FortniteClient-Win64-Shipping.exe", 15_900, 16_050, (820, 610)), // vision #2 (user interacted!)
+        ])),
+        notes: Mutex::new(std::collections::VecDeque::from(["post_key(Escape->0xc0b04)".into()])),
+        frame: Frame { width: 64, height: 64, bgra: vec![40; 64 * 64 * 4] },
+    });
+    let e = Engine::with_foreground_blocker(
+        Config::default(),
+        Drivers { web: None, desktop: Some(drv), isolate: None, user: None },
+        |_| None,
+    );
+    let id = e.register(TargetInfo {
+        kind: Kind::Window,
+        handle: "h1".into(),
+        title: "Fortnite".into(),
+        app: "FortniteClient-Win64-Shipping.exe".into(),
+    });
+    let act1 = e.tool_act(1, &json!({"target_id": id, "steps": [{"op": "key", "key": "Escape"}]})).unwrap();
+    let t1 = act1.first_text();
+    assert!(t1.contains("os: win=bg(fg=chrome.exe) | delivered: #1 post_key(Escape->0xc0b04)"), "{t1}");
+    assert!(!t1.contains("USER_INPUT"), "quiet act must not claim user input: {t1}");
+
+    let v1 = e.tool_vision(&json!({"target_id": id, "mode": "crop"})).unwrap();
+    let vt1 = v1.first_text();
+    assert!(vt1.contains("os: win=bg(fg=chrome.exe) | no hw input since last act"), "{vt1}");
+
+    let v2 = e.tool_vision(&json!({"target_id": id, "mode": "crop"})).unwrap();
+    let vt2 = v2.first_text();
+    assert!(vt2.contains("os: win=fg | USER_INPUT since last act"), "{vt2}");
+    assert!(vt2.contains("hw input 150ms ago"), "{vt2}");
+    assert!(vt2.contains("fg:chrome.exe->FortniteClient-Win64-Shipping.exe"), "{vt2}");
+
+    // Scenario B: Human interacts DURING act (e.g. user presses Escape/moves mouse during wait_for).
+    let drv2 = Arc::new(TelemetryDriver {
+        states: Mutex::new(std::collections::VecDeque::from([
+            mk(false, 0x1111, "chrome.exe", 20_000, 22_000, (500, 500)),
+            mk(true, 0xc0b04, "FortniteClient-Win64-Shipping.exe", 22_180, 22_205, (810, 620)),
+        ])),
+        notes: Mutex::new(std::collections::VecDeque::from(["post_key(Escape->0xc0b04)".into()])),
+        frame: Frame { width: 64, height: 64, bgra: vec![40; 64 * 64 * 4] },
+    });
+    let e2 = Engine::with_foreground_blocker(
+        Config::default(),
+        Drivers { web: None, desktop: Some(drv2), isolate: None, user: None },
+        |_| None,
+    );
+    let id2 = e2.register(TargetInfo {
+        kind: Kind::Window,
+        handle: "h1".into(),
+        title: "Fortnite".into(),
+        app: "FortniteClient-Win64-Shipping.exe".into(),
+    });
+    let act2 = e2.tool_act(1, &json!({"target_id": id2, "steps": [{"op": "key", "key": "Escape"}]})).unwrap();
+    let t2 = act2.first_text();
+    assert!(t2.contains("os: win=bg->fg(fg:chrome.exe->FortniteClient-Win64-Shipping.exe)"), "{t2}");
+    assert!(t2.contains("delivered: #1 post_key(Escape->0xc0b04)"), "{t2}");
+    assert!(t2.contains("USER_INPUT during act (hw input 25ms ago, cursor 500,500->810,620, fg changed)"), "{t2}");
+
+    // Scenario C: User is active in ANOTHER foreground window while target stays backgrounded.
+    let drv3 = Arc::new(TelemetryDriver {
+        states: Mutex::new(std::collections::VecDeque::from([
+            mk(false, 0x2222, "chrome.exe", 30_000, 31_000, (100, 100)),
+            mk(false, 0x2222, "chrome.exe", 31_050, 31_100, (100, 100)),
+            mk(false, 0x2222, "chrome.exe", 31_400, 31_500, (100, 100)),
+        ])),
+        notes: Mutex::new(std::collections::VecDeque::from(["post_mouse(10,10->0xc0b04)".into()])),
+        frame: Frame { width: 64, height: 64, bgra: vec![40; 64 * 64 * 4] },
+    });
+    let e3 = Engine::with_foreground_blocker(
+        Config::default(),
+        Drivers { web: None, desktop: Some(drv3), isolate: None, user: None },
+        |_| None,
+    );
+    let id3 = e3.register(TargetInfo {
+        kind: Kind::Window,
+        handle: "h1".into(),
+        title: "Terminal".into(),
+        app: "WindowsTerminal.exe".into(),
+    });
+    let act3 = e3.tool_act(1, &json!({"target_id": id3, "steps": [{"op": "click", "x": 10, "y": 10}]})).unwrap();
+    let t3 = act3.first_text();
+    assert!(t3.contains("user active in chrome.exe (hw input 50ms ago)"), "{t3}");
+    assert!(!t3.contains("USER_INPUT"), "background activity in another fg app should not false-alarm: {t3}");
+    let v3 = e3.tool_vision(&json!({"target_id": id3, "mode": "crop"})).unwrap();
+    let vt3 = v3.first_text();
+    assert!(vt3.contains("user active in chrome.exe since last act"), "{vt3}");
+}
+
+#[test]
+fn failing_batch_auto_releases_held_mouse_button() {
+    struct RecordMouseDriver {
+        actions: Mutex<Vec<DAction>>,
+    }
+    impl Driver for RecordMouseDriver {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> {
+            Ok(vec![])
+        }
+        fn close(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn snapshot(&self, _: &str, _: bool) -> Result<RawSnapshot, String> {
+            Ok(RawSnapshot { title: "App".into(), location: String::new(), elements: vec![], offscreen: 0, scale: 1.0 })
+        }
+        fn text(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn perform(&self, _: &str, action: &DAction) -> Result<(), String> {
+            self.actions.lock().unwrap().push(action.clone());
+            Ok(())
+        }
+        fn wait(&self, _: &str, _: &DCond, _: Duration) -> Result<bool, String> {
+            Ok(false)
+        }
+        fn settle(&self, _: &str, _: Duration) {}
+        fn fingerprint(&self, _: &str) -> Result<String, String> {
+            Ok("fp".into())
+        }
+        fn alive(&self, _: &str) -> bool {
+            true
+        }
+    }
+
+    let drv = Arc::new(RecordMouseDriver { actions: Mutex::new(Vec::new()) });
+    let e = Engine::with_foreground_blocker(
+        Config::default(),
+        Drivers { web: None, desktop: Some(drv.clone()), isolate: None, user: None },
+        |_| None,
+    );
+    let id = e.register(TargetInfo {
+        kind: Kind::Window,
+        handle: "h1".into(),
+        title: "App".into(),
+        app: "app.exe".into(),
+    });
+    let out = e
+        .tool_act(
+            1,
+            &json!({
+                "target_id": id,
+                "steps": [
+                    {"op": "mouse_down", "x": 40, "y": 50, "text": "right", "key": "Shift+warp"},
+                    {"op": "assert", "expect": "text:never-there"}
+                ]
+            }),
+        )
+        .unwrap();
+    assert!(out.is_error, "expected step 2 assertion failure");
+    let acts = drv.actions.lock().unwrap().clone();
+    assert_eq!(acts.len(), 2, "{acts:?}");
+    assert!(matches!(acts[0], DAction::MouseDown { button: crate::steps::Button::Right, warp: true, .. }));
+    assert!(matches!(acts[1], DAction::MouseUp { button: crate::steps::Button::Right, warp: true, .. }));
+}
+
+struct DummyOut;
+impl crate::session::Outbox for DummyOut {
+    fn send(&self, _: Value) {}
+}
+
+#[test]
+fn act_zero_timeout_skips_post_step_settle() {
+    let (drv, e, id) = round_trips();
+    let out = e
+        .tool_act(
+            1,
+            &json!({
+                "target_id": id,
+                "steps": [
+                    {"op": "click", "id": 3, "timeout_ms": 0},
+                    {"op": "click", "id": 1, "timeout_ms": 100}
+                ]
+            }),
+        )
+        .unwrap();
+    assert!(!out.is_error, "{}", out.first_text());
+    assert_eq!(drv.take(), ["perform_settle None", "perform_settle Some(100)"]);
+}
+
+#[test]
+fn act_supports_conditional_if_text_optional_and_repeat_until_in_one_call() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct FeedDriver {
+        scrolls: AtomicUsize,
+        accepted_cookies: AtomicBool,
+        clicked_target: AtomicBool,
+    }
+    impl Driver for FeedDriver {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> {
+            Ok(Vec::new())
+        }
+        fn close(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn snapshot(&self, _: &str, _: bool) -> Result<RawSnapshot, String> {
+            let mut els = Vec::new();
+            if !self.accepted_cookies.load(Ordering::SeqCst) {
+                els.push(RawElement {
+                    key: "cookie".into(),
+                    role: Role::Button,
+                    name: "Accept cookies".into(),
+                    value: None,
+                    flags: Flags::default(),
+                    rect: Rect { x: 10.0, y: 10.0, w: 100.0, h: 30.0 },
+                    locator: None,
+                });
+            }
+            if self.scrolls.load(Ordering::SeqCst) >= 3 {
+                els.push(RawElement {
+                    key: "buy".into(),
+                    role: Role::Button,
+                    name: "Buy Floor Lamp".into(),
+                    value: None,
+                    flags: Flags::default(),
+                    rect: Rect { x: 10.0, y: 120.0, w: 120.0, h: 32.0 },
+                    locator: None,
+                });
+            }
+            Ok(RawSnapshot {
+                title: "Catalog".into(),
+                location: "https://shop.test/catalog".into(),
+                elements: els,
+                offscreen: 0,
+                scale: 1.0,
+            })
+        }
+        fn text(&self, _: &str) -> Result<String, String> {
+            let n = self.scrolls.load(Ordering::SeqCst);
+            let banner = if self.accepted_cookies.load(Ordering::SeqCst) { "" } else { "We use cookies\n" };
+            if n >= 3 {
+                Ok(format!("{banner}Page {n}\nFloor Lamp $49"))
+            } else {
+                Ok(format!("{banner}Page {n}\nDesk Chair $99"))
+            }
+        }
+        fn perform(&self, _: &str, a: &DAction) -> Result<(), String> {
+            match a {
+                DAction::Click { at: Pointer::Key(k), .. } if k == "cookie" => {
+                    self.accepted_cookies.store(true, Ordering::SeqCst);
+                }
+                DAction::Click { at: Pointer::Key(k), .. } if k == "buy" => {
+                    self.clicked_target.store(true, Ordering::SeqCst);
+                }
+                DAction::Wheel { .. } => {
+                    self.scrolls.fetch_add(1, Ordering::SeqCst);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        fn wait(&self, h: &str, c: &DCond, _: Duration) -> Result<bool, String> {
+            match c {
+                DCond::Text(t) => Ok(self.text(h)?.to_lowercase().contains(&t.to_lowercase())),
+                DCond::NoText(t) => Ok(!self.text(h)?.to_lowercase().contains(&t.to_lowercase())),
+                _ => Ok(false),
+            }
+        }
+        fn settle(&self, _: &str, _: Duration) {}
+        fn fingerprint(&self, _: &str) -> Result<String, String> {
+            Ok(format!("{}", self.scrolls.load(Ordering::SeqCst)))
+        }
+    }
+
+    let drv = Arc::new(FeedDriver {
+        scrolls: AtomicUsize::new(0),
+        accepted_cookies: AtomicBool::new(false),
+        clicked_target: AtomicBool::new(false),
+    });
+    let drv_c = drv.clone();
+    let e = Engine::with_foreground_blocker(
+        Config::default(),
+        Drivers {
+            web: Some(Box::new(move || Ok(drv_c.clone() as Arc<dyn Driver>))),
+            desktop: None,
+            isolate: None,
+            user: None,
+        },
+        |_| None,
+    );
+    let _ = e.driver(Kind::Tab).unwrap();
+    let id = e.register(TargetInfo {
+        kind: Kind::Tab,
+        handle: "t1".into(),
+        title: "Catalog".into(),
+        app: "https://shop.test/catalog".into(),
+    });
+
+    let out = e
+        .tool_act(
+            1,
+            &json!({
+                "target_id": id,
+                "steps": [
+                    {"op": "click", "name": "Accept cookies", "if_text": "cookies", "optional": true, "timeout_ms": 0},
+                    {"op": "click", "name": "Accept cookies", "if_text": "cookies", "timeout_ms": 50},
+                    {"op": "click", "name": "Missing Promo Close", "optional": true, "timeout_ms": 20},
+                    {"op": "scroll", "y": 600, "repeat": 8, "until": "text:Floor Lamp", "timeout_ms": 0},
+                    {"op": "scroll", "y": 600, "repeat": 5, "until": "text:Floor Lamp", "timeout_ms": 0},
+                    {"op": "click", "name": "Buy Floor Lamp", "timeout_ms": 0}
+                ]
+            }),
+        )
+        .unwrap();
+    assert!(!out.is_error, "{}", out.first_text());
+    assert!(out.first_text().starts_with("done 6/6\n"), "{}", out.first_text());
+    assert!(drv.accepted_cookies.load(Ordering::SeqCst));
+    assert_eq!(drv.scrolls.load(Ordering::SeqCst), 3, "repeat+until should stop at 3 scrolls and short-circuit the second loop at 0");
+    assert!(drv.clicked_target.load(Ordering::SeqCst));
+    assert!(out.first_text().contains("step 2: skipped (condition false)"), "{}", out.first_text());
+    assert!(out.first_text().contains("step 3: skipped optional"), "{}", out.first_text());
+    assert!(out.first_text().contains("step 4: until met after 3 repeats"), "{}", out.first_text());
+    assert!(out.first_text().contains("step 5: until already met (0 repeats)"), "{}", out.first_text());
+}
+
+#[test]
+fn optional_step_never_swallows_focus_or_security_refusals() {
+    let win = Fake::new();
+    let blocked = Engine::with_foreground_blocker(
+        Config::default(),
+        Drivers { web: None, desktop: Some(win), isolate: None, user: None },
+        |_| Some("cs2.exe is in front".into()),
+    );
+    let id = blocked.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "App".into(), app: "app.exe".into() });
+    let out = blocked
+        .tool_act(
+            1,
+            &json!({
+                "target_id": id,
+                "steps": [{"op": "click", "x": 50, "y": 50, "key": "warp", "optional": true}]
+            }),
+        )
+        .unwrap();
+    assert!(out.is_error && out.first_text().contains("refused focus-risking action"), "{}", out.first_text());
+}
+
+#[test]
+fn observe_auto_summarizes_pixel_only_targets_and_deduplicates_unchanged_frames() {
+    struct CanvasWin;
+    impl Driver for CanvasWin {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> { Ok(Vec::new()) }
+        fn close(&self, _: &str) -> Result<(), String> { Ok(()) }
+        fn snapshot(&self, _: &str, _: bool) -> Result<RawSnapshot, String> {
+            Ok(RawSnapshot { title: "Custom".into(), location: String::new(), elements: Vec::new(), offscreen: 0, scale: 1.0 })
+        }
+        fn text(&self, _: &str) -> Result<String, String> { Ok(String::new()) }
+        fn perform(&self, _: &str, _: &DAction) -> Result<(), String> { Ok(()) }
+        fn wait(&self, _: &str, _: &DCond, _: Duration) -> Result<bool, String> { Ok(false) }
+        fn settle(&self, _: &str, _: Duration) {}
+        fn fingerprint(&self, _: &str) -> Result<String, String> { Ok("fp".into()) }
+        fn capture(&self, _: &str) -> Result<Frame, String> {
+            let (w, h) = (320u32, 180u32);
+            let mut bgra = vec![240u8; (w * h * 4) as usize];
+            for y in 60..96 {
+                for x in 40..140 {
+                    let i = ((y * w + x) * 4) as usize;
+                    bgra[i] = 40;
+                    bgra[i + 1] = 80;
+                    bgra[i + 2] = 200;
+                    bgra[i + 3] = 255;
+                }
+            }
+            Ok(Frame { width: w, height: h, bgra })
+        }
+    }
+
+    let e = Engine::with_foreground_blocker(
+        Config::default(),
+        Drivers { web: None, desktop: Some(Arc::new(CanvasWin)), isolate: None, user: None },
+        |_| None,
+    );
+    let id = e.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "Custom".into(), app: "custom.exe".into() });
+    let first = e.tool_observe(1, &json!({"target_id": id})).unwrap();
+    assert!(first.first_text().contains("pixel boxes (act x,y):"), "{}", first.first_text());
+    let second = e.tool_observe(1, &json!({"target_id": id})).unwrap();
+    assert!(second.first_text().contains("pixels: unchanged"), "{}", second.first_text());
+    let forced = e.tool_observe(1, &json!({"target_id": id, "mode": "full"})).unwrap();
+    assert!(forced.first_text().contains("pixel boxes (act x,y):"), "{}", forced.first_text());
 }

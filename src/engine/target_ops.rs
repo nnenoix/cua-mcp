@@ -14,6 +14,15 @@ use crate::config::Isolate;
 use crate::model;
 use crate::session::Session;
 
+#[derive(Clone, Copy)]
+struct OpenUrlOpts<'a> {
+    session: u64,
+    kind: Kind,
+    group: Option<&'a str>,
+    read: bool,
+    trim_now: bool,
+}
+
 impl Engine {
     /// Where `target isolate` runs `app`: the mode asked for; else packaged apps and known real-input
     /// apps (`cfg.child_apps`) go to the child session when child sessions are on; else the configured mode.
@@ -78,9 +87,11 @@ impl Engine {
             if lease.is_some_and(|l| l.session != session && l.until > now) {
                 continue;
             }
-            let free = reg.reusable.contains(id)
-                || !reg.opened_by.contains_key(id)
-                || lease.is_none_or(|l| l.until <= now);
+            // Only reuse tabs owned by this session so live sessions never steal tabs from another session's group.
+            if reg.opened_by.get(id).copied() != Some(session) {
+                continue;
+            }
+            let free = reg.reusable.contains(id) || lease.is_none_or(|l| l.until <= now);
             if !free {
                 continue;
             }
@@ -129,6 +140,34 @@ impl Engine {
                 same_entry && unleased_or_reusable && idle_ok
             };
             if !still_pooled {
+                continue;
+            }
+            let _ = d.close(&info.handle);
+            drop(_g);
+            self.forget(&id);
+        }
+    }
+
+    /// Close all agent-opened `Kind::User` tabs owned by a session that just finished.
+    /// Never touches user-owned tabs (only entries in `reg.opened`).
+    pub(super) fn close_session_user_tabs(&self, tabs: Vec<(String, TargetInfo)>) {
+        if tabs.is_empty() {
+            return;
+        }
+        let Some(d) = self.running(Kind::User) else { return };
+        for (id, info) in tabs {
+            let lock = self.op_lock(&id);
+            let _g = lock_or_recover(&lock);
+            let still_owned = {
+                let reg = lock_or_recover(&self.reg);
+                reg.opened.contains(&id)
+                    && !reg.opened_by.contains_key(&id)
+                    && reg
+                        .entries
+                        .get(&id)
+                        .is_some_and(|cur| cur.kind == Kind::User && cur.handle == info.handle)
+            };
+            if !still_owned {
                 continue;
             }
             let _ = d.close(&info.handle);
@@ -218,6 +257,9 @@ impl Engine {
             }
             "user" => {
                 self.user_driver(true)?;
+                if let Some(g) = arg_str(args, "group") {
+                    self.set_session_group(sess.id, g, true);
+                }
                 self.target_list(arg_str(args, "filter"))
             }
             "attach_cdp" => {
@@ -246,9 +288,12 @@ impl Engine {
                 }
                 let read = args.get("read").and_then(Value::as_bool).unwrap_or(false);
                 let kind = if arg_str(args, "browser") == Some("user") { Kind::User } else { Kind::Tab };
+                let group = (kind == Kind::User)
+                    .then(|| self.resolve_session_group(sess.id, arg_str(args, "group"), urls.first().map(String::as_str), None));
                 let d = self.driver(kind)?;
                 if urls.len() == 1 {
-                    return self.open_or_reuse_url(sess.id, kind, &urls[0], read, d, true);
+                    let opts = OpenUrlOpts { session: sess.id, kind, group: group.as_deref(), read, trim_now: true };
+                    return self.open_or_reuse_url(&urls[0], opts, d);
                 }
                 let next = std::sync::atomic::AtomicUsize::new(0);
                 let out_slots: Mutex<Vec<Option<Result<String, String>>>> = Mutex::new(vec![None; urls.len()]);
@@ -260,13 +305,15 @@ impl Engine {
                             let next = &next;
                             let out_slots = &out_slots;
                             let urls = &urls;
+                            let group_ref = group.as_deref();
                             s.spawn(move || loop {
                                 let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                                 if idx >= urls.len() {
                                     break;
                                 }
+                                let opts = OpenUrlOpts { session: sess.id, kind, group: group_ref, read, trim_now: false };
                                 let res = self
-                                    .open_or_reuse_url(sess.id, kind, &urls[idx], read, d.clone(), false)
+                                    .open_or_reuse_url(&urls[idx], opts, d.clone())
                                     .map(|o| o.first_text().to_string());
                                 lock_or_recover(out_slots)[idx] = Some(res);
                             });
@@ -495,7 +542,7 @@ impl Engine {
     }
 
     /// Open the start target of a skill and return its id.
-    pub fn open_for_skill(&self, session: u64, start: &crate::skill::Start) -> Result<String, String> {
+    pub fn open_for_skill(&self, session: u64, skill_name: &str, start: &crate::skill::Start) -> Result<String, String> {
         let kind = start.target_kind()?;
         if kind == Kind::Window
             && let Some(why) = (self.foreground_blocker)(&self.cfg.games)
@@ -504,12 +551,20 @@ impl Engine {
         }
         let d = self.driver(kind)?;
         let info = match kind {
-            Kind::Tab | Kind::User => d.open_url(&start.open)?,
+            Kind::Tab => {
+                let _permit = self.net_guard.acquire(&start.open, false, true)?;
+                d.open_url(&start.open)?
+            }
+            Kind::User => {
+                let _permit = self.net_guard.acquire(&start.open, true, true)?;
+                let grp = self.resolve_session_group(session, None, Some(&start.open), Some(skill_name));
+                d.open_url_in_group(&start.open, Some(&grp))?
+            }
             Kind::Window | Kind::Session(_) => d.launch(&start.open, "")?,
             Kind::AppCdp => return Err("skills cannot reopen an external CDP app; attach it first with target attach_cdp".into()),
         };
         app_wait(|| d.settle(&info.handle, Duration::from_millis(SETTLE_MS)));
-        let id = self.register_opened(info);
+        let id = self.register_opened_by(info, session);
         self.lease(session, &id)?;
         Ok(id)
     }
@@ -657,16 +712,9 @@ impl Engine {
 
     /// Open `url`, or on `Kind::User` reuse an idle/reusable agent-opened tab via `Navigate` to avoid
     /// tab pile-up in the user's Chrome. Never touches tabs opened by the user themselves.
-    fn open_or_reuse_url(
-        &self,
-        session: u64,
-        kind: Kind,
-        url: &str,
-        read: bool,
-        d: Arc<dyn Driver>,
-        trim_now: bool,
-    ) -> Result<ToolOutput, String> {
-        let group = (kind == Kind::User).then(|| Self::session_group(session));
+    fn open_or_reuse_url(&self, url: &str, opts: OpenUrlOpts<'_>, d: Arc<dyn Driver>) -> Result<ToolOutput, String> {
+        let OpenUrlOpts { session, kind, group, read, trim_now } = opts;
+        let net_permit = self.net_guard.acquire(url, kind == Kind::User, true)?;
         if kind == Kind::User {
             self.reap_idle_user_tabs();
             while let Some((id, info)) = self.claim_reusable_user_tab(session, url) {
@@ -677,21 +725,24 @@ impl Engine {
                     self.forget(&id);
                     continue;
                 }
-                if let Some(ref grp) = group {
+                if let Some(grp) = group {
                     d.assign_tab_group(&info.handle, grp, true);
                 }
-                if let Err(e) = d.perform(&info.handle, &DAction::Navigate { url: url.to_string() }) {
+                let nav_res = d.perform(&info.handle, &DAction::Navigate { url: url.to_string() });
+                if let Err(e) = nav_res {
                     if !d.alive(&info.handle) {
                         drop(g);
                         self.forget(&id);
                         continue;
                     }
+                    drop(net_permit);
                     drop(g);
                     if read {
                         self.reg.lock().unwrap().reusable.insert(id.clone());
                     }
                     return Err(e);
                 }
+                drop(net_permit);
                 let out = self.render_opened_locked(session, &id, &info, d.as_ref(), read);
                 drop(g);
                 if read {
@@ -703,7 +754,8 @@ impl Engine {
                 return out;
             }
         }
-        let info = d.open_url_in_group(url, group.as_deref())?;
+        let info = d.open_url_in_group(url, group)?;
+        drop(net_permit);
         let id = self.register_opened_by(info.clone(), session);
         let _ = self.lease(session, &id);
         let lock = self.op_lock(&id);

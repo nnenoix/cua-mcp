@@ -122,6 +122,7 @@ pub(super) fn format_net_fetch_result(method: &str, v: &Value) -> Result<(String
         .filter(|u| !u.is_empty())
         .ok_or("fetch returned an opaque or URL-less response")?
         .to_string();
+    crate::net::record_global_http_status(&final_url, status.min(u16::MAX as u64) as u16, None);
     let shown = format!(
         "{} {} -> {} {}\n{}{}",
         method,
@@ -1082,7 +1083,7 @@ impl Driver for WebDriver {
         }
         match action {
             DAction::Click { at, .. }
-            | DAction::Hover { at }
+            | DAction::Hover { at, .. }
             | DAction::MouseDown { at, .. }
             | DAction::MouseUp { at, .. }
             | DAction::Drag { to: at, .. } => {

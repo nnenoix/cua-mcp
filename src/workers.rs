@@ -81,8 +81,16 @@ impl Pool {
     }
 
     pub fn effective_limit(&self) -> usize {
-        let base = self.base_limit.load(Ordering::Relaxed).clamp(1, 12);
-        if self.game_cap.load(Ordering::Relaxed) { base.min(LIMIT) } else { base }
+        let base = self.base_limit();
+        if self.is_game_capped() { base.min(LIMIT) } else { base }
+    }
+
+    pub fn base_limit(&self) -> usize {
+        self.base_limit.load(Ordering::Relaxed).clamp(1, 12)
+    }
+
+    pub fn is_game_capped(&self) -> bool {
+        self.game_cap.load(Ordering::Relaxed)
     }
 
     /// Update the configured worker concurrency ceiling (1..=12); kicks queued work if capacity rose.

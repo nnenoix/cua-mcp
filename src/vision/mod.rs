@@ -41,6 +41,66 @@ pub fn ocr_cached(id: &str, frame: &Frame, r: Region, hint: &str) -> Result<Vec<
     }
 }
 
+/// Compact zero-screenshot text summary of a pixel-only target (OpenGL/DirectX/game/canvas):
+/// fuses cached word/line OCR labels (clickable by `name` in `act`) with unlabeled interactive CV boxes.
+pub fn summarize_pixel_target(id: &str, frame: &Frame, hint: &str) -> Option<String> {
+    if frame.width < 16 || frame.height < 16 {
+        return None;
+    }
+    let full = Region { x: 0, y: 0, w: frame.width, h: frame.height };
+    let lines = ocr_cached(id, frame, full, hint).unwrap_or_default();
+    let boxes = match CACHE.read(id, Look::Boxes, frame, full, hint) {
+        Ok((Found::Boxes(b), _)) => b,
+        _ => Vec::new(),
+    };
+    if lines.is_empty() && boxes.is_empty() {
+        return None;
+    }
+    let zones = diff::detect_zones(frame);
+    let mut out = String::new();
+    if !lines.is_empty() {
+        let mut items = Vec::new();
+        for l in lines.iter().filter(|l| !l.text.trim().is_empty()).take(24) {
+            let cx = l.x + l.w / 2.0;
+            let cy = l.y + l.h / 2.0;
+            let z = diff::zone_of_point(&zones, cx, cy);
+            let label = crate::model::clip(l.text.trim(), 48).replace('"', "'");
+            items.push(format!("\"{label}\" @{cx:.0},{cy:.0} [{z}]"));
+        }
+        if !items.is_empty() {
+            let more = if lines.len() > 24 { format!(" (+{} more)", lines.len() - 24) } else { String::new() };
+            let _ = write!(out, "pixel labels (act name=\"...\"): {}{more}", items.join(" | "));
+        }
+    }
+    let unlabeled: Vec<_> = boxes
+        .iter()
+        .filter(|b| (16..=320).contains(&b.w) && (14..=120).contains(&b.h))
+        .filter(|b| {
+            let (bx0, by0, bx1, by1) = (b.x as f64, b.y as f64, (b.x + b.w) as f64, (b.y + b.h) as f64);
+            !lines.iter().any(|l| {
+                let cx = l.x + l.w / 2.0;
+                let cy = l.y + l.h / 2.0;
+                cx >= bx0 - 4.0 && cx <= bx1 + 4.0 && cy >= by0 - 4.0 && cy <= by1 + 4.0
+            })
+        })
+        .take(10)
+        .collect();
+    if !unlabeled.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        let fmt_boxes: Vec<String> = unlabeled
+            .iter()
+            .map(|b| {
+                let (cx, cy) = b.center();
+                format!("{cx},{cy} ({}x{})", b.w, b.h)
+            })
+            .collect();
+        let _ = write!(out, "pixel boxes (act x,y): {}", fmt_boxes.join(" | "));
+    }
+    (!out.is_empty()).then_some(out)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
     pub x: u32,

@@ -782,7 +782,7 @@ impl Driver for DesktopDriver {
         }
         x11.raise_and_focus(w)?;
         match action {
-            DAction::Click { at, button, count, mods } => {
+            DAction::Click { at, button, count, mods, .. } => {
                 let (rx, ry) = Self::resolve_point(&x11, w, at)?;
                 let b = x11_button(*button);
                 x11.with_mods(*mods, |s| {
@@ -794,11 +794,11 @@ impl Driver for DesktopDriver {
                     Ok(())
                 })
             }
-            DAction::Hover { at } => {
+            DAction::Hover { at, .. } => {
                 let (rx, ry) = Self::resolve_point(&x11, w, at)?;
                 x11.motion(rx, ry)
             }
-            DAction::MouseDown { at, button, mods } => {
+            DAction::MouseDown { at, button, mods, .. } => {
                 let (rx, ry) = Self::resolve_point(&x11, w, at)?;
                 let b = x11_button(*button);
                 x11.with_mods(*mods, |s| {
@@ -806,7 +806,7 @@ impl Driver for DesktopDriver {
                     s.button_ev(true, b)
                 })
             }
-            DAction::MouseUp { at, button, mods } => {
+            DAction::MouseUp { at, button, mods, .. } => {
                 let (rx, ry) = Self::resolve_point(&x11, w, at)?;
                 let b = x11_button(*button);
                 x11.with_mods(*mods, |s| {

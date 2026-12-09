@@ -84,7 +84,7 @@ impl Engine {
         let _g = lock_or_recover(&lock);
         let mode = arg_str(args, "mode").unwrap_or("auto");
         if mode == "text" {
-            let t = if let Some(find) = arg_str(args, "find") {
+            let mut t = if let Some(find) = arg_str(args, "find") {
                 if let Some((px, py)) = parse_xy_find(find) {
                     d.text_at(&info.handle, &super::Pointer::Pixel(px, py))?
                 } else {
@@ -101,6 +101,19 @@ impl Engine {
             } else {
                 d.text(&info.handle)?
             };
+            if t.trim().is_empty()
+                && matches!(info.kind, Kind::Window | Kind::Session(_) | Kind::Tab | Kind::AppCdp)
+                && let Ok(frame) = d.capture(&info.handle)
+            {
+                let full = crate::vision::Region { x: 0, y: 0, w: frame.width, h: frame.height };
+                if let Ok(lines) = crate::vision::ocr_cached(id, &frame, full, &info.title) {
+                    let joined = lines.into_iter().map(|l| l.text).filter(|s| !s.trim().is_empty()).collect::<Vec<_>>().join("\n");
+                    t = match arg_str(args, "find").filter(|f| parse_xy_find(f).is_none()) {
+                        Some(find) => filter_text_by_find(&joined, &find.to_lowercase()),
+                        None => joined,
+                    };
+                }
+            }
             let clipped = model::clip_lines(&t, TEXT_MAX);
             let more = if clipped.ends_with('…') && !t.trim_end().ends_with('…') { "\n(text clipped)" } else { "" };
             return Ok(ToolOutput::text(format!("{id} text:\n{clipped}{more}")));
@@ -138,7 +151,32 @@ impl Engine {
             return Ok(ToolOutput::text(out));
         }
         let budget = if mode == "all" { Some(12_000) } else { Some(model::FULL_BUDGET_CHARS) };
-        let mut rendered = self.render_for_budget(session, id, rev, &snap, mode == "full" || mode == "all", budget);
+        let force_full = mode == "full" || mode == "all";
+        let mut rendered = self.render_for_budget(session, id, rev, &snap, force_full, budget);
+        let pixel_only = match info.kind {
+            Kind::Window | Kind::Session(_) => crate::profile::is_pixel_only_tree(&snap.elements),
+            Kind::Tab | Kind::AppCdp => snap.elements.is_empty(),
+            Kind::User => false,
+        };
+        if pixel_only && matches!(mode, "auto" | "full") {
+            let pkey = (session, id.to_string());
+            let prev_hash = if force_full { None } else { lock_or_recover(&self.pixel_baselines).get(&pkey).copied() };
+            let remote_same = matches!(info.kind, Kind::Session(_))
+                && prev_hash.is_some_and(|ph| d.region_hash(&info.handle, None).ok() == Some(ph));
+            if remote_same {
+                let _ = writeln!(rendered, "pixels: unchanged");
+            } else if let Ok(frame) = d.capture(&info.handle) {
+                let cur_hash = crate::vision::region_hash(&frame, None);
+                if prev_hash == Some(cur_hash) {
+                    let _ = writeln!(rendered, "pixels: unchanged");
+                } else {
+                    lock_or_recover(&self.pixel_baselines).insert(pkey, cur_hash);
+                    if let Some(summary) = crate::vision::summarize_pixel_target(id, &frame, &info.title) {
+                        let _ = writeln!(rendered, "{summary}");
+                    }
+                }
+            }
+        }
         let errs = self.take_errors_for(session, id, d.as_ref(), &info.handle);
         if !errs.is_empty() {
             let _ = writeln!(rendered, "errors: {}", errs.join(" | "));
@@ -382,6 +420,10 @@ impl Engine {
         if let Some(host) = rendered_via_mirror {
             out.push_line(&format!("note: rendered via hidden agent browser (synced session for {host})"));
         }
+        if let Some(os_now) = d.desktop_state(&info.handle) {
+            let last_act = self.last_act_os.lock().unwrap().get(id).cloned();
+            out.push_line(&super::format_vision_os_summary(&os_now, last_act.as_ref()));
+        }
         Ok(out)
     }
 
@@ -450,7 +492,10 @@ impl Engine {
                         }
                     }
                 }
-                let (final_url, resp) = d.net_fetch(&info.handle, url, &method, headers, body)?;
+                let (final_url, resp) = {
+                    let _permit = self.net_guard.acquire(url, info.kind == Kind::User, true)?;
+                    d.net_fetch(&info.handle, url, &method, headers, body)?
+                };
                 let final_host = crate::net::host_of(&final_url).ok_or("fetch redirected to an invalid URL")?;
                 if !self.cfg.host_allowed(&final_host, tab_host.as_deref()) {
                     return Err(format!("fetch redirected to disallowed host {final_host} (not in net_allowlist)"));

@@ -118,9 +118,13 @@ pub struct Config {
     pub user_tab_pool: usize,
     /// Idle TTL (seconds) before unused agent-opened user Chrome tabs auto-close (0 = never).
     pub user_tab_ttl_secs: u64,
-    /// Max concurrent worker slots when no game or full-screen app owns the foreground (1..=12, default 2;
-    /// automatically capped to 2 whenever a game/full-screen app is active).
+    /// Max concurrent worker slots when no game or full-screen app is active (1..=12, default 2;
+    /// automatically capped to 2 whenever a configured game is running or any full-screen app is in front).
     pub workers_limit: usize,
+    /// Aggregate external download budget in Mbit/s before delaying parallel page admissions (default 50, ~half of a 100 Mbit/s line; 0 = unlimited).
+    pub net_max_mbps: u32,
+    /// Max concurrent navigations/fetches to the same external host (1..=12, default 3 on hidden tabs, capped to <=2 on user Chrome).
+    pub host_burst_limit: usize,
 }
 
 impl Default for Config {
@@ -160,6 +164,8 @@ impl Default for Config {
             user_tab_pool: 2,
             user_tab_ttl_secs: 180,
             workers_limit: crate::workers::LIMIT,
+            net_max_mbps: 50,
+            host_burst_limit: 3,
         }
     }
 }
@@ -262,7 +268,18 @@ impl Config {
         {
             cfg.workers_limit = n;
         }
+        if let Ok(v) = std::env::var("CUA_NET_MAX_MBPS")
+            && let Ok(n) = v.parse::<u32>()
+        {
+            cfg.net_max_mbps = n;
+        }
+        if let Ok(v) = std::env::var("CUA_HOST_BURST_LIMIT")
+            && let Ok(n) = v.parse::<usize>()
+        {
+            cfg.host_burst_limit = n;
+        }
         cfg.workers_limit = cfg.workers_limit.clamp(1, 12);
+        cfg.host_burst_limit = cfg.host_burst_limit.clamp(1, 12);
         cfg
     }
 
@@ -380,6 +397,38 @@ pub fn effective_workers_limit_from_disk(dir: &std::path::Path) -> usize {
         return n.clamp(1, 12);
     }
     read_workers_limit(dir).unwrap_or(crate::workers::LIMIT)
+}
+
+/// Effective configured `net_max_mbps` (env `CUA_NET_MAX_MBPS` overrides `<dir>/config.json`, default 50; 0 = unlimited).
+pub fn effective_net_max_mbps_from_disk(dir: &std::path::Path) -> u32 {
+    if let Ok(v) = std::env::var("CUA_NET_MAX_MBPS")
+        && let Ok(n) = v.parse::<u32>()
+    {
+        return n;
+    }
+    let path = dir.join("config.json");
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("net_max_mbps")?.as_u64())
+        .map(|n| n.min(10_000) as u32)
+        .unwrap_or(50)
+}
+
+/// Effective configured `host_burst_limit` (env `CUA_HOST_BURST_LIMIT` overrides `<dir>/config.json`, default 3).
+pub fn effective_host_burst_limit_from_disk(dir: &std::path::Path) -> usize {
+    if let Ok(v) = std::env::var("CUA_HOST_BURST_LIMIT")
+        && let Ok(n) = v.parse::<usize>()
+    {
+        return n.clamp(1, 12);
+    }
+    let path = dir.join("config.json");
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.get("host_burst_limit")?.as_u64())
+        .map(|n| (n as usize).clamp(1, 12))
+        .unwrap_or(3)
 }
 
 /// Persist `workers_limit` (`1..=12`) in `<dir>/config.json`, preserving all other keys.

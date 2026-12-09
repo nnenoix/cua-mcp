@@ -803,8 +803,8 @@ impl WebDriver {
             };
         }
         match action {
-            DAction::Click { at, button, count, mods } => self.click(handle, at, *button, *count, *mods),
-            DAction::Hover { at } => {
+            DAction::Click { at, button, count, mods, .. } => self.click(handle, at, *button, *count, *mods),
+            DAction::Hover { at, .. } => {
                 let (x, y, rect) = self.css_point(handle, at)?;
                 self.hud_at(handle, x, y, false, "наведение", rect);
                 let held = ps.data.lock().unwrap().held_buttons;
@@ -823,7 +823,7 @@ impl WebDriver {
                 };
                 self.mouse(handle, "mouseMoved", (x, y), (btn, held, 0), Mods::default())
             }
-            DAction::Drag { from, to, button, mods, duration_ms, human, relative, path } => {
+            DAction::Drag { from, to, button, mods, duration_ms, human, relative, path, .. } => {
                 if !path.is_empty() {
                     self.drag_path(handle, path, *button, *mods, *duration_ms)
                 } else if *relative {
@@ -838,8 +838,8 @@ impl WebDriver {
                     self.drag(handle, from, to, *button, *mods, *duration_ms, *human)
                 }
             }
-            DAction::MouseDown { at, button, mods } => self.mouse_down(handle, at, *button, *mods),
-            DAction::MouseUp { at, button, mods } => self.mouse_up(handle, at, *button, *mods),
+            DAction::MouseDown { at, button, mods, .. } => self.mouse_down(handle, at, *button, *mods),
+            DAction::MouseUp { at, button, mods, .. } => self.mouse_up(handle, at, *button, *mods),
             DAction::InjectFile { into, files, drop } => self.inject_files(handle, into.as_deref(), files, *drop),
             DAction::Type { into, text, keystrokes, .. } => {
                 let mut target_frame: Option<String> = None;

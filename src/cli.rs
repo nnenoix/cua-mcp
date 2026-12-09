@@ -26,6 +26,7 @@ pub const USAGE: &str = "usage: cua-mcp [stdio | serve-stdio | master | restart 
                       the child session signs in by itself from then on (--window: sign in inside the
                       session's own sign-in screen instead; --hold <min>: keep the connection that long)
   child forget        remove the saved password
+  child logoff        log off an active/orphaned background child session immediately
   child gpu-status    check Windows RDP hardware GPU policy for child sessions
   child gpu-enable    enable hardware GPU policy for child sessions (one UAC prompt)
   cdp                 list local Electron/CEF loopback CDP endpoints (e.g. Steam, VS Code)
@@ -272,6 +273,24 @@ fn child(args: &[String], inst: &Instance) -> i32 {
             }
             0
         }
+        Some("logoff") => {
+            crate::log::init("child-logoff");
+            match crate::child::session_id() {
+                None => {
+                    println!("no active child session");
+                    0
+                }
+                Some(s) => {
+                    if crate::child::log_off(std::time::Duration::from_secs(20)) {
+                        println!("child session {s} logged off");
+                        0
+                    } else {
+                        eprintln!("child session {s} could not be logged off within 20 s");
+                        1
+                    }
+                }
+            }
+        }
         Some(other) => {
             eprintln!("unknown child command '{other}'\n{USAGE}");
             2
@@ -422,6 +441,18 @@ pub fn run(args: Vec<String>) -> i32 {
                 crate::agent::AgentMode::Child
             };
             crate::agent::run_agent(&inst, mode)
+        }
+        Some("session-logoff") => {
+            #[cfg(windows)]
+            {
+                crate::log::init("agent");
+                let expected = flag(&args, "--session").and_then(|s| s.parse::<u32>().ok());
+                crate::agent::logoff_child_session_here(expected)
+            }
+            #[cfg(not(windows))]
+            {
+                0
+            }
         }
         Some("child") => {
             #[cfg(windows)]
@@ -719,8 +750,15 @@ pub fn run(args: Vec<String>) -> i32 {
                         && let Ok(v) = serde_json::from_str::<serde_json::Value>(&line)
                     {
                         let w = &v["result"]["workers"];
+                        let capped = v["result"]["workers_game_cap"].as_bool().unwrap_or(false);
+                        let base = v["result"]["workers_base_limit"].as_u64();
+                        let note = match (capped, base) {
+                            (true, Some(b)) if b > 2 => format!(" (throttled from {b} while game/fullscreen active)"),
+                            (true, _) => " (game/fullscreen cap active)".to_string(),
+                            _ => String::new(),
+                        };
                         println!(
-                            "live master workers: active={} limit={} peak={} queued={}",
+                            "live master workers: active={} limit={} peak={} queued={}{note}",
                             w["active"], w["limit"], w["peak"], w["queued"]
                         );
                     }

@@ -3,8 +3,7 @@
 
 const HOST = 'com.cua_mcp.bridge';
 const NET_KEEP = 300;
-const AGENT_GROUP_TITLE = 'cua';
-const AGENT_GROUP_COLOR = 'grey';
+const FALLBACK_GROUP_TITLE = 'Agent';
 const SESSION_GROUP_COLORS = ['purple', 'blue', 'cyan', 'green', 'orange', 'pink', 'yellow', 'red'];
 
 let port = null;
@@ -21,7 +20,8 @@ const activeTabByWindow = new Map();
 const prevActiveTabByWindow = new Map();
 const groupByTab = new Map();
 const attachedGroupByTab = new Map();
-let lastSessionGroup = AGENT_GROUP_TITLE;
+let lastSessionGroup = '';
+let groupStatePromise = null;
 
 function assertAllowedNavUrl(raw) {
   const u = String(raw == null ? '' : raw).trim();
@@ -64,17 +64,64 @@ function parseTabSession(sid) {
 }
 
 function normalizeGroupTitle(groupTitle) {
-  const s = groupTitle == null ? '' : String(groupTitle).trim();
-  return s || AGENT_GROUP_TITLE;
+  const raw = groupTitle == null ? '' : String(groupTitle);
+  const cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return FALLBACK_GROUP_TITLE;
+  return cleaned.length > 36 ? cleaned.slice(0, 35).trimEnd() + '…' : cleaned;
 }
 
 function groupColorFor(title) {
-  const m = /^cua\s*#(\d+)$/i.exec(title);
-  if (m) {
-    const n = Math.max(1, Number(m[1]));
-    return SESSION_GROUP_COLORS[(n - 1) % SESSION_GROUP_COLORS.length];
+  const s = normalizeGroupTitle(title).toLowerCase();
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619) >>> 0;
   }
-  return AGENT_GROUP_COLOR;
+  return SESSION_GROUP_COLORS[h % SESSION_GROUP_COLORS.length];
+}
+
+function loadGroupState() {
+  if (groupStatePromise) return groupStatePromise;
+  groupStatePromise = (async () => {
+    try {
+      const data = await chrome.storage.session.get('groupState');
+      const st = data && data.groupState;
+      if (st && typeof st === 'object') {
+        if (Array.isArray(st.byTab)) {
+          for (const pair of st.byTab) {
+            if (Array.isArray(pair) && Number.isFinite(pair[0]) && typeof pair[1] === 'string' && !groupByTab.has(pair[0])) {
+              groupByTab.set(pair[0], pair[1]);
+            }
+          }
+        }
+        if (Array.isArray(st.attached)) {
+          for (const pair of st.attached) {
+            if (Array.isArray(pair) && Number.isFinite(pair[0]) && typeof pair[1] === 'string' && !attachedGroupByTab.has(pair[0])) {
+              attachedGroupByTab.set(pair[0], pair[1]);
+            }
+          }
+        }
+        if (!lastSessionGroup && typeof st.last === 'string' && st.last.trim()) {
+          lastSessionGroup = st.last.trim();
+        }
+      }
+    } catch (e) {}
+  })();
+  return groupStatePromise;
+}
+
+function persistGroupState() {
+  try {
+    chrome.storage.session
+      .set({
+        groupState: {
+          byTab: Array.from(groupByTab.entries()),
+          attached: Array.from(attachedGroupByTab.entries()),
+          last: lastSessionGroup,
+        },
+      })
+      .catch(() => {});
+  } catch (e) {}
 }
 
 chrome.tabs.query({ active: true }).then((tabs) => {
@@ -103,14 +150,15 @@ async function pickAgentWindow(groupTitle) {
         const hit = wins.find((w) => w.id === exact[0].windowId);
         if (hit) return hit;
       }
-      const allGroups = await chrome.tabGroups.query({});
-      const anyCua = (allGroups || []).find((g) => g.title && /^cua(\s*#\d+)?$/i.test(g.title));
-      if (anyCua) {
-        const hit = wins.find((w) => w.id === anyCua.windowId);
-        if (hit) return hit;
-      }
     } catch (e) {}
   }
+  try {
+    const opened = await getOpenedSet();
+    if (opened.size > 0) {
+      const hit = wins.find((w) => Array.isArray(w.tabs) && w.tabs.some((t) => t.id != null && opened.has(t.id)));
+      if (hit) return hit;
+    }
+  } catch (e) {}
   const focused = wins.find((w) => w.focused);
   if (focused) return focused;
   return wins.slice().sort((a, b) => (b.tabs ? b.tabs.length : 0) - (a.tabs ? a.tabs.length : 0))[0];
@@ -122,9 +170,13 @@ function groupAgentTab(tab, groupTitle) {
   }
   const title = normalizeGroupTitle(groupTitle);
   groupByTab.set(tab.id, title);
-  if (title !== AGENT_GROUP_TITLE) lastSessionGroup = title;
+  if (title !== FALLBACK_GROUP_TITLE) lastSessionGroup = title;
   const run = async () => {
     try {
+      await loadGroupState();
+      groupByTab.set(tab.id, title);
+      if (title !== FALLBACK_GROUP_TITLE) lastSessionGroup = title;
+      persistGroupState();
       const fresh = await chrome.tabs.get(tab.id).catch(() => null);
       if (!fresh || fresh.id == null || fresh.windowId == null) return;
       const groups = await chrome.tabGroups.query({ windowId: fresh.windowId, title });
@@ -351,11 +403,18 @@ chrome.tabs.onCreated.addListener(async (tab) => {
         await chrome.tabs.update(prev, { active: true }).catch(() => {});
       }
     }
-    const groupTitle =
-      groupByTab.get(tab.openerTabId) ||
+    await loadGroupState();
+    let groupTitle =
       attachedGroupByTab.get(tab.openerTabId) ||
-      lastSessionGroup ||
-      AGENT_GROUP_TITLE;
+      groupByTab.get(tab.openerTabId) ||
+      '';
+    if (!groupTitle && fromAgentTab && opener && opener.groupId != null && opener.groupId !== -1 && chrome.tabGroups) {
+      const g = await chrome.tabGroups.get(opener.groupId).catch(() => null);
+      if (g && g.title && g.title.trim()) groupTitle = g.title.trim();
+    }
+    if (!groupTitle) {
+      groupTitle = lastSessionGroup || FALLBACK_GROUP_TITLE;
+    }
     await groupAgentTab(tab, groupTitle);
   } catch (e) {}
 });
@@ -366,8 +425,12 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   dropChildSessionsFor(tabId);
   unmarkOpened(tabId);
   netByTab.delete(tabId);
-  groupByTab.delete(tabId);
-  attachedGroupByTab.delete(tabId);
+  loadGroupState()
+    .then(() => {
+      const changed = groupByTab.delete(tabId) | attachedGroupByTab.delete(tabId);
+      if (changed) persistGroupState();
+    })
+    .catch(() => {});
   if (sid) emitDetached(sid);
 });
 
@@ -389,7 +452,7 @@ function connect() {
   });
   try {
     port.postMessage({
-      hello: { version: '0.3.7', browser: navigator.userAgent, cdp: !!chrome.debugger },
+      hello: { version: '0.3.8', browser: navigator.userAgent, cdp: !!chrome.debugger },
     });
   } catch (e) {}
 }
@@ -536,9 +599,11 @@ async function handleCdp(method, params, sessionId) {
     case 'Cua.setTabGroup': {
       const tabId = Number(params.targetId);
       if (!Number.isFinite(tabId)) return { ok: false };
+      await loadGroupState();
       const title = normalizeGroupTitle(params.group);
       attachedGroupByTab.set(tabId, title);
-      if (title !== AGENT_GROUP_TITLE) lastSessionGroup = title;
+      if (title !== FALLBACK_GROUP_TITLE) lastSessionGroup = title;
+      persistGroupState();
       if (params.move) {
         const set = await getOpenedSet();
         if (set.has(tabId)) {
@@ -795,9 +860,11 @@ async function dispatch(m, p) {
     case 'set_tab_group': {
       const tabId = Number(p.h);
       if (!Number.isFinite(tabId)) return false;
+      await loadGroupState();
       const title = normalizeGroupTitle(p.group);
       attachedGroupByTab.set(tabId, title);
-      if (title !== AGENT_GROUP_TITLE) lastSessionGroup = title;
+      if (title !== FALLBACK_GROUP_TITLE) lastSessionGroup = title;
+      persistGroupState();
       if (p.move) {
         const set = await getOpenedSet();
         if (set.has(tabId)) {

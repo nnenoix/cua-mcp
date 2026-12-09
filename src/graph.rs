@@ -273,10 +273,15 @@ pub fn edges_to_steps(edges: &[Edge]) -> Vec<Step> {
         .filter_map(|e| match e.op.as_str() {
             "click" => e.name.as_ref().map(|n| Step {
                 op: Op::Click,
-                action: Action::Click { at: Point::Named(n.clone()), button: Button::Left, count: 1, mods: Mods::default() },
+                action: Action::Click { at: Point::Named(n.clone()), button: Button::Left, count: 1, mods: Mods::default(), warp: false },
                 expect: None,
                 timeout_ms: None,
                 target_id: None,
+                if_text: None,
+                if_not_text: None,
+                optional: false,
+                repeat: None,
+                until: None,
             }),
             "select" => e.name.as_ref().map(|n| Step {
                 op: Op::Select,
@@ -284,6 +289,11 @@ pub fn edges_to_steps(edges: &[Edge]) -> Vec<Step> {
                 expect: None,
                 timeout_ms: None,
                 target_id: None,
+                if_text: None,
+                if_not_text: None,
+                optional: false,
+                repeat: None,
+                until: None,
             }),
             _ => None,
         })
@@ -379,10 +389,15 @@ mod tests {
     fn click_step(name: &str) -> Step {
         Step {
             op: Op::Click,
-            action: Action::Click { at: Point::Named(name.into()), button: Button::Left, count: 1, mods: Mods::default() },
+            action: Action::Click { at: Point::Named(name.into()), button: Button::Left, count: 1, mods: Mods::default(), warp: false },
             expect: None,
             timeout_ms: None,
             target_id: None,
+            if_text: None,
+            if_not_text: None,
+            optional: false,
+            repeat: None,
+            until: None,
         }
     }
 

@@ -187,6 +187,8 @@ impl Session {
                         "targets": self.engine.active_targets(),
                         "uptime_s": self.engine.started.elapsed().as_secs(),
                         "workers": crate::workers::POOL.stats(),
+                        "workers_game_cap": crate::workers::POOL.is_game_capped(),
+                        "workers_base_limit": crate::workers::POOL.base_limit(),
                         "working_set": u.working_set,
                         "private_bytes": u.private_bytes,
                         "handles": u.handles,
@@ -317,6 +319,14 @@ impl Session {
             .lines()
             .find(|l| l.starts_with("captcha:") || l.starts_with("captcha grid") || l.starts_with("captcha challenge"))
             .map(|l| crate::model::clip(l, 120));
+        let os_line = first_text
+            .lines()
+            .find(|l| l.starts_with("os: "))
+            .map(|l| crate::model::clip(l, 220));
+        let pixel_line = first_text
+            .lines()
+            .find(|l| l.starts_with("pixel:") || l.starts_with("pixel changed"))
+            .map(|l| crate::model::clip(l, 160));
         let target_id = args.get("target_id").and_then(Value::as_str).unwrap_or("");
         let target_part = if target_id.is_empty() { String::new() } else { format!(" target={target_id}") };
         let img_part = if images.is_empty() {
@@ -327,12 +337,25 @@ impl Session {
         let steps_part = compact_steps_label(&args);
         let extra = if out.is_error {
             format!(" | err: {}", crate::model::clip(&err_text, 200))
-        } else if let Some(ref cap) = captcha_line {
-            format!(" | {summary} | {cap}")
-        } else if !summary.is_empty() {
-            format!(" | {summary}")
         } else {
-            String::new()
+            let mut parts: Vec<String> = Vec::new();
+            if !summary.is_empty() {
+                parts.push(summary.clone());
+            }
+            if let Some(ref cap) = captcha_line {
+                parts.push(cap.clone());
+            }
+            if let Some(ref os) = os_line {
+                parts.push(os.clone());
+            }
+            if let Some(ref px) = pixel_line {
+                parts.push(px.clone());
+            }
+            if parts.is_empty() {
+                String::new()
+            } else {
+                format!(" | {}", parts.join(" | "))
+            }
         };
         crate::log!(
             "session {} tool {key}{target_part} {total_ms}ms (wait={app_wait_ms}ms eng={engine_ms}ms) err={}{steps_part}{img_part}{extra}",
@@ -363,6 +386,12 @@ impl Session {
         }
         if let Some(cap) = captcha_line {
             trace["captcha"] = Value::from(cap);
+        }
+        if let Some(os) = os_line {
+            trace["os"] = Value::from(os);
+        }
+        if let Some(px) = pixel_line {
+            trace["pixel"] = Value::from(px);
         }
         if out.is_error {
             trace["error"] = Value::from(err_text);
@@ -618,7 +647,7 @@ pub const INSTRUCTIONS: &str = "\
 cua-mcp drives browsers and Windows apps in the background without stealing focus or the user's mouse.
 
 Targets (pick the right prefix and respect its limits):
-- u* (user Chrome): target user / open_url browser=\"user\". Live cookies and tabs, stealth lazy Runtime, auto-detaches when idle. Mail/messages read-only without explicit user confirmation; never close user-owned tabs.
+- u* (user Chrome): target user / open_url browser=\"user\" (pass short group=\"task/session name\" so Chrome tab groups are clearly titled; agent tabs close when the session ends). Live cookies and tabs, stealth lazy Runtime, auto-detaches when idle. Mail/messages read-only without explicit user confirmation; never close user-owned tabs.
 - t* (agent Chrome): open_url (or urls[] up to 12). Clean hidden browser; close your own t* tabs when done.
 - c* (Electron/CEF CDP): target attach_cdp (auto-discovers Steam/VS Code and cua-launched Chromium/Electron apps). Full background in-renderer input without OS mouse.
 - w* (open desktop windows): target list. UIA clicks, typing, menus. CANNOT send modifier hotkeys (Ctrl+...), drag, or close user-owned windows. For hotkeys/drag on launched apps use isolate=\"child\"; on already-open non-game apps use opt-in vfocus + vfocus_detach.
@@ -626,11 +655,13 @@ Targets (pick the right prefix and respect its limits):
 
 Workflow:
 - Do not call observe right after act: act already returns element deltas, new text, errors and downloads.
-- Batch 5-15 steps in one act. For multi-target work in one call, pass target_ids[] to observe, apps[] to target launch/isolate, or per-step target_id + parallel:true in act (distinct targets run concurrently while child targets serialize cleanly). Use name across screen transitions (resolved at step time, waits up to 2s); use id only within the current rev.
-- Prefer net fetch over UI pagination, skill goto for learned screens, vision mode=\"ocr\" with region for 1-turn text inside images/screenshots, and vision mode=\"crop\" only for visual/layout/canvas inspection.
+- Collapse multi-screen flows into ONE act call (5-20 steps) using if_text/if_not_text, optional:true (banners/modals), repeat+until loops (pagination/scroll-until-found), and timeout_ms:0 on static checkboxes/inputs. For multi-target work in one call, pass target_ids[] to observe, apps[] to target launch/isolate, or per-step target_id + parallel:true in act. Use name across screen transitions (waits up to 2s; auto-falls back to local OCR on pixel-only desktop/game windows and pure <canvas> tabs); use id only within the current rev.
+- On pixel-only apps/games/<canvas> tabs, observe already returns cached local `pixel labels` (clickable via name=\"...\") and `pixel boxes` without screenshots — use vision mode=\"crop\" only when human visual inspection (layout bugs, photos, 3D geometry, CAPTCHAs) is genuinely required. Prefer net fetch over UI pagination and skill run/goto for repeat routes.
 
 Recipes (act steps):
-- Click: {\"op\":\"click\",\"name\":\"Sign in\"}
+- Click / fast no-settle click: {\"op\":\"click\",\"name\":\"Remember me\",\"timeout_ms\":0}, {\"op\":\"click\",\"name\":\"Sign in\"}
+- Conditional / optional banner dismiss: {\"op\":\"click\",\"name\":\"Accept all\",\"if_text\":\"cookies\",\"optional\":true,\"timeout_ms\":0}
+- Scroll/paginate loop in 1 turn: {\"op\":\"scroll\",\"x\":900,\"y\":500,\"to_y\":1000,\"repeat\":10,\"until\":\"text:Order #42\"}
 - Type + submit: {\"op\":\"type\",\"name\":\"Email\",\"text\":\"a@b.com\",\"key\":\"clear+Enter\"}
 - Select (dropdown or radio group): {\"op\":\"select\",\"name\":\"Delivery\",\"text\":\"Courier\"}
 - Navigate: {\"op\":\"navigate\",\"text\":\"https://example.com\"} (or back/forward/reload)

@@ -754,7 +754,7 @@ fn detect_with_retry<H: DetectHelper>(
 
 #[cfg(windows)]
 fn game_running(games: &[String]) -> bool {
-    !games.is_empty() && crate::win::running_processes().iter().any(|(_, n)| games.iter().any(|g| g.eq_ignore_ascii_case(n)))
+    crate::hud::running_game(games).is_some()
 }
 
 #[cfg(windows)]

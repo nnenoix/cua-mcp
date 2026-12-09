@@ -71,6 +71,10 @@ pub struct DesktopDriver {
     vfocus: Mutex<HashMap<String, Arc<vfocus::VFocusClient>>>,
     /// Per-window concise feedback from the last `perform` (e.g. UIA scroll percentage telemetry).
     action_notes: Mutex<HashMap<String, String>>,
+    /// Modifiers currently held down on a window via `DAction::KeyDown` (background posted mode).
+    pub(super) agent_held_mods: Mutex<HashMap<String, crate::steps::Mods>>,
+    /// Last `GetLastInputInfo().dwTime` tick sanitized per `(top_hwnd, target_hwnd)`.
+    pub(super) cleared_mod_tick: Mutex<HashMap<(isize, isize), u32>>,
 }
 
 struct Reach {
@@ -155,6 +159,8 @@ impl DesktopDriver {
             launch_notes: Mutex::new(HashMap::new()),
             vfocus: Mutex::new(HashMap::new()),
             action_notes: Mutex::new(HashMap::new()),
+            agent_held_mods: Mutex::new(HashMap::new()),
+            cleared_mod_tick: Mutex::new(HashMap::new()),
         })
     }
 
@@ -176,6 +182,22 @@ impl DesktopDriver {
     /// get real keyboard and mouse input.
     pub fn with_real_input() -> Result<DesktopDriver, String> {
         Ok(DesktopDriver { real_input: true, ..DesktopDriver::new()? })
+    }
+
+    pub(super) fn append_action_note(&self, handle: &str, note: String) {
+        if note.is_empty() {
+            return;
+        }
+        let mut map = self.action_notes.lock().unwrap_or_else(|e| e.into_inner());
+        match map.get_mut(handle) {
+            Some(existing) if !existing.is_empty() => {
+                existing.push_str("; ");
+                existing.push_str(&note);
+            }
+            _ => {
+                map.insert(handle.to_string(), note);
+            }
+        }
     }
 
     fn check(&self, handle: &str, cond: &DCond) -> Result<bool, String> {
@@ -237,11 +259,16 @@ impl Driver for DesktopDriver {
     }
 
     fn forget(&self, handle: &str) {
+        let top_raw = win::hwnd_from(handle).map(|h| h.0 as isize);
         self.reach.lock().unwrap().remove(handle);
         self.guarded.lock().unwrap().remove(handle);
         self.launched_packages.lock().unwrap().remove(handle);
         self.launch_notes.lock().unwrap().remove(handle);
         self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
+        self.agent_held_mods.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
+        if let Some(raw) = top_raw {
+            self.cleared_mod_tick.lock().unwrap_or_else(|e| e.into_inner()).retain(|(t, _), _| *t != raw);
+        }
         let vf = self.vfocus.lock().unwrap().remove(handle);
         if let Some(vf) = vf {
             let _ = vf.detach();
@@ -353,6 +380,42 @@ impl Driver for DesktopDriver {
         self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle)
     }
 
+    fn desktop_state(&self, handle: &str) -> Option<crate::engine::DesktopState> {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, GetForegroundWindow, IsWindowVisible};
+
+        if self.real_input || !users_desktop(&win::thread_desktop()) {
+            return None;
+        }
+        let h = win::hwnd_from(handle)?;
+        let fg = unsafe { GetForegroundWindow() };
+        let fg_app = if fg.is_invalid() {
+            String::new()
+        } else {
+            let pid = win::content_pid(fg);
+            let path = win::process_path(win::pid_of(fg));
+            resolved_app_name(pid, &path)
+        };
+        let mut lii = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        let last_input_tick = if unsafe { GetLastInputInfo(&mut lii) }.as_bool() { lii.dwTime } else { 0 };
+        let now_tick = unsafe { GetTickCount() };
+        let mut pt = POINT::default();
+        let cursor = unsafe { GetCursorPos(&mut pt) }.is_ok().then_some((pt.x, pt.y));
+        Some(crate::engine::DesktopState {
+            target_is_fg: !fg.is_invalid() && fg == h,
+            fg_hwnd: fg.0 as isize,
+            fg_app,
+            target_hwnd: h.0 as isize,
+            target_minimized: win::is_minimized(h),
+            target_visible: unsafe { IsWindowVisible(h) }.as_bool(),
+            last_input_tick,
+            now_tick,
+            cursor,
+        })
+    }
+
     fn perform(&self, handle: &str, action: &DAction) -> Result<(), String> {
         self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
         let h = win::hwnd_from(handle);
@@ -368,7 +431,7 @@ impl Driver for DesktopDriver {
             }
         }
         // Before `acting`, so settling counts from the action and not from the wait.
-        self.yield_to_user_mouse(handle, action);
+        self.guard_user_input(handle, action)?;
         if let Some(h) = h {
             self.before.lock().unwrap().insert(handle.to_string(), win::child_fingerprint(h));
             events::acting(h);
@@ -429,7 +492,7 @@ impl Driver for DesktopDriver {
         };
         match action {
             DAction::Click { at, .. }
-            | DAction::Hover { at }
+            | DAction::Hover { at, .. }
             | DAction::MouseDown { at, .. }
             | DAction::MouseUp { at, .. }
             | DAction::Drag { to: at, .. } => {

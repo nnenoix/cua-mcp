@@ -19,22 +19,45 @@ pub fn list() -> Value {
     } else {
         "boxes | ocr | crop (WebP/JPEG <=1280px)"
     };
+    let step_props = json!({
+        "op": {"type": "string", "enum": Op::ALL},
+        "target_id": {"type": "string"},
+        "id": {"type": "integer"},
+        "name": {"type": "string", "description": "Label (waits 2s)"},
+        "x": {"type": "number", "description": "Px X / dx"},
+        "y": {"type": "number", "description": "Px Y / dy (>0 down)"},
+        "to_id": {"type": "integer"},
+        "to_name": {"type": "string"},
+        "to_x": {"type": "number", "description": "Drag/scroll X (or dx with key:rel)"},
+        "to_y": {"type": "number", "description": "Drag/scroll Y (or dy)"},
+        "path": {"type": "array", "description": "Polyline [[x,y],...]", "items": {"type": "array", "items": {"type": "number"}}},
+        "text": {"type": "string", "description": "Text, option, path, URL|back|forward|reload, or read label"},
+        "key": {"type": "string", "description": "key: Ctrl+S/Down*5/F1-24/Numpad*; type: clear|keys|gen_password|saved_password|paste_file|drop_file|Enter; click: mods|triple|back|forward|warp; drag: mods|rel; clipboard: paste"},
+        "timeout_ms": {"type": "integer", "description": "Wait/drag ms (0=no settle)"},
+        "expect": {"type": "string", "description": "text:,notext:,url:,title:,exists:<id>,gone:<id>,value:<id>=,changed,pixel_changed,pixel:x,y,w,h"},
+        "if_text": {"type": "string", "description": "Run if text matches"},
+        "if_not_text": {"type": "string", "description": "Skip if text matches"},
+        "optional": {"type": "boolean", "description": "Skip on fail"},
+        "repeat": {"type": "integer", "description": "1..25"},
+        "until": {"type": "string", "description": "Stop repeat on expect"}
+    });
     json!([
         {
             "name": "target",
-            "description": "Manage targets: t* agent Chrome, u* user Chrome, c* Electron/CEF CDP, w* desktop, s* isolated.",
+            "description": "Targets: t* agent Chrome, u* user Chrome, c* app CDP, w* desktop, s* isolated.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["list", "open_url", "launch", "close", "isolate", "resize", "user", "attach_cdp", "vfocus", "vfocus_detach", "allow_captcha"], "description": "vfocus=opt-in w*; allow_captcha=only after user chat approval"},
+                    "action": {"type": "string", "enum": ["list", "open_url", "launch", "close", "isolate", "resize", "user", "attach_cdp", "vfocus", "vfocus_detach", "allow_captcha"], "description": "vfocus=opt-in w*; allow_captcha=after user approval"},
                     "target_id": {"type": "string", "description": "t1/u2/c3/w4/s5; isolate promotes desktop->child"},
                     "target_ids": {"type": "array", "items": {"type": "string"}},
                     "url": {"type": "string", "description": "open_url URL or attach_cdp 127.0.0.1:port"},
-                    "urls": {"type": "array", "items": {"type": "string"}, "description": "Up to 12 parallel URLs"},
+                    "urls": {"type": "array", "items": {"type": "string"}, "description": "<=12 URLs"},
                     "read": {"type": "boolean", "description": "Return initial observe"},
                     "browser": {"type": "string", "enum": ["agent", "user"], "description": "user=live Chrome; agent=hidden"},
+                    "group": {"type": "string", "description": "Tab group title"},
                     "app": {"type": "string", "description": "exe, name, or AppUserModelID"},
-                    "apps": {"type": "array", "items": {"type": "string"}, "description": "Up to 8 parallel apps"},
+                    "apps": {"type": "array", "items": {"type": "string"}, "description": "<=8 apps"},
                     "args": {"type": "string"},
                     "isolate": {"type": "string", "enum": ["desktop", "child", "none"], "description": "child=SendInput/hotkeys/drag/UWP/DX; desktop=hidden"},
                     "size": {"type": "string", "description": "\"WxH [mobile] [@2x]\" or reset"},
@@ -45,12 +68,12 @@ pub fn list() -> Value {
         },
         {
             "name": "observe",
-            "description": "Elements as [id] role \"name\" =val (rev N); repeats return delta+errors. Skip right after act.",
+            "description": "Elements [id] role \"name\" =val (rev N); repeats return delta+errors. Skip after act.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_id": {"type": "string"},
-                    "target_ids": {"type": "array", "items": {"type": "string"}, "description": "Up to 12 parallel targets"},
+                    "target_ids": {"type": "array", "items": {"type": "string"}, "description": "<=12 targets"},
                     "mode": {"type": "string", "enum": ["auto", "full", "all", "text", "layout", "console"], "description": "auto|full|all(+offscreen)|text|layout|console"},
                     "find": {"type": "string", "description": "Filter name/value (or text scope name/\"x,y\")"}
                 },
@@ -59,35 +82,19 @@ pub fn list() -> Value {
         },
         {
             "name": "act",
-            "description": "Run steps without focus steal (multi-target via step target_id + parallel=true); returns delta, text, errors, downloads.",
+            "description": "Run steps without focus steal; returns delta, text, errors, downloads.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target_id": {"type": "string", "description": "Default target"},
+                    "target_id": {"type": "string"},
                     "rev": {"type": "integer", "description": "Guard id steps"},
-                    "parallel": {"type": "boolean", "description": "Run distinct targets concurrently"},
+                    "parallel": {"type": "boolean", "description": "Concurrent targets"},
                     "steps": {
                         "type": "array",
-                        "description": "5-15 steps, e.g. [{\"op\":\"type\",\"name\":\"Email\",\"text\":\"a@b.com\",\"key\":\"clear+Enter\"}]",
+                        "description": "5-20 steps, e.g. [{\"op\":\"click\",\"name\":\"Sign in\"}]",
                         "items": {
                             "type": "object",
-                            "properties": {
-                                "op": {"type": "string", "enum": Op::ALL},
-                                "target_id": {"type": "string", "description": "Step target override"},
-                                "id": {"type": "integer", "description": "Observe id"},
-                                "name": {"type": "string", "description": "Resolved at step time (waits 2s)"},
-                                "x": {"type": "number", "description": "Px X or wheel dx"},
-                                "y": {"type": "number", "description": "Px Y or wheel dy (>0 down)"},
-                                "to_id": {"type": "integer"},
-                                "to_name": {"type": "string"},
-                                "to_x": {"type": "number", "description": "Drag X (or signed dx with key:\"rel\") or scroll dx"},
-                                "to_y": {"type": "number", "description": "Drag Y (or signed dy with key:\"rel\") or scroll dy"},
-                                "path": {"type": "array", "description": "Drag polyline [[x,y], ...] (2..256 pts) for strokes/curves", "items": {"type": "array", "items": {"type": "number"}}},
-                                "text": {"type": "string", "description": "Text, option, file path, URL|back|forward|reload, or read label"},
-                                "key": {"type": "string", "description": "key: Ctrl+S/Down*5/F1-24/Numpad*; type: clear|keys|gen_password|saved_password|paste_file|drop_file|Enter; click: mods|triple|back|forward; drag: mods|rel; clipboard: paste"},
-                                "timeout_ms": {"type": "integer", "description": "Wait or drag ms"},
-                                "expect": {"type": "string", "description": "text:,notext:,url:,title:,exists:<id>,gone:<id>,value:<id>=,changed,pixel_changed,pixel:x,y,w,h"}
-                            },
+                            "properties": step_props,
                             "required": ["op"]
                         }
                     }
@@ -97,7 +104,7 @@ pub fn list() -> Value {
         },
         {
             "name": "vision",
-            "description": "Pixels for canvas, games, custom UI and visual checks (target px for act x,y).",
+            "description": "Pixels for canvas/games/custom UI (target px for act x,y).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -110,7 +117,7 @@ pub fn list() -> Value {
         },
         {
             "name": "net",
-            "description": "Tab network & downloads (allowlisted; non-GET confirms). Prefer fetch over pagination.",
+            "description": "Tab network & downloads (allowlisted; non-GET confirms). Prefer fetch.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

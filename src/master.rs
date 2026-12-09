@@ -322,22 +322,26 @@ pub fn run_proxy(inst: &Instance) -> i32 {
     0
 }
 
-/// Remove leftover unlocked `*.old` / `*.old.<digits>` backup binaries in our install directory.
+pub(crate) fn is_backup_binary_name(own_name: &str, candidate: &str) -> bool {
+    let own = own_name.to_ascii_lowercase();
+    let cand = candidate.to_ascii_lowercase();
+    if own.is_empty() || cand == own {
+        return false;
+    }
+    let stem = own.strip_suffix(".exe").unwrap_or(&own);
+    !stem.is_empty() && cand.starts_with(stem) && (cand.contains(".old") || cand.contains(".prev"))
+}
+
+/// Remove leftover unlocked `*.old*` / `*.prev*` hot-swap backup binaries in our install directory.
 pub fn cleanup_old_binaries() {
     let Ok(me) = std::env::current_exe() else { return };
     let (Some(dir), Some(own_name)) = (me.parent(), me.file_name().and_then(|n| n.to_str())) else {
         return;
     };
-    let prefix = format!("{}.old", own_name.to_ascii_lowercase());
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        let is_backup = name == prefix
-            || name
-                .strip_prefix(&prefix)
-                .and_then(|r| r.strip_prefix('.'))
-                .is_some_and(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
-        if is_backup {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_backup_binary_name(own_name, &name) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -614,27 +618,43 @@ pub fn spawn_master(inst: &Instance) -> Result<(), String> {
 
 #[cfg(windows)]
 fn create_process(cmd: &str, dir: &str, flags: PROCESS_CREATION_FLAGS) -> Result<u32, String> {
-    let mut cmdw: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
-    let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
-    let mut pi = PROCESS_INFORMATION::default();
-    unsafe {
-        CreateProcessW(
-            None,
-            Some(PWSTR(cmdw.as_mut_ptr())),
-            None,
-            None,
-            false,
-            flags,
-            None,
-            &HSTRING::from(dir),
-            &si,
-            &mut pi,
-        )
-        .map_err(|e| e.to_string())?;
-        let _ = CloseHandle(pi.hThread);
-        let _ = CloseHandle(pi.hProcess);
+    let run = |desktop: Option<&str>| -> Result<u32, String> {
+        let mut cmdw: Vec<u16> = cmd.encode_utf16().chain(Some(0)).collect();
+        let mut desk: Vec<u16> = desktop.map(|d| d.encode_utf16().chain(Some(0)).collect()).unwrap_or_default();
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: if desk.is_empty() { PWSTR::null() } else { PWSTR(desk.as_mut_ptr()) },
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        unsafe {
+            CreateProcessW(
+                None,
+                Some(PWSTR(cmdw.as_mut_ptr())),
+                None,
+                None,
+                false,
+                flags,
+                None,
+                &HSTRING::from(dir),
+                &si,
+                &mut pi,
+            )
+            .map_err(|e| e.to_string())?;
+            let _ = CloseHandle(pi.hThread);
+            let _ = CloseHandle(pi.hProcess);
+        }
+        Ok(pi.dwProcessId)
+    };
+    // Always bind the interactive session's master to `WinSta0\Default` even if spawned from a
+    // sandboxed helper desktop (e.g. `exebox-*`), falling back to inherited desktop if restricted.
+    if crate::win::current_session() != 0
+        && !crate::win::thread_desktop().eq_ignore_ascii_case("Default")
+        && let Ok(pid) = run(Some(r"WinSta0\Default"))
+    {
+        return Ok(pid);
     }
-    Ok(pi.dwProcessId)
+    run(None)
 }
 
 #[cfg(windows)]
@@ -658,6 +678,7 @@ pub fn wmi_create(cmd: &str, dir: &str) -> Result<u32, String> {
         startup.Put(w!("ShowWindow"), 0, &VARIANT::from(0i32), 0).map_err(|e| format!("ShowWindow: {e}"))?;
         startup.Put(w!("CreateFlags"), 0, &VARIANT::from(8i32), 0).map_err(|e| format!("CreateFlags: {e}"))?;
         startup.Put(w!("PriorityClass"), 0, &VARIANT::from(0x4000i32), 0).map_err(|e| format!("PriorityClass: {e}"))?;
+        let _ = startup.Put(w!("WinstationDesktop"), 0, &VARIANT::from(BSTR::from(r"WinSta0\Default")), 0);
         let class = get("Win32_Process")?;
         let mut in_sig: Option<IWbemClassObject> = None;
         class.GetMethod(w!("Create"), 0, &mut in_sig, std::ptr::null_mut()).map_err(|e| format!("GetMethod: {e}"))?;
@@ -776,7 +797,8 @@ pub fn run_master(inst: &Instance, build: impl FnOnce(Config) -> Arc<Engine>) ->
     };
     let cfg = Config::load();
     crate::workers::POOL.set_base_limit(cfg.workers_limit);
-    crate::workers::POOL.set_game_cap(crate::hud::foreground_blocker(&cfg.games).is_some());
+    crate::workers::POOL.set_game_cap(crate::hud::resource_cap_reason(&cfg.games).is_some());
+    crate::net::update_global_limits(cfg.net_max_mbps, cfg.host_burst_limit);
     let idle_exit = cfg.idle_exit_secs;
     let child_idle = cfg.child_idle_secs;
     let http_port = cfg.http_port;
@@ -871,13 +893,19 @@ fn idle_watch(
     let mut last_cfg_mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
     loop {
         std::thread::sleep(fast_tick);
-        crate::workers::POOL.set_game_cap(engine.is_game_foreground());
+        crate::workers::POOL.set_game_cap(engine.resource_cap_active());
         let cur_mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
         if cur_mtime != last_cfg_mtime {
             last_cfg_mtime = cur_mtime;
-            let new_lim = crate::config::effective_workers_limit_from_disk(&crate::config::data_dir_path());
+            let data_dir = crate::config::data_dir_path();
+            let new_lim = crate::config::effective_workers_limit_from_disk(&data_dir);
+            let new_mbps = crate::config::effective_net_max_mbps_from_disk(&data_dir);
+            let new_host_burst = crate::config::effective_host_burst_limit_from_disk(&data_dir);
             crate::workers::POOL.set_base_limit(new_lim);
-            crate::log!("reloaded workers_limit={new_lim} from config.json");
+            crate::net::update_global_limits(new_mbps, new_host_burst);
+            crate::log!(
+                "reloaded workers_limit={new_lim} net_max_mbps={new_mbps} host_burst_limit={new_host_burst} from config.json"
+            );
         }
         if last_full.elapsed() < tick {
             continue;
@@ -900,8 +928,12 @@ fn idle_watch(
                     && calls2 == 0
                     && engine.held_child_targets() == 0
                 {
-                    crate::log!("child session idle for {}s with no child targets; logging off", child_last_used.elapsed().as_secs());
-                    crate::child::log_off(Duration::from_secs(20));
+                    let idle_s = child_last_used.elapsed().as_secs();
+                    if crate::child::log_off(Duration::from_secs(20)) {
+                        crate::log!("child session idle for {idle_s}s with no child targets; logged off");
+                    } else {
+                        crate::log!("child session idle for {idle_s}s with no child targets; logoff attempt failed");
+                    }
                 }
                 child_last_used = Instant::now();
             }
@@ -997,6 +1029,19 @@ mod tests {
         assert!(same_install_binary(r"C:\app\cua-mcp.exe.old-20261205213251", r"C:\app\cua-mcp.exe"));
         assert!(!same_install_binary(r"C:\other\cua-mcp.exe.old", r"C:\app\cua-mcp.exe"));
         assert!(!same_install_binary(r"C:\app\evil.exe", r"C:\app\cua-mcp.exe"));
+    }
+
+    #[test]
+    fn backup_binary_filter_matches_old_and_prev_variants_without_touching_live_files() {
+        assert!(is_backup_binary_name("cua-mcp.exe", "cua-mcp.exe.old"));
+        assert!(is_backup_binary_name("cua-mcp.exe", "cua-mcp.exe.old.224919"));
+        assert!(is_backup_binary_name("cua-mcp.exe", "cua-mcp.exe.old-20261205213251"));
+        assert!(is_backup_binary_name("cua-mcp.exe", "cua-mcp.old.exe"));
+        assert!(is_backup_binary_name("cua-mcp.exe", "cua-mcp.exe.prev"));
+        assert!(is_backup_binary_name("cua-mcp.exe", "cua-mcp.prev-1.exe"));
+        assert!(!is_backup_binary_name("cua-mcp.exe", "cua-mcp.exe"));
+        assert!(!is_backup_binary_name("cua-mcp.exe", "CUA-MCP.EXE"));
+        assert!(!is_backup_binary_name("cua-mcp.exe", "cua_vfocus.dll"));
     }
 
     #[test]

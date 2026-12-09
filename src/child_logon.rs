@@ -271,24 +271,42 @@ fn run_task(name: &str, exe: &std::path::Path, args: &str, session: u32) -> Resu
     run.map(|_| ()).map_err(e("run"))
 }
 
+const LOGOFF_TASK_NAME: &str = "cua-mcp child logoff";
+
+fn delete_task(name: &str) {
+    unsafe {
+        if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+            return;
+        }
+        let none = VARIANT::default();
+        if let Ok(svc) = CoCreateInstance::<_, ITaskService>(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
+            && svc.Connect(&none, &none, &none, &none).is_ok()
+            && let Ok(folder) = svc.GetFolder(&BSTR::from("\\"))
+        {
+            let _ = folder.DeleteTask(&BSTR::from(name), 0);
+        }
+    }
+}
+
 /// Remove the agent's task once the agent runs.
 pub fn forget_agent_task(inst: &Instance) {
     let name = task_name(inst);
-    let _ = std::thread::spawn(move || {
-        unsafe {
-            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
-                return;
-            }
-            let none = VARIANT::default();
-            if let Ok(svc) = CoCreateInstance::<_, ITaskService>(&TaskScheduler, None, CLSCTX_INPROC_SERVER)
-                && svc.Connect(&none, &none, &none, &none).is_ok()
-                && let Ok(folder) = svc.GetFolder(&BSTR::from("\\"))
-            {
-                let _ = folder.DeleteTask(&BSTR::from(name.as_str()), 0);
-            }
-        }
-    })
-    .join();
+    let _ = std::thread::spawn(move || delete_task(&name)).join();
+}
+
+/// Run a one-shot `session-logoff` helper inside `session` through Task Scheduler so an orphaned
+/// child session (whose agent already exited) still logs off cleanly without elevation.
+pub fn start_logoff(session: u32) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let args = format!("session-logoff --session {session}");
+    let res = std::thread::spawn(move || run_task(LOGOFF_TASK_NAME, &exe, &args, session))
+        .join()
+        .map_err(|_| "the logoff task thread failed".to_string())?;
+    let _ = std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(3));
+        delete_task(LOGOFF_TASK_NAME);
+    });
+    res
 }
 
 #[cfg(test)]
