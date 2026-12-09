@@ -15,52 +15,53 @@ pub fn list() -> Value {
         json!(["boxes", "ocr", "crop"])
     };
     let vision_mode_desc = if has_detect {
-        "boxes | ocr | crop (WebP/JPEG <=1280px) | detect (YOLO)"
+        "crop <=1280px; detect=YOLO"
     } else {
-        "boxes | ocr | crop (WebP/JPEG <=1280px)"
+        "crop <=1280px"
     };
     let step_props = json!({
         "op": {"type": "string", "enum": Op::ALL},
         "target_id": {"type": "string"},
         "id": {"type": "integer"},
         "name": {"type": "string", "description": "Label (waits 2s)"},
-        "x": {"type": "number", "description": "Px X / dx"},
-        "y": {"type": "number", "description": "Px Y / dy (>0 down)"},
+        "x": {"type": "number", "description": "Px X/dx"},
+        "y": {"type": "number", "description": "Px Y/dy"},
         "to_id": {"type": "integer"},
         "to_name": {"type": "string"},
-        "to_x": {"type": "number", "description": "Drag/scroll X (or dx with key:rel)"},
-        "to_y": {"type": "number", "description": "Drag/scroll Y (or dy)"},
-        "path": {"type": "array", "description": "Polyline [[x,y],...]", "items": {"type": "array", "items": {"type": "number"}}},
-        "text": {"type": "string", "description": "Text, option, path, URL|back|forward|reload, or read label"},
-        "key": {"type": "string", "description": "key: Ctrl+S/Down*5/F1-24/Numpad*; type: clear|keys|gen_password|saved_password|paste_file|drop_file|Enter; click: mods|triple|back|forward|warp; drag: mods|rel; clipboard: paste"},
-        "timeout_ms": {"type": "integer", "description": "Wait/drag ms (0=no settle)"},
-        "expect": {"type": "string", "description": "text:,notext:,url:,title:,exists:<id>,gone:<id>,value:<id>=,changed,pixel_changed,pixel:x,y,w,h"},
-        "if_text": {"type": "string", "description": "Run if text matches"},
-        "if_not_text": {"type": "string", "description": "Skip if text matches"},
-        "optional": {"type": "boolean", "description": "Skip on fail"},
+        "to_x": {"type": "number", "description": "Dest X/dx (key:rel)"},
+        "to_y": {"type": "number", "description": "Dest Y/dy"},
+        "path": {"type": "array", "description": "[[x,y],...]", "items": {"type": "array", "items": {"type": "number"}}},
+        "text": {"type": "string", "description": "Text/option/path/URL|back|forward|reload/var"},
+        "key": {"type": "string", "description": "Chords/Down*5; type: clear|keys|gen_password|saved_password|paste_file|drop_file|Enter; click: mods|triple|back|forward|warp; drag: rel; clipboard: paste"},
+        "timeout_ms": {"type": "integer", "description": "Ms (0=no settle)"},
+        "expect": {"type": "string", "description": "text:|notext:|url:|title:|exists:id|gone:id|value:id=|changed|pixel_changed|pixel:x,y,w,h"},
+        "if_text": {"type": "string", "description": "Run if text"},
+        "if_not_text": {"type": "string", "description": "Skip if text"},
+        "optional": {"type": "boolean", "description": "Ignore fail"},
         "repeat": {"type": "integer", "description": "1..25"},
-        "until": {"type": "string", "description": "Stop repeat on expect"}
+        "until": {"type": "string", "description": "Stop expect"}
     });
     json!([
         {
             "name": "target",
-            "description": "Targets: t* agent Chrome, u* user Chrome, c* app CDP, w* desktop, s* isolated.",
+            "description": "Manage t* tabs, u* user tabs, c* CDP, w* windows, s* isolated.",
+            "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true},
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["list", "open_url", "launch", "close", "isolate", "resize", "user", "attach_cdp", "vfocus", "vfocus_detach", "allow_captcha"], "description": "vfocus=opt-in w*; allow_captcha=after user approval"},
-                    "target_id": {"type": "string", "description": "t1/u2/c3/w4/s5; isolate promotes desktop->child"},
+                    "action": {"type": "string", "enum": ["list", "open_url", "launch", "close", "isolate", "resize", "user", "attach_cdp", "vfocus", "vfocus_detach", "allow_captcha"], "description": "vfocus=w*; allow_captcha=after user ok"},
+                    "target_id": {"type": "string", "description": "isolate promotes desktop->child"},
                     "target_ids": {"type": "array", "items": {"type": "string"}},
-                    "url": {"type": "string", "description": "open_url URL or attach_cdp 127.0.0.1:port"},
-                    "urls": {"type": "array", "items": {"type": "string"}, "description": "<=12 URLs"},
-                    "read": {"type": "boolean", "description": "Return initial observe"},
-                    "browser": {"type": "string", "enum": ["agent", "user"], "description": "user=live Chrome; agent=hidden"},
-                    "group": {"type": "string", "description": "Tab group title"},
-                    "app": {"type": "string", "description": "exe, name, or AppUserModelID"},
-                    "apps": {"type": "array", "items": {"type": "string"}, "description": "<=8 apps"},
+                    "url": {"type": "string", "description": "URL or 127.0.0.1:port"},
+                    "urls": {"type": "array", "items": {"type": "string"}, "description": "<=12"},
+                    "read": {"type": "boolean", "description": "Initial read"},
+                    "browser": {"type": "string", "enum": ["agent", "user"], "description": "user=live Chrome"},
+                    "group": {"type": "string", "description": "Tab group"},
+                    "app": {"type": "string", "description": "exe/name/AppID"},
+                    "apps": {"type": "array", "items": {"type": "string"}, "description": "<=8"},
                     "args": {"type": "string"},
-                    "isolate": {"type": "string", "enum": ["desktop", "child", "none"], "description": "child=SendInput/hotkeys/drag/UWP/DX; desktop=hidden"},
-                    "size": {"type": "string", "description": "\"WxH [mobile] [@2x]\" or reset"},
+                    "isolate": {"type": "string", "enum": ["desktop", "child", "none"], "description": "child=SendInput/UWP/DX"},
+                    "size": {"type": "string", "description": "WxH [mobile] [@2x] | reset"},
                     "filter": {"type": "string"}
                 },
                 "required": ["action"]
@@ -68,30 +69,32 @@ pub fn list() -> Value {
         },
         {
             "name": "observe",
-            "description": "Elements [id] role \"name\" =val (rev N); repeats return delta+errors. Skip after act.",
+            "description": "UI tree [id] role \"name\" =val (rev N); delta+errors on repeat.",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_id": {"type": "string"},
-                    "target_ids": {"type": "array", "items": {"type": "string"}, "description": "<=12 targets"},
-                    "mode": {"type": "string", "enum": ["auto", "full", "all", "text", "layout", "console"], "description": "auto|full|all(+offscreen)|text|layout|console"},
-                    "find": {"type": "string", "description": "Filter name/value (or text scope name/\"x,y\")"}
+                    "target_ids": {"type": "array", "items": {"type": "string"}, "description": "<=12"},
+                    "mode": {"type": "string", "enum": ["auto", "full", "all", "text", "layout", "console"]},
+                    "find": {"type": "string", "description": "Filter or text scope"}
                 },
                 "required": []
             }
         },
         {
             "name": "act",
-            "description": "Run steps without focus steal; returns delta, text, errors, downloads.",
+            "description": "Run steps without focus steal; returns delta, text, errors.",
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true},
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_id": {"type": "string"},
                     "rev": {"type": "integer", "description": "Guard id steps"},
-                    "parallel": {"type": "boolean", "description": "Concurrent targets"},
+                    "parallel": {"type": "boolean"},
                     "steps": {
                         "type": "array",
-                        "description": "5-20 steps, e.g. [{\"op\":\"click\",\"name\":\"Sign in\"}]",
+                        "description": "Batch 5-20 steps",
                         "items": {
                             "type": "object",
                             "properties": step_props,
@@ -104,30 +107,32 @@ pub fn list() -> Value {
         },
         {
             "name": "vision",
-            "description": "Pixels for canvas/games/custom UI (target px for act x,y).",
+            "description": "Canvas/game pixels (target px for act x,y).",
+            "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_id": {"type": "string"},
                     "mode": {"type": "string", "enum": vision_modes, "description": vision_mode_desc},
-                    "region": {"type": "string", "description": "\"x,y,w,h\""}
+                    "region": {"type": "string", "description": "x,y,w,h"}
                 },
                 "required": ["target_id", "mode"]
             }
         },
         {
             "name": "net",
-            "description": "Tab network & downloads (allowlisted; non-GET confirms). Prefer fetch.",
+            "description": "Tab network/downloads & cookie fetch (allowlisted).",
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true},
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_id": {"type": "string"},
-                    "action": {"type": "string", "enum": ["list", "get", "fetch", "downloads"], "description": "get=body of n; fetch=tab cookies"},
-                    "n": {"type": "integer", "description": "Request index"},
+                    "action": {"type": "string", "enum": ["list", "get", "fetch", "downloads"]},
+                    "n": {"type": "integer", "description": "Index"},
                     "url": {"type": "string"},
                     "method": {"type": "string"},
                     "body": {"type": "string"},
-                    "headers": {"type": "string", "description": "JSON object"},
+                    "headers": {"type": "string", "description": "JSON"},
                     "filter": {"type": "string"}
                 },
                 "required": ["target_id", "action"]
@@ -135,14 +140,15 @@ pub fn list() -> Value {
         },
         {
             "name": "skill",
-            "description": "Record/replay routes or BFS-navigate learned screens.",
+            "description": "Record/replay UI routes or BFS goto.",
+            "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true},
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["record", "save", "cancel", "run", "goto", "list", "show", "delete"], "description": "goto=BFS to learned screen"},
-                    "name": {"type": "string", "description": "Skill name, or goto screen title/url"},
+                    "action": {"type": "string", "enum": ["record", "save", "cancel", "run", "goto", "list", "show", "delete"]},
+                    "name": {"type": "string", "description": "Skill or screen"},
                     "target_id": {"type": "string"},
-                    "params": {"type": "string", "description": "JSON for run, or names for save"}
+                    "params": {"type": "string", "description": "JSON or param names"}
                 },
                 "required": ["action"]
             }
@@ -204,5 +210,19 @@ mod tests {
         // Conservative estimate: 1 token per 3 bytes of compact JSON.
         let bytes = serde_json::to_string(&list()).unwrap().len();
         assert!(bytes / 3 <= 1800, "schemas ~{} tokens ({bytes} bytes)", bytes / 3);
+    }
+
+    #[test]
+    fn every_tool_declares_all_four_boolean_mcp_annotations() {
+        for t in list().as_array().unwrap() {
+            let name = t["name"].as_str().unwrap();
+            let ann = t["annotations"].as_object().unwrap_or_else(|| panic!("{name}: missing annotations"));
+            for k in ["readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"] {
+                assert!(ann.get(k).is_some_and(Value::is_boolean), "{name}: {k} must be an explicit boolean");
+            }
+            if ann["readOnlyHint"].as_bool() == Some(true) {
+                assert_eq!(ann["destructiveHint"].as_bool(), Some(false), "{name}: read-only tool cannot be destructive");
+            }
+        }
     }
 }
