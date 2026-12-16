@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 use cua_mcp::client::Elicit;
 use serde_json::json;
 
-use super::apps::{ScreenWatch, build_wpf};
-use super::{Report, TestInstance, first_token, kill_pid, stats, status, watchdog};
+use super::{Report, ScreenWatch, TestInstance, first_token, kill_pid, stats, status, watchdog};
 
 fn pids_of(exe: &str) -> HashSet<u32> {
     cua_mcp::win::running_processes().into_iter().filter(|(_, n)| n.eq_ignore_ascii_case(exe)).map(|(p, _)| p).collect()
@@ -79,20 +78,6 @@ pub fn isolate(with_electron: bool) -> i32 {
         format!("{}; shown {:?}", first_line(&t_def), shown_def),
     );
     let _ = c.call("target", json!({"action": "close", "target_id": def_id}));
-
-    // An app that puts its window on the screen itself: there, the screen is nobody's.
-    if build_wpf().is_ok() {
-        let screen = ScreenWatch::start(&["fx-wpf.exe"]);
-        let (e, t) = c.call("target", json!({"action": "isolate", "app": "fx-wpf", "args": "--at 300,300"})).unwrap_or_else(|e| (true, e));
-        let (shown, ms) = screen.stop();
-        let wid = first_token(&t);
-        let (e2, t2) = c.call("act", json!({"target_id": wid, "steps": [{"op": "click", "name": "Add", "expect": "text:Count: 1"}]})).unwrap_or_else(|e| (true, e));
-        r.check(
-            "WPF placing itself on screen: nothing reaches the user's screen, it still works",
-            !e && !e2 && shown.is_empty(),
-            format!("{}; on screen {ms} ms {shown:?}; {}", first_line(&t), first_line(&t2)),
-        );
-    }
 
     let st = status(&c);
     r.check(

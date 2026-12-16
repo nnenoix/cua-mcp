@@ -83,6 +83,20 @@ impl Engine {
         let lock = self.op_lock(id);
         let _g = lock_or_recover(&lock);
         let mode = arg_str(args, "mode").unwrap_or("auto");
+        if mode == "parse" {
+            let query = arg_str(args, "find").map(str::trim).filter(|s| !s.is_empty()).unwrap_or("auto");
+            return Ok(ToolOutput::text(d.parse(&info.handle, query)?.data.to_string()));
+        }
+        if mode == "styles" {
+            let query = arg_str(args, "find").map(str::trim);
+            let resolved = if let Some(q) = query
+                && let Ok(n) = q.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(q).parse::<u32>()
+            {
+                Some(format!("key={}", self.key_of(id, n)?))
+            } else { None };
+            return d.styles(&info.handle, resolved.as_deref().or(query))?
+                .map(ToolOutput::text).ok_or_else(|| "mode=styles works on browser/CDP targets only".into());
+        }
         if mode == "text" {
             let mut t = if let Some(find) = arg_str(args, "find") {
                 if let Some((px, py)) = parse_xy_find(find) {
@@ -181,7 +195,7 @@ impl Engine {
         if !errs.is_empty() {
             let _ = writeln!(rendered, "errors: {}", errs.join(" | "));
         }
-        let dls = self.take_downloads_for(session, info.kind, d.as_ref());
+        let dls = self.take_downloads_for(session, &info, d.as_ref());
         if !dls.is_empty() {
             let _ = writeln!(rendered, "downloads: {}", dls.join(" | "));
         }
@@ -301,13 +315,15 @@ impl Engine {
 
     // ---------- vision ----------
 
-    pub(super) fn tool_vision(&self, args: &Value) -> Result<ToolOutput, String> {
+    pub(super) fn tool_vision(&self, session: &Session, args: &Value) -> Result<ToolOutput, String> {
         let id = arg_str(args, "target_id").ok_or("vision needs target_id")?;
         let mode = arg_str(args, "mode").ok_or("vision needs mode")?;
         let region = arg_str(args, "region").map(crate::vision::parse_region).transpose()?;
         let (info, d) = self.resolve(id)?;
         let lock = self.op_lock(id);
-        let _g = lock_or_recover(&lock);
+        let mut guard = Some(lock_or_recover(&lock));
+        let max_side = args.get("max_side").and_then(Value::as_u64)
+            .map_or(crate::vision::CROP_MAX_SIDE, |n| n.clamp(256, 1920) as u32);
         // Decouple pixel capture from UIA/DOM: desktop/isolated windows never block vision on a
         // busy UI thread (e.g. OpenGL shader compilation); web tabs reuse cached snapshot when present.
         let (rev, cached_snap): (u64, Option<std::sync::Arc<Snapshot>>) = {
@@ -324,7 +340,7 @@ impl Engine {
         let mut rendered_via_mirror: Option<String> = None;
         let mut mirror_err: Option<String> = None;
         if mode == "crop"
-            && let Some(fast) = d.capture_crop_encoded(&info.handle, region, crate::vision::CROP_MAX_SIDE)
+            && let Some(fast) = d.capture_crop_encoded(&info.handle, region, max_side)
         {
             match fast {
                 Ok(ec) => {
@@ -366,24 +382,21 @@ impl Engine {
             Ok(f) => f,
             Err(e) if info.kind == Kind::User && (e.contains("BACKGROUND_TAB") || e.contains("background tabs")) => {
                 let host = d.page_host(&info.handle).unwrap_or_default();
-                if !host.is_empty() && self.cfg.session_sync_allowed(&host) {
+                let allowed = !host.is_empty() && (self.cfg.session_sync_allowed(&host) || self.confirm_host(
+                    session, &self.session_sync_grants, &host,
+                    &format!("Allow cua-mcp to copy cookies and storage for {host} into an ephemeral hidden browser context to render this background tab?"),
+                    &lock, &mut guard,
+                ).is_ok());
+                if allowed && d.page_host(&info.handle).as_deref() == Some(&host) {
                     let sess = d.export_session(&info.handle)?;
-                    // Re-verify actual exported URL and origin to prevent cross-origin redirect TOCTOU.
-                    let url_host = crate::net::host_of(&sess.url);
-                    let origin_host = crate::net::host_of(&sess.origin);
-                    let verified_host = match (url_host, origin_host) {
-                        (Some(uh), Some(oh)) if uh == oh && self.cfg.session_sync_allowed(&uh) => uh,
-                        (Some(uh), None) if sess.origin.is_empty() && self.cfg.session_sync_allowed(&uh) => uh,
-                        (uh, _) => {
-                            let label = uh.unwrap_or_else(|| "unknown".into());
-                            return Err(format!(
-                                "refused to mirror background tab after navigation to non-allowlisted host ({label}); add \"{label}\" to session_sync_allowlist in config.json if intended"
-                            ));
-                        }
-                    };
+                    let permit = super::MirrorPermit(&host);
+                    if !permit.allows(&sess.url, &sess.origin) {
+                        let label = crate::net::host_of(&sess.url).unwrap_or_else(|| "unknown".into());
+                        return Err(format!("refused to mirror background tab after navigation to non-allowlisted host ({label}) or origin mismatch; check session_sync_allowlist"));
+                    }
                     let web = self.driver(Kind::Tab)?;
-                    let f = web.render_session(id, &sess)?;
-                    rendered_via_mirror = Some(verified_host);
+                    let f = web.render_session(permit, &sess)?;
+                    rendered_via_mirror = Some(host);
                     (f, 0, 0)
                 } else {
                     let hint = if host.is_empty() {
@@ -405,15 +418,15 @@ impl Engine {
                 hint.push_str(&e.name);
             }
         }
-        let mut out = if cap_ox != 0 || cap_oy != 0 {
-            let req = region.unwrap();
+        let mut out = if mode == "crop" {
+            let req = region.unwrap_or(crate::vision::Region { x: 0, y: 0, w: frame.width, h: frame.height });
             let local = crate::vision::Region {
                 x: req.x.saturating_sub(cap_ox),
                 y: req.y.saturating_sub(cap_oy),
                 w: req.w.min(frame.width.saturating_sub(req.x.saturating_sub(cap_ox))).max(1),
                 h: req.h.min(frame.height.saturating_sub(req.y.saturating_sub(cap_oy))).max(1),
             };
-            crate::vision::run_crop_offset(id, rev, local, (cap_ox, cap_oy), &frame)?
+            crate::vision::run_crop_offset(id, rev, local, (cap_ox, cap_oy), &frame, max_side)?
         } else {
             crate::vision::run(id, rev, mode, region, &frame, &hint, &self.cfg.games)?
         };
@@ -433,28 +446,102 @@ impl Engine {
         let id = arg_str(args, "target_id").ok_or("net needs target_id")?;
         let action = arg_str(args, "action").ok_or("net needs action")?;
         let (info, d) = self.resolve(id)?;
-        if !matches!(info.kind, Kind::Tab | Kind::User) {
+        if !(matches!(info.kind, Kind::Tab | Kind::User)
+            || info.kind == Kind::AppCdp && matches!(action, "get" | "list" | "block" | "mock"))
+        {
             return Err("net works on browser tabs only".into());
         }
         let tab_host = d.page_host(&info.handle);
         match action {
             "list" => Ok(ToolOutput::text(d.net_list(&info.handle, arg_str(args, "filter"))?)),
-            "downloads" => Ok(ToolOutput::text(d.downloads_list()?)),
-            "get" => {
-                let n = args.get("n").and_then(Value::as_u64).ok_or("get needs n from net list")?;
-                let (url, body) = d.net_body(&info.handle, n)?;
-                let host = crate::net::host_of(&url).ok_or("request has no host")?;
-                if !self.cfg.host_allowed(&host, tab_host.as_deref()) {
-                    return Err(format!("{host} is not in net_allowlist (config.json)"));
+            "downloads" => Ok(ToolOutput::text(d.downloads_list(&info.handle)?)),
+            "block" => {
+                let url = arg_str(args, "url").map(str::trim).filter(|s| !s.is_empty());
+                let filter = arg_str(args, "filter").map(str::trim).filter(|s| !s.is_empty());
+                if url.is_some() || filter.is_some() {
+                    self.lease(sess.id, id)?;
                 }
-                let full = arg_str(args, "filter").is_some_and(|f| f.eq_ignore_ascii_case("full"));
-                let out = if !full && body.chars().count() > 6_000 {
-                    let head: String = body.chars().take(6_000).collect();
-                    format!("{head}\n(clipped at 6000 chars; pass filter=\"full\" for up to 20000)")
-                } else {
-                    body
+                d.net_block(&info.handle, url, filter).map(ToolOutput::text)
+            }
+            "mock" => {
+                let url = arg_str(args, "url").map(str::trim).filter(|s| !s.is_empty());
+                let filter = arg_str(args, "filter").map(str::trim).filter(|s| !s.is_empty());
+                let method = arg_str(args, "method").map(str::trim).filter(|s| !s.is_empty());
+                let headers = arg_str(args, "headers").map(str::trim).filter(|s| !s.is_empty());
+                let body = arg_str(args, "body");
+                let status = match args.get("n") {
+                    Some(v) => {
+                        let code = v.as_u64().ok_or("mock status n must be an integer 100..599")?;
+                        if !(100..=599).contains(&code) {
+                            return Err("mock status n must be in 100..599".into());
+                        }
+                        Some(code as u16)
+                    }
+                    None => None,
                 };
-                Ok(ToolOutput::text(out))
+                if url.is_some() || filter.is_some_and(|f| !f.eq_ignore_ascii_case("list")) {
+                    self.lease(sess.id, id)?;
+                }
+                let spec = super::NetMockSpec { url, method, status, headers, body, filter };
+                d.net_mock(&info.handle, &spec).map(ToolOutput::text)
+            }
+            "cookies" => {
+                let url = arg_str(args, "url").map(str::trim).filter(|s| !s.is_empty());
+                let filter = arg_str(args, "filter").map(str::trim).filter(|s| !s.is_empty());
+                let headers = arg_str(args, "headers").map(str::trim).filter(|s| !s.is_empty());
+                let body = arg_str(args, "body").map(str::trim).filter(|s| !s.is_empty());
+                let op = filter.unwrap_or("list").to_ascii_lowercase();
+                let mutating = matches!(op.as_str(), "set" | "delete" | "del" | "remove" | "clear");
+                if mutating {
+                    self.lease(sess.id, id)?;
+                }
+                let host = url
+                    .and_then(crate::net::host_of)
+                    .or_else(|| tab_host.clone())
+                    .unwrap_or_default();
+                if info.kind == Kind::User && !super::auth::is_local_host(&host) && !self.net_write_host_allowed(&host) {
+                    let verb = if mutating { format!("modify ({op})") } else { "read".into() };
+                    let target_label = if host.is_empty() { "your live Chrome tab".into() } else { host.clone() };
+                    let allow_hint = if host.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" (or allow via: cua-mcp net allow {host})")
+                    };
+                    let gkey = (sess.id, host.clone(), format!("COOKIES:{op}"));
+                    let now = Instant::now();
+                    let granted = {
+                        let mut g = lock_or_recover(&self.net_write_grants);
+                        g.retain(|_, exp| *exp > now);
+                        g.get(&gkey).is_some_and(|exp| *exp > now)
+                    };
+                    if !granted {
+                        let msg = format!("Allow the agent to {verb} browser cookies for {target_label}?");
+                        match sess.elicit_confirm(&msg, Duration::from_secs(120)) {
+                            Ok(true) => {
+                                let ttl = self.cfg.auth_grant_secs;
+                                if ttl > 0 {
+                                    lock_or_recover(&self.net_write_grants).insert(gkey, Instant::now() + Duration::from_secs(ttl));
+                                }
+                            }
+                            Ok(false) => return Err(format!("the user declined cookie access on {target_label}{allow_hint}")),
+                            Err(e) => return Err(format!("cookies blocked: {e}{allow_hint}")),
+                        }
+                    }
+                }
+                d.net_cookies(&info.handle, url, filter, headers, body, info.kind == Kind::Tab)
+                    .map(ToolOutput::text)
+            }
+            "get" => {
+                let filter = arg_str(args, "filter").unwrap_or("").trim();
+                if let Some(value) = args.get("n") {
+                    let n = value.as_u64().ok_or("get needs a numeric request n")?;
+                    let (entry, body) = d.net_body(&info.handle, n)?;
+                    return crate::web::bodies::display(&entry, &body, filter, tab_host.as_deref(), &self.cfg).map(ToolOutput::text);
+                }
+                if filter.is_empty() || filter.eq_ignore_ascii_case("full") {
+                    return Err("get needs n from net list or a search filter".into());
+                }
+                d.net_grep(&info.handle, filter, tab_host.as_deref(), &self.cfg).map(ToolOutput::text)
             }
             "fetch" => {
                 self.lease(sess.id, id)?;

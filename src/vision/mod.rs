@@ -162,9 +162,9 @@ pub fn captcha_crop_ruled_b64(frame: &Frame, r: Region, target_origin: (u32, u32
 }
 
 /// Crop a pre-clipped frame whose top-left sits at `origin` in target physical pixels.
-pub fn run_crop_offset(id: &str, rev: u64, r: Region, origin: (u32, u32), frame: &Frame) -> Result<ToolOutput, String> {
+pub fn run_crop_offset(id: &str, rev: u64, r: Region, origin: (u32, u32), frame: &Frame, max_side: u32) -> Result<ToolOutput, String> {
     let r = r.clamp(frame).ok_or_else(|| format!("region is outside the {}x{} clip", frame.width, frame.height))?;
-    let (bytes, w, h, mime) = encode::crop_image(frame, r, CROP_MAX_SIDE)?;
+    let (bytes, w, h, mime) = encode::crop_image(frame, r, max_side)?;
     let fmt = mime.strip_prefix("image/").unwrap_or(mime);
     let tx = origin.0 + r.x;
     let ty = origin.1 + r.y;
@@ -209,42 +209,7 @@ pub fn run(id: &str, rev: u64, mode: &str, region: Option<Region>, frame: &Frame
             let (found, cached) = CACHE.read(id, look, frame, r, hint)?;
             Ok(ToolOutput::text(describe(&found, id, rev, r, frame, &took(started.elapsed(), cached))))
         }
-        "crop" => {
-            let (bytes, w, h, mime) = encode::crop_image(frame, r, CROP_MAX_SIDE)?;
-            let fmt = mime.strip_prefix("image/").unwrap_or(mime);
-            let note = if w == r.w && h == r.h {
-                format!(
-                    "{id} rev {rev} crop {},{} {}x{} ({} bytes {fmt}). Image pixel (px,py) = target ({} + px, {} + py)",
-                    r.x,
-                    r.y,
-                    r.w,
-                    r.h,
-                    bytes.len(),
-                    r.x,
-                    r.y
-                )
-            } else {
-                format!(
-                    "{id} rev {rev} crop {},{} {}x{} -> {w}x{h} ({} bytes {fmt}). Image pixel (px,py) = target ({} + px*{}/{w}, {} + py*{}/{h})",
-                    r.x,
-                    r.y,
-                    r.w,
-                    r.h,
-                    bytes.len(),
-                    r.x,
-                    r.w,
-                    r.y,
-                    r.h
-                )
-            };
-            Ok(ToolOutput {
-                content: vec![
-                    Content::Text(note),
-                    Content::Image { data: base64::engine::general_purpose::STANDARD.encode(&bytes), mime: mime.into() },
-                ],
-                is_error: false,
-            })
-        }
+        "crop" => run_crop_offset(id, rev, r, (0, 0), frame, CROP_MAX_SIDE),
         "detect" => {
             let mut model_meta: Option<(f64, String)> = None;
             let (found, cached) = CACHE.read_detect(id, frame, r, || {

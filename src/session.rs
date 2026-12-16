@@ -310,7 +310,9 @@ impl Session {
         let first_text = out.first_text();
         let first_line = first_text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
         let summary = sanitize_summary(&name, action, &args, first_line);
-        let err_text = if out.is_error {
+        let err_text = if out.is_error && summary == "(redacted)" {
+            summary.clone()
+        } else if out.is_error {
             crate::model::clip(&redact_url_queries(first_text), 240)
         } else {
             String::new()
@@ -533,11 +535,11 @@ fn redact_url_queries(s: &str) -> String {
 /// Privacy-safe summary line for logs: redacts response bodies from `net get`/`fetch`,
 /// `observe mode=text`, and `act` batches reading clipboard/page values, and strips URL query strings.
 fn sanitize_summary(tool: &str, action: Option<&str>, args: &Value, first_line: &str) -> String {
-    let sensitive_net = tool == "net" && matches!(action, Some("get" | "fetch"));
-    let sensitive_obs = tool == "observe" && action == Some("text");
+    let sensitive_net = tool == "net" && matches!(action, Some("get" | "fetch" | "cookies" | "mock"));
+    let sensitive_obs = tool == "observe" && matches!(action, Some("text" | "styles" | "parse"));
     let sensitive_act = tool == "act"
         && args.get("steps").and_then(Value::as_array).is_some_and(|steps| {
-            steps.iter().any(|s| matches!(s.get("op").and_then(Value::as_str), Some("clipboard" | "read")))
+            steps.iter().any(|s| matches!(s.get("op").and_then(Value::as_str), Some("clipboard" | "read" | "eval" | "parse")))
         });
     if sensitive_net || sensitive_obs || sensitive_act {
         return "(redacted)".into();
@@ -645,6 +647,10 @@ fn compact_steps_label(args: &Value) -> String {
 
 pub const INSTRUCTIONS: &str = "\
 cua-mcp drives browsers and Windows apps in the background without stealing focus or the user's mouse.
+
+Use target user filter=\"<profile>\" to select pN or a profile name. open_url accepts size and read=true includes controls. Only t* can open approved file:// paths.
+For structured data on t*/u*/c*, observe mode=\"parse\" find=\"links:shop\", \"tables\", \"meta\", \"media\", \"items\" or \"article | id=@data-id,title=h2,url=a@href\". For virtual feeds use act op=\"parse\" text=<same query> repeat=5 key=\"up\" or \"down\". For captured JSON use net get filter=\"json:data.items.0\".
+Use vision crop max_side=256..1920, observe mode=\"styles\" find=\"css=h1\", net get filter=\"term|term\" across captured responses (optional n), or act op=\"eval\" with JS in text (permission required on live sites). wait_for supports up to 600000 ms.
 
 Targets (pick the right prefix and respect its limits):
 - u* (user Chrome): target user / open_url browser=\"user\" (pass short group=\"task/session name\" so Chrome tab groups are clearly titled; agent tabs close when the session ends). Live cookies and tabs, stealth lazy Runtime, auto-detaches when idle. Mail/messages read-only without explicit user confirmation; never close user-owned tabs.
@@ -777,6 +783,10 @@ mod tests {
             "u3 rev 2 \"Auth\" https://app.example/cb ok"
         );
         assert_eq!(sanitize_summary("net", Some("fetch"), &net_args, "POST -> 200 {\"token\":\"abc\"}"), "(redacted)");
+        assert_eq!(sanitize_summary("net", Some("cookies"), &json!({"action": "cookies"}), "sid=SECRET_COOKIE"), "(redacted)");
+        assert_eq!(sanitize_summary("net", Some("mock"), &json!({"action": "mock"}), "mock registered"), "(redacted)");
+        assert_eq!(sanitize_summary("observe", Some("parse"), &json!({"mode":"parse"}), "private page data"), "(redacted)");
+        assert_eq!(sanitize_summary("act", None, &json!({"steps":[{"op":"parse"}]}), "private rows"), "(redacted)");
         assert_eq!(sanitize_summary("observe", Some("text"), &json!({"mode": "text"}), "private page text"), "(redacted)");
         assert_eq!(
             sanitize_summary("act", None, &json!({"steps": [{"op": "clipboard"}]}), "secret-clip"),

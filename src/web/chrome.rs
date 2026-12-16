@@ -244,13 +244,106 @@ fn wait_port_file(path: &Path, timeout: Duration) -> Result<(u16, String), Strin
     }
 }
 
+pub(super) fn switch(cmd: &str, name: &str) -> Option<String> {
+    let prefix = format!("--{name}=");
+    let mut quoted = false;
+    let mut arg = String::new();
+    for c in cmd.chars().chain([' ']) {
+        if c == '"' {
+            quoted = !quoted;
+        } else if c.is_whitespace() && !quoted {
+            if let Some(val) = arg.strip_prefix(&prefix) { return Some(val.to_owned()); }
+            arg.clear();
+        } else {
+            arg.push(c);
+        }
+    }
+    None
+}
+
+pub(super) fn default_dir(name: &str) -> Option<PathBuf> {
+    let root = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    Some(root.join(match name {
+        "chrome.exe" => r"Google\Chrome\User Data",
+        "msedge.exe" => r"Microsoft\Edge\User Data",
+        "brave.exe" => r"BraveSoftware\Brave-Browser\User Data",
+        _ => return None,
+    }))
+}
+
+fn browser_dir(name: &str, cmd: &str) -> Option<PathBuf> {
+    if cmd.contains("--headless") || cmd.contains("--type=") { return None; }
+    let dir = switch(cmd, "user-data-dir").map(PathBuf::from).or_else(|| default_dir(name))?;
+    (!same_dir(&dir, &profile_dir())).then_some(dir)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    norm(a) == norm(b)
+}
+
+fn running_dirs() -> Vec<PathBuf> {
+    crate::win::running_processes().into_iter()
+        .filter(|(_, n)| matches!(n.as_str(), "chrome.exe" | "msedge.exe" | "brave.exe"))
+        .filter_map(|(pid, name)| browser_dir(&name, &crate::win::command_line(pid)?)).collect()
+}
+
+pub fn user_browser_running(cfg: &Config) -> bool {
+    running_dirs().iter().any(|dir| cfg.user_chrome_dir.as_ref().is_none_or(|d| same_dir(dir, d.as_ref())))
+}
+
+fn cold_start_allowed(installed: bool, blocker: Option<String>) -> Result<(), String> {
+    if !installed { return Err("your Chrome browser is not running".into()); }
+    if let Some(reason) = blocker {
+        return Err(format!("your Chrome browser is not running (refused to start it while {reason} is active; use agent tabs or open Chrome yourself)"));
+    }
+    Ok(())
+}
+
+fn wake_command(exe: &Path) -> String {
+    format!("{} --no-first-run --no-default-browser-check --no-startup-window --silent-debugger-extension-api", quote(&exe.to_string_lossy()))
+}
+
+pub(super) fn wake(cfg: &Config, installed: bool) -> Result<(), String> {
+    cold_start_allowed(installed, crate::hud::resource_cap_reason(&cfg.games))?;
+    let exe = find_chrome(cfg).ok_or("Chrome not found")?;
+    let app = HSTRING::from(exe.as_os_str());
+    let dir = HSTRING::from(exe.parent().ok_or("missing browser directory")?.as_os_str());
+    let cmd = wake_command(&exe);
+    let mut command: Vec<u16> = cmd.encode_utf16().chain([0]).collect();
+    let mut desktop: Vec<u16> = r"winsta0\default".encode_utf16().chain([0]).collect();
+    let si = STARTUPINFOW {
+        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+        dwFlags: STARTF_USESHOWWINDOW,
+        wShowWindow: windows::Win32::UI::WindowsAndMessaging::SW_HIDE.0 as u16,
+        lpDesktop: PWSTR(desktop.as_mut_ptr()),
+        ..Default::default()
+    };
+    let mut pi = PROCESS_INFORMATION::default();
+    let flags = BELOW_NORMAL_PRIORITY_CLASS | CREATE_UNICODE_ENVIRONMENT;
+    let command = Some(PWSTR(command.as_mut_ptr()));
+    unsafe {
+        if crate::win::is_elevated() {
+            let tok = crate::win::shell_token().ok_or("cannot start user browser without elevation")?;
+            let result = CreateProcessWithTokenW(tok, CREATE_PROCESS_LOGON_FLAGS(0), &app, command, flags, None, &dir, &si, &mut pi);
+            let _ = CloseHandle(tok);
+            result
+        } else {
+            CreateProcessW(&app, command, None, None, false, flags, None, &dir, &si, &mut pi)
+        }.map_err(|e| format!("start Chrome: {e}"))?;
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(())
+}
+
 /// Profile folders of browsers the user runs: Chrome, then Edge (or `user_chrome_dir`).
 pub fn user_profiles(cfg: &Config) -> Vec<PathBuf> {
     if let Some(d) = &cfg.user_chrome_dir {
         return vec![PathBuf::from(d)];
     }
     let Some(l) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return Vec::new() };
-    vec![l.join(r"Google\Chrome\User Data"), l.join(r"Microsoft\Edge\User Data")]
+    vec![l.join(r"Google\Chrome\User Data"), l.join(r"Microsoft\Edge\User Data"), l.join(r"BraveSoftware\Brave-Browser\User Data")]
 }
 
 pub const USER_HOWTO: &str = "your Chrome does not allow remote debugging: open chrome://inspect/#remote-debugging in it and turn \
@@ -300,8 +393,10 @@ pub fn launch_login(cfg: &Config, url: Option<&str>) -> Result<(), String> {
 
 /// DevTools endpoint of the browser the user runs, from the file Chrome writes when remote debugging is on.
 pub fn user_endpoint(cfg: &Config) -> Result<(u16, String), String> {
+    let running = running_dirs();
     user_profiles(cfg)
         .into_iter()
+        .filter(|dir| running.iter().any(|p| same_dir(p, dir)))
         .find_map(|d| std::fs::read_to_string(d.join("DevToolsActivePort")).ok().as_deref().and_then(parse_port_file))
         .ok_or_else(|| USER_HOWTO.to_string())
 }
@@ -309,6 +404,34 @@ pub fn user_endpoint(cfg: &Config) -> Result<(u16, String), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wake_keeps_the_browser_path_and_background_switches_separate() {
+        for (path, program) in [
+            (r"C:\Chrome\chrome.exe", r"C:\Chrome\chrome.exe"),
+            (r"D:\Мой браузер\chrome.exe", r#""D:\Мой браузер\chrome.exe""#),
+        ] {
+            let cmd = wake_command(Path::new(path));
+            let args = cmd.strip_prefix(program).unwrap().strip_prefix(' ').unwrap();
+            assert_eq!(args.split_whitespace().collect::<Vec<_>>(), [
+                "--no-first-run", "--no-default-browser-check", "--no-startup-window", "--silent-debugger-extension-api",
+            ]);
+        }
+    }
+
+    #[test]
+    fn stale_ports_ignore_agent_and_renderer_processes() {
+        let agent = format!("chrome.exe \"--user-data-dir={}\"", profile_dir().display());
+        for cmd in [&*agent, "chrome.exe --headless=new", "chrome.exe --type=renderer"] {
+            assert!(browser_dir("chrome.exe", cmd).is_none());
+        }
+        let cmd = r#"chrome.exe "--user-data-dir=D:\Work Data" --profile-directory="Profile 2""#;
+        assert_eq!(switch(cmd, "profile-directory").as_deref(), Some("Profile 2"));
+        assert_eq!(browser_dir("chrome.exe", cmd), Some(PathBuf::from(r"D:\Work Data")));
+        assert!(cold_start_allowed(false, None).is_err());
+        assert!(cold_start_allowed(true, Some("game".into())).unwrap_err().contains("game"));
+        assert!(cold_start_allowed(true, None).is_ok());
+    }
 
     #[test]
     fn port_file_gives_port_and_browser_path() {

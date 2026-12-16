@@ -7,8 +7,9 @@ const FALLBACK_GROUP_TITLE = 'Agent';
 const SESSION_GROUP_COLORS = ['purple', 'blue', 'cyan', 'green', 'orange', 'pink', 'yellow', 'red'];
 
 let port = null;
+let masterGeneration = 0;
 let reconnectTimer = null;
-let openedCache = null;
+let openedPromise = null;
 let groupChain = Promise.resolve();
 const netByTab = new Map();
 let netSeq = 0;
@@ -39,6 +40,7 @@ function assertAllowedNavUrl(raw) {
 function serializeTabOp(tabId, fn) {
   const prev = tabOpChain.get(tabId) || Promise.resolve();
   const next = prev.then(fn, fn);
+  tabOpChain.set(tabId, next);
   const cleanup = () => {
     if (tabOpChain.get(tabId) === next) tabOpChain.delete(tabId);
   };
@@ -67,7 +69,9 @@ function normalizeGroupTitle(groupTitle) {
   const raw = groupTitle == null ? '' : String(groupTitle);
   const cleaned = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (!cleaned) return FALLBACK_GROUP_TITLE;
-  return cleaned.length > 36 ? cleaned.slice(0, 35).trimEnd() + '…' : cleaned;
+  if (cleaned.length <= 36) return cleaned;
+  const chars = Array.from(cleaned);
+  return chars.length > 36 ? chars.slice(0, 35).join('').trimEnd() + '…' : cleaned;
 }
 
 function groupColorFor(title) {
@@ -124,11 +128,19 @@ function persistGroupState() {
   } catch (e) {}
 }
 
+let closedDuringStartup = new Set();
+chrome.windows.onRemoved.addListener(windowId => {
+  activeTabByWindow.delete(windowId);
+  prevActiveTabByWindow.delete(windowId);
+  closedDuringStartup?.add(windowId);
+});
+
 chrome.tabs.query({ active: true }).then((tabs) => {
   for (const t of tabs || []) {
-    if (t.id != null && t.windowId != null) activeTabByWindow.set(t.windowId, t.id);
+    if (t.id == null || t.windowId == null || closedDuringStartup.has(t.windowId)) continue;
+    if (!activeTabByWindow.has(t.windowId)) activeTabByWindow.set(t.windowId, t.id);
   }
-}).catch(() => {});
+}).catch(() => {}).finally(() => { closedDuringStartup = null; });
 
 chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   const cur = activeTabByWindow.get(windowId);
@@ -174,12 +186,13 @@ function groupAgentTab(tab, groupTitle) {
   const run = async () => {
     try {
       await loadGroupState();
-      groupByTab.set(tab.id, title);
-      if (title !== FALLBACK_GROUP_TITLE) lastSessionGroup = title;
+      // A removal or a newer grouping request may have superseded this queued operation.
+      if (groupByTab.get(tab.id) !== title) return;
       persistGroupState();
       const fresh = await chrome.tabs.get(tab.id).catch(() => null);
       if (!fresh || fresh.id == null || fresh.windowId == null) return;
       const groups = await chrome.tabGroups.query({ windowId: fresh.windowId, title });
+      if (groupByTab.get(tab.id) !== title) return;
       if (groups && groups.length > 0) {
         if (fresh.groupId !== groups[0].id) {
           await chrome.tabs.group({ groupId: groups[0].id, tabIds: [fresh.id] });
@@ -222,13 +235,18 @@ function clearOverlay(tabId) {
     .catch(() => {});
 }
 
-function detachAllDebuggers() {
+const pendingNavigations = new Set();
+
+function disconnectMaster() {
+  masterGeneration++;
+  for (const cancel of pendingNavigations) cancel();
   const entries = Array.from(attachedTabs.entries());
   attachedTabs.clear();
   childSessionToTab.clear();
   for (const [tabId] of entries) {
     clearOverlay(tabId);
-    chrome.debugger.detach({ tabId }).catch(() => {});
+    // A reconnect must not attach while the previous master is still detaching this tab.
+    serializeTabOp(tabId, () => chrome.debugger.detach({ tabId })).catch(() => {});
   }
 }
 
@@ -262,16 +280,15 @@ if (chrome.debugger) {
   });
 }
 
-async function getOpenedSet() {
-  if (openedCache) return openedCache;
-  openedCache = new Set();
-  try {
-    const data = await chrome.storage.session.get('openedByUs');
-    if (Array.isArray(data.openedByUs)) {
-      for (const id of data.openedByUs) openedCache.add(id);
-    }
-  } catch (e) {}
-  return openedCache;
+function getOpenedSet() {
+  // A concurrent tab event must not persist a partial set during worker startup.
+  return openedPromise ??= (async () => {
+    try {
+      const { openedByUs } = await chrome.storage.session.get('openedByUs');
+      if (Array.isArray(openedByUs)) return new Set(openedByUs);
+    } catch (e) {}
+    return new Set();
+  })();
 }
 
 async function persistOpened(set) {
@@ -362,8 +379,9 @@ if (chrome.downloads) {
   chrome.downloads.onChanged.addListener((delta) => {
     if (!port || !delta || delta.id == null) return;
     const guid = 'dl-' + delta.id;
+    const generation = masterGeneration;
     const emit = (item) => {
-      if (!port) return;
+      if (!port || generation !== masterGeneration) return;
       const rawState = (delta.state && delta.state.current) || (item && item.state) || 'in_progress';
       const state = rawState === 'complete' ? 'completed' : rawState === 'interrupted' ? 'canceled' : 'inProgress';
       const filePath = (delta.filename && delta.filename.current) || (item && item.filename) || '';
@@ -384,8 +402,10 @@ if (chrome.downloads) {
   });
 }
 
+const pendingPopups = new Set();
 chrome.tabs.onCreated.addListener(async (tab) => {
   if (!tab || tab.id == null || tab.openerTabId == null) return;
+  pendingPopups.add(tab.id);
   try {
     const opened = await getOpenedSet();
     const fromAgentTab = opened.has(tab.openerTabId);
@@ -396,8 +416,12 @@ chrome.tabs.onCreated.addListener(async (tab) => {
       const win = await chrome.windows.get(opener.windowId).catch(() => null);
       if (win && win.focused) return;
     }
+    // onRemoved may have already finished cleanup while we looked up the opener.
+    if (!pendingPopups.has(tab.id)) return;
     await markOpened(tab.id);
-    if (tab.active && (!opener || !opener.active)) {
+    if (!pendingPopups.has(tab.id)) return;
+    // The creation event may predate a user selection made while the opener was loading.
+    if (tab.active && activeTabByWindow.get(tab.windowId) === tab.id && (!opener || !opener.active)) {
       const prev = prevActiveTabByWindow.get(tab.windowId);
       if (prev != null && prev !== tab.id) {
         await chrome.tabs.update(prev, { active: true }).catch(() => {});
@@ -415,11 +439,15 @@ chrome.tabs.onCreated.addListener(async (tab) => {
     if (!groupTitle) {
       groupTitle = lastSessionGroup || FALLBACK_GROUP_TITLE;
     }
-    await groupAgentTab(tab, groupTitle);
-  } catch (e) {}
+    if (pendingPopups.has(tab.id)) await groupAgentTab(tab, groupTitle);
+  } catch (e) {
+  } finally {
+    pendingPopups.delete(tab.id);
+  }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  pendingPopups.delete(tabId);
   const sid = attachedTabs.get(tabId);
   attachedTabs.delete(tabId);
   dropChildSessionsFor(tabId);
@@ -434,6 +462,13 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   if (sid) emitDetached(sid);
 });
 
+const profileKey = chrome.storage.local.get("profileKey").then(async ({profileKey}) => {
+  if (profileKey) return profileKey;
+  const id = crypto.randomUUID();
+  await chrome.storage.local.set({profileKey: id});
+  return id;
+}).catch(() => '');
+
 function connect() {
   if (port) return;
   try {
@@ -447,14 +482,15 @@ function connect() {
   });
   port.onDisconnect.addListener(() => {
     port = null;
-    detachAllDebuggers();
+    disconnectMaster();
     scheduleReconnect();
   });
-  try {
-    port.postMessage({
-      hello: { version: '0.3.8', browser: navigator.userAgent, cdp: !!chrome.debugger },
+  const connected = port;
+  profileKey.then(key => {
+    if (connected === port) connected.postMessage({
+      hello: { version: '0.3.9', browser: navigator.userAgent, cdp: !!chrome.debugger, profileKey: key },
     });
-  } catch (e) {}
+  });
 }
 
 function scheduleReconnect() {
@@ -476,19 +512,18 @@ chrome.windows.onFocusChanged.addListener(() => { if (!port) connect(); });
 async function handleCdp(method, params, sessionId) {
   if (sessionId) {
     let target;
-    let tabIdForCheck = null;
     if (sessionId.startsWith('tab:')) {
       const parsed = parseTabSession(sessionId);
       if (!parsed || attachedTabs.get(parsed.tabId) !== parsed.sid) throw new Error('the tab was closed');
       target = { tabId: parsed.tabId };
-      tabIdForCheck = parsed.tabId;
     } else {
       const tabId = childSessionToTab.get(sessionId);
       if (tabId == null || !attachedTabs.has(tabId)) throw new Error('the tab was closed');
       target = { tabId, sessionId };
-      tabIdForCheck = tabId;
     }
+    if (method === 'Page.navigate') assertAllowedNavUrl(params.url);
     if (method === 'Cua.mouseBatch') {
+      const originalSession = attachedTabs.get(target.tabId);
       const events = Array.isArray(params && params.events) ? params.events : [];
       const hasDiscreteAfter = new Array(events.length).fill(false);
       let seenDiscrete = false;
@@ -499,7 +534,8 @@ async function handleCdp(method, params, sessionId) {
       const pending = [];
       for (let i = 0; i < events.length; i++) {
         const ev = events[i];
-        if (tabIdForCheck != null && !attachedTabs.has(tabIdForCheck)) {
+        if (attachedTabs.get(target.tabId) !== originalSession ||
+            (target.sessionId && childSessionToTab.get(target.sessionId) !== target.tabId)) {
           throw new Error('the tab was closed');
         }
         const delayMs = typeof ev.delayMs === 'number' ? ev.delayMs : 0;
@@ -625,18 +661,18 @@ async function handleCdp(method, params, sessionId) {
       if (!set.has(tabId)) {
         throw new Error('this is one of your own tabs; cua-mcp closes only the tabs it opened');
       }
+      // Let Chrome detach on close. A rejected removal must leave the session usable for retry.
+      await chrome.tabs.remove(tabId);
       const sid = attachedTabs.get(tabId);
       attachedTabs.delete(tabId);
       dropChildSessionsFor(tabId);
-      // Remove the tab directly instead of blocking on chrome.debugger.detach against a busy SPA
-      // renderer; Chrome automatically detaches the debugger when the tab closes.
-      await chrome.tabs.remove(tabId).catch(() => {});
       await unmarkOpened(tabId);
       if (sid) emitDetached(sid);
       return { success: true };
     }
 
     case 'Target.attachToTarget': {
+      const generation = masterGeneration;
       const tabId = Number(params.targetId);
       if (!Number.isFinite(tabId)) throw new Error('No target with given id');
       return await serializeTabOp(tabId, async () => {
@@ -645,13 +681,22 @@ async function handleCdp(method, params, sessionId) {
         } catch (e) {
           throw new Error('No target with given id');
         }
+        if (generation !== masterGeneration) throw new Error('master disconnected');
         let sid = attachedTabs.get(tabId);
         if (!sid) {
+          let attached = false;
           try {
             await chrome.debugger.attach({ tabId }, '1.3');
+            attached = true;
           } catch (e) {
             const msg = String(e && e.message ? e.message : e);
             if (!msg.includes('Another debugger is already attached')) throw e;
+          }
+          // Disconnect cleanup only sees tabs already in attachedTabs. Finish cleanup
+          // here while the next master’s attach is still queued behind this operation.
+          if (generation !== masterGeneration) {
+            if (attached) await chrome.debugger.detach({ tabId }).catch(() => {});
+            throw new Error('master disconnected');
           }
           sid = 'tab:' + tabId + ':' + (++attachSeq);
           attachedTabs.set(tabId, sid);
@@ -720,13 +765,15 @@ async function handleCdp(method, params, sessionId) {
 async function handleMessage(msg) {
   if (!msg) return;
   if (msg.m === 'master_disconnected') {
-    detachAllDebuggers();
+    disconnectMaster();
     return;
   }
+  // The native host can reconnect to a new master on the same port, reusing request IDs.
+  const generation = masterGeneration;
   if (msg.cdp) {
     const c = msg.cdp;
     const sendReply = (body) => {
-      if (!port) return;
+      if (!port || generation !== masterGeneration) return;
       try {
         port.postMessage({ cdp_reply: Object.assign({ id: c.id }, body) });
       } catch (e) {}
@@ -741,7 +788,7 @@ async function handleMessage(msg) {
   }
   if (typeof msg.id === 'undefined' || !msg.m) return;
   const reply = (body) => {
-    if (!port) return;
+    if (!port || generation !== masterGeneration) return;
     try {
       port.postMessage(Object.assign({ id: msg.id }, body));
     } catch (e) {}
@@ -754,50 +801,82 @@ async function handleMessage(msg) {
   }
 }
 
-function waitTabComplete(tabId, timeoutMs, expectTransition) {
-  return new Promise((resolve) => {
+async function waitTabComplete(tabId, timeoutMs, navigate) {
+  return new Promise((resolve, reject) => {
     let done = false;
-    let sawLoading = !expectTransition;
-    const finish = () => {
+    let sawLoading = !navigate;
+    let accepted = !navigate;
+    let loaded = false;
+    const finish = (error) => {
       if (done) return;
       done = true;
+      pendingNavigations.delete(cancel);
       chrome.tabs.onUpdated.removeListener(onUpd);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
       clearTimeout(timer);
       clearTimeout(grace);
-      resolve();
+      if (error) reject(error);
+      else resolve();
+    };
+    const cancel = () => finish(new Error('master disconnected'));
+    const fail = err => finish(err || new Error('navigation failed'));
+    const complete = () => {
+      loaded = true;
+      if (accepted) finish();
     };
     const onUpd = (id, info) => {
       if (id !== tabId) return;
       if (info.status === 'loading') sawLoading = true;
-      if (info.status === 'complete' && sawLoading) finish();
+      if (info.status === 'complete' && sawLoading) complete();
+    };
+    const onRemoved = id => {
+      if (id === tabId) finish(new Error('the tab was closed'));
     };
     chrome.tabs.onUpdated.addListener(onUpd);
-    const timer = setTimeout(finish, timeoutMs);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+    const timer = setTimeout(() => finish(accepted ? null : new Error('navigation timed out')), timeoutMs);
     // Same-document hash/no-op navigation may never fire 'loading'; settle quickly if so.
-    const grace = expectTransition ? setTimeout(() => { if (!sawLoading) finish(); }, 600) : null;
-    if (!expectTransition) {
-      chrome.tabs.get(tabId).then((t) => {
-        if (t && t.status === 'complete' && t.url && t.url !== 'about:blank') finish();
-      }).catch(finish);
+    const grace = navigate ? setTimeout(() => { if (!sawLoading) complete(); }, 600) : null;
+    pendingNavigations.add(cancel);
+    try {
+      if (navigate) {
+        // A load event may precede Chrome accepting or rejecting the navigation.
+        Promise.resolve(navigate()).then(() => {
+          accepted = true;
+          if (loaded) finish();
+        }, fail);
+      } else {
+        chrome.tabs.get(tabId).then((t) => {
+          if (t && t.status === 'complete' && t.url && t.url !== 'about:blank') finish();
+        }).catch(() => finish());
+      }
+    } catch (e) {
+      fail(e);
     }
   });
 }
 
-async function ensureAgent(tabId) {
+async function ensureAgent(tabId, target = { tabId }) {
   await chrome.scripting.executeScript({
-    target: { tabId },
+    target,
     files: ['agent.js'],
     world: 'ISOLATED',
   });
 }
 
-async function callAgent(tabId, fn, args) {
-  await ensureAgent(tabId);
+async function callAgent(tabId, fn, args, frame) {
+  const target = fn === 'parse' ? { tabId, allFrames: true }
+    : frame == null ? { tabId } : { tabId, frameIds: [Number(frame)] };
+  await ensureAgent(tabId, target);
   const res = await chrome.scripting.executeScript({
-    target: { tabId },
+    target,
     world: 'ISOLATED',
     func: async (name, callArgs) => {
       try {
+        // roots() in the parent already includes directly accessible frames.
+        if (name === 'parse' && window.parent && window.parent !== window) {
+          try { if (window.parent.document) return null; } catch {}
+        }
         if (!window.__cua || typeof window.__cua[name] !== 'function') {
           return { __cua_err: 'page agent missing ' + name };
         }
@@ -809,6 +888,14 @@ async function callAgent(tabId, fn, args) {
     args: [fn, args || []],
   });
   if (!res || !res.length) throw new Error('script returned no result');
+  if (fn === 'parse') {
+    const sorted = [...res].sort((a, b) => (a.frameId ?? 0) - (b.frameId ?? 0));
+    const top = sorted.find(r => (r.frameId ?? 0) === 0) || sorted[0];
+    if (top?.result && typeof top.result === 'object' && top.result.__cua_err) {
+      throw new Error(top.result.__cua_err);
+    }
+    return sorted.filter(r => r.result && !r.result.__cua_err);
+  }
   const val = res[0].result;
   if (val && typeof val === 'object' && val.__cua_err) throw new Error(val.__cua_err);
   return val;
@@ -848,11 +935,12 @@ async function dispatch(m, p) {
       const url = assertAllowedNavUrl(p.url);
       const groupTitle = normalizeGroupTitle(p.group);
       const targetWin = await pickAgentWindow(groupTitle);
-      const createOpts = targetWin && targetWin.id != null ? { url, active: false, windowId: targetWin.id } : { url, active: false };
-      const tab = await chrome.tabs.create(createOpts);
+      const tab = targetWin && targetWin.id != null
+        ? await chrome.tabs.create({ url, active: false, windowId: targetWin.id })
+        : (await chrome.windows.create({ url, state: 'minimized' })).tabs[0];
       await markOpened(tab.id);
       await groupAgentTab(tab, groupTitle);
-      await waitTabComplete(tab.id, 15000, false);
+      await waitTabComplete(tab.id, 15000);
       const cur = await chrome.tabs.get(tab.id);
       return { handle: String(cur.id), title: cur.title || '', app: cur.url || url };
     }
@@ -891,18 +979,21 @@ async function dispatch(m, p) {
       const raw = String(p.url || '').trim();
       const cmd = raw.toLowerCase();
       const targetUrl = cmd === 'back' || cmd === 'forward' || cmd === 'reload' ? null : assertAllowedNavUrl(raw);
-      const waiter = waitTabComplete(tabId, 15000, true);
-      if (cmd === 'back') await chrome.tabs.goBack(tabId);
-      else if (cmd === 'forward') await chrome.tabs.goForward(tabId);
-      else if (cmd === 'reload') await chrome.tabs.reload(tabId);
-      else await chrome.tabs.update(tabId, { url: targetUrl });
-      await waiter;
+      await waitTabComplete(tabId, 15000, () => {
+        if (cmd === 'back') return chrome.tabs.goBack(tabId);
+        if (cmd === 'forward') return chrome.tabs.goForward(tabId);
+        if (cmd === 'reload') return chrome.tabs.reload(tabId);
+        return chrome.tabs.update(tabId, { url: targetUrl });
+      });
       return true;
     }
 
+    case 'parse':
+      return callAgent(Number(p.h), 'parse', [p.query, true]);
+
     case 'call': {
       const tabId = Number(p.h);
-      return await callAgent(tabId, p.fn, p.args);
+      return await callAgent(tabId, p.fn, p.args, p.frame);
     }
 
     case 'capture': {
@@ -917,12 +1008,26 @@ async function dispatch(m, p) {
       if (win && win.state === 'minimized') {
         throw new Error('BACKGROUND_TAB: the browser window is minimized');
       }
+      // captureVisibleTab targets a window. Even a switch away and back invalidates its pixels.
+      let switched = false;
+      const onActivated = info => {
+        if (info.windowId === tab.windowId && info.tabId !== tabId) switched = true;
+      };
+      const checkTab = async () => {
+        const current = await chrome.tabs.get(tabId);
+        if (switched || !current.active || current.windowId !== tab.windowId) throw new Error('active tab changed');
+      };
+      chrome.tabs.onActivated.addListener(onActivated);
       try {
+        await checkTab();
         const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'png' });
+        await checkTab();
         const idx = dataUrl.indexOf(',');
         return { png: idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl };
       } catch (e) {
         throw new Error('BACKGROUND_TAB: captureVisibleTab unavailable (' + String(e && e.message ? e.message : e) + ')');
+      } finally {
+        chrome.tabs.onActivated.removeListener(onActivated);
       }
     }
 
@@ -957,7 +1062,7 @@ async function dispatch(m, p) {
               return { __cua_err: 'fetch returned an opaque or URL-less response' };
             }
             const t = await r.text();
-            return { status: r.status, url: r.url, type: r.headers.get('content-type') || '', body: t.slice(0, 20000), len: t.length };
+            return { status: r.status, url: r.url, type: r.headers.get('content-type') || '', body: t.slice(0, t.codePointAt(19999) > 0xffff ? 19999 : 20000), len: t.length };
           } catch (e) {
             return { __cua_err: String(e && e.message ? e.message : e) };
           }
@@ -978,9 +1083,15 @@ async function dispatch(m, p) {
       }
       const cookies = await chrome.cookies.getAll({ url: tab.url });
       const storage = await callAgent(tabId, 'exportStorage', []);
+      // A navigation can finish between the tab lookup and the isolated-world read.
+      const origin = new URL(tab.url).origin;
+      if ((!storage.origin && !storage.url) || (storage.origin && storage.origin !== origin)
+          || (storage.url && new URL(storage.url).origin !== origin)) {
+        throw new Error('tab origin changed during session sync');
+      }
       return {
         url: tab.url,
-        origin: storage.origin || new URL(tab.url).origin,
+        origin,
         ua: storage.ua || navigator.userAgent,
         vw: storage.vw || 0,
         vh: storage.vh || 0,

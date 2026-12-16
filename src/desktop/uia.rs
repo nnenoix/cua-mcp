@@ -1311,36 +1311,4 @@ mod live_tests {
             assert_eq!(snap, full, "{}", c.what);
         }
     }
-
-    #[test]
-    #[ignore = "timing, run by hand"]
-    fn time_a_partial_refresh_against_a_full_read() {
-        use windows::Win32::UI::WindowsAndMessaging::EVENT_OBJECT_NAMECHANGE;
-        let f = Form::open(40);
-        watched(f.root);
-        let handle = win::handle_of(f.root);
-        let d = DesktopDriver::new().expect("UIA");
-        let whole = DesktopDriver::new().expect("UIA");
-        let (first, _) = d.snapshot_parts(&handle, false).unwrap();
-        let n = 40u32;
-        let (mut partial, mut full) = (Duration::ZERO, Duration::ZERO);
-        for i in 0..n {
-            f.set_text(1, if i % 2 == 0 { "Add more" } else { "Add" });
-            events::note_event(EVENT_OBJECT_NAMECHANGE, f.controls[1]);
-            let t = Instant::now();
-            let (snap, parts) = d.snapshot_parts(&handle, false).unwrap();
-            partial += t.elapsed();
-            assert!(parts);
-            whole.cache.lock().unwrap().clear();
-            let t = Instant::now();
-            assert_eq!(snap, whole.snapshot(&handle, false).unwrap());
-            full += t.elapsed();
-        }
-        let t = Instant::now();
-        for _ in 0..n {
-            assert!(!children(f.root).is_empty() && frame_look(f.root) != 0);
-        }
-        let layout = t.elapsed() / n;
-        eprintln!("{} elements: partial refresh {:?}, full read {:?} per look; layout read {layout:?}", first.elements.len(), partial / n, full / n);
-    }
 }

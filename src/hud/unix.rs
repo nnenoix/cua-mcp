@@ -34,7 +34,7 @@ pub fn status() -> Value {
 
 fn game_stem(s: &str) -> &str {
     let base = s.rsplit(['\\', '/']).next().unwrap_or(s).trim();
-    if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+    if base.len() > 4 && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".exe") {
         &base[..base.len() - 4]
     } else {
         base

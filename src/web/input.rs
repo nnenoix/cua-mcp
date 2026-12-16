@@ -57,7 +57,7 @@ impl WebDriver {
     }
 
     fn mouse_batch(&self, target: &str, events: Vec<Value>, end_pos: (f64, f64), timeout: Duration) -> Result<bool, String> {
-        if !matches!(self.mode, WebMode::LiveBridge) {
+        if !matches!(self.mode, WebMode::LiveBridge(_)) {
             return Ok(false);
         }
         let (cdp, sid, ps) = self.attach(target)?;
@@ -162,7 +162,7 @@ impl WebDriver {
             .last_mouse
             .unwrap_or(((to.0 - 48.0).max(4.0), (to.1 - 32.0).max(4.0)));
         let pts = Self::glide_points(from, to);
-        if matches!(self.mode, WebMode::LiveBridge) && pts.len() > 1 {
+        if matches!(self.mode, WebMode::LiveBridge(_)) && pts.len() > 1 {
             let (cdp, sid, _) = self.attach(target)?;
             let mask = keys::mod_mask(mods) | ps.data.lock().unwrap_or_else(|e| e.into_inner()).held_mods;
             let events: Vec<Value> = pts
@@ -212,7 +212,7 @@ impl WebDriver {
         let (b, bs) = Self::button_cdp(button);
         // On LiveBridge (MV3 extension), execute the curved glide + press/release sequence in ONE
         // IPC round-trip inside the extension instead of 10-12 sequential Native Messaging hops.
-        if matches!(self.mode, WebMode::LiveBridge) {
+        if matches!(self.mode, WebMode::LiveBridge(_)) {
             let (cdp, sid, ps) = self.attach(target)?;
             let (from, mask) = {
                 let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -421,7 +421,7 @@ impl WebDriver {
             .unwrap_or(0xCAFE_BABE);
         let DragPlan { moves, end_pos, release_settle_ms } = Self::drag_trajectory((x1, y1), (x2, y2), duration_ms, human, vp, seed);
         let press_delay = if human { 28 + (seed % 24) } else { moves.first().map_or(6, |m| m.1.max(4)) };
-        if matches!(self.mode, WebMode::LiveBridge) {
+        if matches!(self.mode, WebMode::LiveBridge(_)) {
             let mask = keys::mod_mask(mods) | ps.data.lock().unwrap_or_else(|e| e.into_inner()).held_mods;
             let mut events: Vec<Value> = Vec::with_capacity(moves.len() + 3);
             let push_ev = |events: &mut Vec<Value>, kind: &str, x: f64, y: f64, eb: &str, ebs: i64, cc: i64, delay: u64| {
@@ -496,7 +496,7 @@ impl WebDriver {
         }
         let start = pts[0];
         let end = *pts.last().unwrap();
-        if matches!(self.mode, WebMode::LiveBridge) {
+        if matches!(self.mode, WebMode::LiveBridge(_)) {
             let mask = keys::mod_mask(mods) | ps.data.lock().unwrap_or_else(|e| e.into_inner()).held_mods;
             let mut events: Vec<Value> = Vec::with_capacity(moves.len() + 3);
             let push_ev = |events: &mut Vec<Value>, kind: &str, x: f64, y: f64, eb: &str, ebs: i64, cc: i64, delay: u64| {
@@ -548,7 +548,7 @@ impl WebDriver {
             d.held_buttons |= bs;
             (d.held_buttons, keys::mod_mask(mods) | d.held_mods)
         };
-        if matches!(self.mode, WebMode::LiveBridge) {
+        if matches!(self.mode, WebMode::LiveBridge(_)) {
             let mut m = json!({"type": "mouseMoved", "x": x, "y": y, "button": "none", "buttons": held & !bs, "clickCount": 0});
             let mut p = json!({"type": "mousePressed", "x": x, "y": y, "button": b, "buttons": held, "clickCount": 1});
             if mask != 0 {
@@ -573,7 +573,7 @@ impl WebDriver {
             d.held_buttons &= !bs;
             (d.held_buttons, keys::mod_mask(mods) | d.held_mods)
         };
-        if matches!(self.mode, WebMode::LiveBridge) {
+        if matches!(self.mode, WebMode::LiveBridge(_)) {
             let mut m = json!({"type": "mouseMoved", "x": x, "y": y, "button": b, "buttons": held | bs, "clickCount": 0});
             let mut r = json!({"type": "mouseReleased", "x": x, "y": y, "button": b, "buttons": held, "clickCount": 1});
             if mask != 0 {

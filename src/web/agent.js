@@ -73,7 +73,16 @@
       }
     }
   });
-  try { mo.observe(document, { subtree: true, childList: true, attributes: true, characterData: true }); } catch (e) {}
+  // A document observer cannot see mutations underneath a shadow boundary.
+  const observedRoots = new WeakSet();
+  const observeRoot = root => {
+    if (observedRoots.has(root)) return;
+    try {
+      mo.observe(root, { subtree: true, childList: true, attributes: true, characterData: true });
+      observedRoots.add(root);
+    } catch (e) {}
+  };
+  observeRoot(document);
   for (const ev of ['input', 'change', 'scroll']) document.addEventListener(ev, () => { muts++; quietMuts++; }, true);
 
   const key = (el) => {
@@ -81,8 +90,9 @@
     if (!k) {
       k = tok + ':' + (++seq);
       keyOf.set(el, k);
-      byKey.set(k, new WeakRef(el));
     }
+    // A virtualized list can reinsert the same node after prune removed its reverse mapping.
+    if (!byKey.has(k)) byKey.set(k, new WeakRef(el));
     return k;
   };
   const find = (k) => {
@@ -95,6 +105,8 @@
     for (const [k, r] of byKey) { const el = r.deref(); if (!el || !el.isConnected) byKey.delete(k); }
   };
 
+  // A lone surrogate in a clipped CDP string makes the entire JSON reply unreadable by serde_json.
+  const clipText = (s, limit) => s.length <= limit ? s : s.slice(0, s.codePointAt(limit - 1) > 0xffff ? limit - 1 : limit);
   const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
   const text = (el) => clean(el.innerText !== undefined ? el.innerText : el.textContent);
 
@@ -146,8 +158,8 @@
     if (al && al.trim()) return clean(al);
     const lb = el.getAttribute('aria-labelledby');
     if (lb) {
-      const doc = el.ownerDocument || document;
-      const t = clean(lb.split(/\s+/).map((id) => { const e = doc.getElementById(id); return e ? text(e) : ''; }).join(' '));
+      const root = el.getRootNode();
+      const t = clean(lb.split(/\s+/).map((id) => { const e = root.getElementById(id); return e ? text(e) : ''; }).join(' '));
       if (t) return t;
     }
     const tag = el.tagName;
@@ -162,7 +174,7 @@
     }
     if (role !== 'input' && role !== 'combo') {
       const t = text(el);
-      if (t) return t.slice(0, 200);
+      if (t) return clipText(t, 200);
     }
     const ph = el.getAttribute('placeholder');
     if (ph) return clean(ph);
@@ -186,7 +198,7 @@
     }
     if (tag === 'TEXTAREA') return el.value;
     if (tag === 'SELECT') { const o = el.selectedOptions && el.selectedOptions[0]; return o ? clean(o.textContent) : ''; }
-    if (role === 'input' && el.isContentEditable) return text(el).slice(0, 120);
+    if (role === 'input' && el.isContentEditable) return clipText(text(el), 120);
     const vn = el.getAttribute('aria-valuenow');
     if (vn !== null) return el.getAttribute('aria-valuetext') || vn;
     return null;
@@ -237,6 +249,9 @@
       }
     }
     extraRoots.push(new WeakRef(sr));
+    // CDP registration changes the searchable tree without a document mutation.
+    structMuts++;
+    muts++;
     return true;
   };
 
@@ -255,6 +270,7 @@
     const visit = (root, ox, oy, depth, scanOpen) => {
       if (!root || seenRoots.has(root)) return;
       seenRoots.add(root);
+      if (root !== document) observeRoot(root);
       out.push({ root, ox, oy });
       if (depth > 4) return;
       if (scanOpen) {
@@ -288,15 +304,16 @@
     };
     visit(document, 0, 0, 0, rescan);
     if (!rescan) {
-      for (let i = cachedShadowHosts.length - 1; i >= 0; i--) {
-        const host = cachedShadowHosts[i].deref();
-        if (!host || !host.isConnected || !host.shadowRoot) {
-          cachedShadowHosts.splice(i, 1);
-          continue;
-        }
+      // Keep the discovery order so a repeated locator still picks the same first match.
+      let live = 0;
+      for (const ref of cachedShadowHosts) {
+        const host = ref.deref();
+        if (!host || !host.isConnected || !host.shadowRoot) continue;
+        cachedShadowHosts[live++] = ref;
         const { ox, oy } = frameOffset(host);
         visit(host.shadowRoot, ox, oy, 1, false);
       }
+      cachedShadowHosts.length = live;
     }
     for (let i = extraRoots.length - 1; i >= 0; i--) {
       const sr = extraRoots[i].deref();
@@ -412,7 +429,7 @@
           if (p && cursorOf(p) === 'pointer') continue;
           const cs = getComputedStyle(e);
           if (cs.visibility === 'hidden' || parseFloat(cs.opacity) < 0.05) continue;
-          const name = clean(e.getAttribute('aria-label')) || text(e).slice(0, 200) || clean(e.getAttribute('title'));
+          const name = clean(e.getAttribute('aria-label')) || clipText(text(e), 200) || clean(e.getAttribute('title'));
           if (!name) continue;
           if (inView && covered(e, r, ox, oy, vw, vh)) continue;
           seen.add(e);
@@ -426,8 +443,8 @@
   const describe = (h) => {
     if (!h) return '';
     let c = h;
-    while (c) { if (keyOf.has(c)) return { key: keyOf.get(c), text: '' }; c = c.parentElement; }
-    return { key: null, text: (h.tagName || '').toLowerCase() + (h.id ? '#' + h.id : '') + ' ' + text(h).slice(0, 40) };
+    while (c) { if (keyOf.has(c)) return { key: key(c), text: '' }; c = c.parentElement; }
+    return { key: null, text: (h.tagName || '').toLowerCase() + (h.id ? '#' + h.id : '') + ' ' + clipText(text(h), 40) };
   };
 
   const hitPoint = (el, r, ox, oy, vw, vh) => {
@@ -695,7 +712,7 @@
         }
       : { left: 0, top: 0, right: vw, bottom: vh };
     if (clip.right <= clip.left || clip.bottom <= clip.top) {
-      return (root.innerText || '').slice(0, 60000);
+      return clipText(root.innerText || '', 60000);
     }
     const out = [];
     const range = doc.createRange();
@@ -755,7 +772,7 @@
         if (tag === 'IMG') {
           if (r.width >= 48 && r.height >= 48) {
             const alt = clean(node.getAttribute('alt'));
-            pushStr(alt ? '[img: ' + alt.slice(0, 60) + ']' : '[img]');
+            pushStr(alt ? '[img: ' + clipText(alt, 60) + ']' : '[img]');
           }
           return;
         }
@@ -779,7 +796,7 @@
     };
     walk(root, false);
     const joined = out.join('').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
-    return joined || stripPua(root.innerText || '').slice(0, 60000);
+    return joined || clipText(stripPua(root.innerText || ''), 60000);
   };
 
   const textIn = (k, x, y) => {
@@ -790,7 +807,7 @@
       const hit = deepElementFromPoint(x, y);
       el = hit ? hit.el : null;
     }
-    if (!el) return bodyText().slice(0, 60000);
+    if (!el) return clipText(bodyText(), 60000);
     const doc = el.ownerDocument || document;
     // Prefer a real vertical scroll container (min 100px tall) so horizontally scrollable <pre>/tables
     // or tiny widgets inside a chat/article never hijack container-scoped reading.
@@ -809,7 +826,7 @@
         root = el;
       }
     }
-    return visibleTextOf(root || doc.body || document.body).slice(0, 60000);
+    return clipText(visibleTextOf(root || doc.body || document.body), 60000);
   };
 
   const bodyText = () => {
@@ -923,7 +940,7 @@
     const el = find(k);
     if (!el) return null;
     const role = roleOf(el) || 'click';
-    const name = (nameOf(el, role) || '').replace(/"/g, "'").slice(0, 60);
+    const name = clipText((nameOf(el, role) || '').replace(/"/g, "'"), 60);
     const css = cssPath(el);
     return (css ? 'css=' + css + ' ' : '') + 'role=' + role + ' name="' + name + '"';
   };
@@ -942,7 +959,7 @@
     for (const { root } of roots()) {
       for (const el of root.querySelectorAll(SEL)) {
         if ((roleOf(el) || 'click') !== role || !visibleBox(el)) continue;
-        const n = (nameOf(el, role) || '').replace(/"/g, "'").slice(0, 60);
+        const n = clipText((nameOf(el, role) || '').replace(/"/g, "'"), 60);
         if (n === name) return key(el);
         if (!partial && name && n.startsWith(name.slice(0, 20))) partial = key(el);
       }
@@ -1231,7 +1248,7 @@
     const MAX = 25;
     const labelOf = (el) => {
       const role = roleOf(el) || el.tagName.toLowerCase();
-      const name = (nameOf(el, role) || text(el)).slice(0, 40).replace(/"/g, "'");
+      const name = clipText(nameOf(el, role) || text(el), 40).replace(/"/g, "'");
       return role + (name ? ' "' + name + '"' : '');
     };
     const isTransparentAncestor = (el) => {
@@ -1303,10 +1320,10 @@
         range.selectNodeContents(n);
         const r = range.getBoundingClientRect();
         if (r.width < 2 || r.height < 2 || r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) continue;
-        texts.push({ el: p, lbl: 'text "' + s.slice(0, 36).replace(/"/g, "'") + '"', x: r.left, y: r.top, w: r.width, h: r.height });
+        texts.push({ el: p, lbl: 'text "' + clipText(s, 36).replace(/"/g, "'") + '"', x: r.left, y: r.top, w: r.width, h: r.height });
         if (issues.length < MAX && !clippedParents.has(p) && (cs.overflowX === 'hidden' || cs.overflowX === 'clip') && p.scrollWidth > p.clientWidth + 3) {
           clippedParents.add(p);
-          issues.push('clipped-x: text "' + s.slice(0, 36).replace(/"/g, "'") + '" scroll=' + p.scrollWidth + ' > box=' + p.clientWidth);
+          issues.push('clipped-x: text "' + clipText(s, 36).replace(/"/g, "'") + '" scroll=' + p.scrollWidth + ' > box=' + p.clientWidth);
         }
       }
     }
@@ -1508,11 +1525,371 @@
     return { checked, loading, tiles, ready };
   };
 
+  const styles = (query) => {
+    const q = (query || '').trim();
+    const nodes = new Set();
+    const add = el => { if (el && nodes.size < 5) nodes.add(el); };
+    const point = q.match(/^(-?[\d.]+)\s*,\s*(-?[\d.]+)$/);
+    if (!q) {
+      add(document.documentElement);
+      add(document.body);
+      for (const sel of ['header,nav', 'main,h1', 'button,[role=button]', 'input:not([type=hidden])']) {
+        const el = Array.from(document.querySelectorAll(sel)).find(el => visibleBox(el));
+        if (el) nodes.add(el);
+      }
+    } else if (q.startsWith('key=')) {
+      add(find(q.slice(4)));
+    } else if (point) {
+      add(document.elementFromPoint(+point[1] / devicePixelRatio, +point[2] / devicePixelRatio));
+    } else if (q.startsWith('css=')) {
+      const css = q.slice(4);
+      try {
+        for (const el of document.querySelectorAll(css)) { add(el); if (nodes.size === 5) break; }
+        if (!nodes.size) for (const {root} of roots()) {
+          if (!root.host || root.mode !== 'open') continue;
+          for (const el of root.querySelectorAll(css)) { add(el); if (nodes.size === 5) break; }
+          if (nodes.size === 5) break;
+        }
+      } catch (_) { return 'Invalid CSS selector'; }
+    } else {
+      const needle = q.toLowerCase();
+      for (const {root} of roots()) {
+        for (const el of root.querySelectorAll(SEL + ',h1,h2,h3,p,label,span')) {
+          if (visibleBox(el) && (nameOf(el, roleOf(el)) || text(el)).toLowerCase().includes(needle)) add(el);
+          if (nodes.size === 5) break;
+        }
+        if (nodes.size === 5) break;
+      }
+    }
+    const fields = ['fontFamily','fontSize','fontWeight','lineHeight','letterSpacing','color','backgroundColor',
+      'backgroundImage','border','borderRadius','boxShadow','display','position','gap','padding','opacity','zIndex'];
+    const lines = [];
+    for (const el of nodes) {
+      const r = el.getBoundingClientRect();
+      const cs = el.ownerDocument.defaultView.getComputedStyle(el);
+      const rect = [r.x, r.y, r.width, r.height].map(Math.round).join(',');
+      lines.push(el.localName + (el.id ? '#' + clipText(el.id, 60) : '') + ' [' + rect + '] ' +
+        fields.map(k => k + '=' + clipText(cs[k], 96)).join(' '));
+    }
+    if (!nodes.size) lines.push('(no matching elements)');
+    const vars = new Set();
+    const scan = rules => {
+      for (const rule of rules) {
+        if (vars.size >= 25) return;
+        if (rule.selectorText && rule.selectorText.includes(':root')) {
+          for (const name of rule.style) {
+            if (name.startsWith('--')) vars.add(name);
+            if (vars.size === 25) break;
+          }
+        }
+        if (rule.cssRules) scan(rule.cssRules);
+      }
+    };
+    for (const sheet of document.styleSheets) {
+      try { scan(sheet.cssRules); } catch (_) {}
+    }
+    const rootStyle = getComputedStyle(document.documentElement);
+    if (vars.size) lines.push(':root ' + Array.from(vars, k => k + '=' + clipText(rootStyle.getPropertyValue(k).trim(), 60)).join(' '));
+    const fonts = new Set();
+    for (const font of document.fonts || []) {
+      if (font.status === 'loaded') fonts.add(font.family);
+      if (fonts.size === 15) break;
+    }
+    lines.push('loaded fonts: ' + Array.from(fonts).join(', '));
+    return clipText(lines.join('\n'), 4000);
+  };
+
+  // The parse grammar is data only. Split outside CSS strings, attribute selectors and :is(...).
+  const splitQuery = (s, sep) => {
+    let quote = '', depth = 0, start = 0;
+    const parts = [];
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (c === '\\') { i++; continue; }
+      if (quote) { if (c === quote) quote = ''; continue; }
+      if (c === '"' || c === "'") quote = c;
+      else if (c === '[' || c === '(') depth++;
+      else if (c === ']' || c === ')') depth--;
+      else if (!depth && c === sep) { parts.push(s.slice(start, i).trim()); start = i + 1; }
+    }
+    parts.push(s.slice(start).trim());
+    return parts;
+  };
+
+  const parseText = s => clipText(String(s ?? ''), 4096).replace(/[\uD800-\uDFFF]/gu, '\uFFFD');
+  const attr = (el, name) => el?.getAttribute?.(name) ?? '';
+  const absolute = (el, name) => {
+    let raw = (name === 'src' && el?.currentSrc) || el?.[name] || attr(el, name);
+    if (!raw || typeof raw !== 'string') return '';
+    try { raw = new URL(raw, el.ownerDocument?.baseURI || document.baseURI).href; } catch {}
+    return parseText(raw);
+  };
+  const tableSelector = 'table,[role="table"],[role="grid"]';
+  const parseTable = (table, limit) => {
+    const rows = [], headers = [], pending = [];
+    const tr = table.rows || table.querySelectorAll('tr,[role="row"]');
+    let width = 0, size = 0;
+    for (const row of tr) {
+      if (row.closest && row.closest(tableSelector) !== table) continue;
+      const cells = row.cells || row.querySelectorAll('th,td,[role="cell"],[role="gridcell"],[role="columnheader"],[role="rowheader"]');
+      const line = [];
+      for (const [i, span] of pending.entries()) {
+        if (span?.left > 0) { line[i] = span.value; span.left--; }
+      }
+      let col = 0, heading = cells.length > 0;
+      for (const cell of cells) {
+        while (line[col] !== undefined) col++;
+        if (col >= 256) break;
+        if (cell.localName !== 'th' && attr(cell, 'role') !== 'columnheader') heading = false;
+        const span = (k, fallback) => Math.min(256, Math.max(1, parseInt(attr(cell, 'aria-' + k) || attr(cell, k) || fallback, 10) || 1));
+        const w = span('colspan', cell.colSpan);
+        const h = attr(cell, 'rowspan') === '0' ? (row.parentElement?.rows?.length ?? tr.length) - (row.sectionRowIndex || 0) : span('rowspan', cell.rowSpan);
+        const value = parseText(text(cell));
+        for (let j = 0; j < w && col < 256; j++, col++) {
+          line[col] = value;
+          if (h > 1) pending[col] = { value, left: h - 1 };
+        }
+      }
+      width = Math.max(width, line.length);
+      size += JSON.stringify(line).length;
+      if (size > limit || rows.length >= 1000) break;
+      if (!rows.length && (heading || row.parentElement?.localName === 'thead')) {
+        line.forEach((v, i) => { if (v && headers[i] !== v) headers[i] = headers[i] ? headers[i] + ' / ' + v : v; });
+      } else if (line.length) rows.push(line);
+    }
+    for (const row of rows) for (let i = 0; i < width; i++) row[i] ??= '';
+    return { headers, rows };
+  };
+
+  const parse = (query, details = false) => {
+    const q = String(query || '').trim() || 'auto';
+    const sources = roots();
+    function* all(selector) {
+      for (const { root } of sources) {
+        let els;
+        try { els = root.querySelectorAll(selector); }
+        catch { throw new Error('Invalid CSS selector: ' + selector); }
+        for (const el of els) if (!isOverlayNode(el)) yield el;
+      }
+    }
+    const keys = [], scrolls = new Map();
+    const track = el => {
+      if (!details) return;
+      const doc = el.ownerDocument || document;
+      const sc = findScrollerOrSelf(el, 'y') || doc.scrollingElement || doc.documentElement;
+      if (sc && sc.scrollHeight > sc.clientHeight) scrolls.set(sc, (scrolls.get(sc) || 0) + 1);
+    };
+    // Bound the serialized view before crossing the bridge. Never slice serialized JSON.
+    const collect = (els, make, limit = 120000) => {
+      const out = [];
+      for (const el of els) {
+        const value = make(el);
+        if (value == null) continue;
+        limit -= JSON.stringify(value).length + 1;
+        if (limit < 0) break;
+        track(el);
+        out.push(value);
+        if (out.length >= 1500) break;
+      }
+      return out;
+    };
+    const links = (filter, limit) => {
+      const seen = new Set();
+      return collect(all('a[href],area[href]'), el => {
+        const href = absolute(el, 'href');
+        const label = parseText(text(el) || attr(el, 'aria-label') || attr(el, 'alt'));
+        if (!href || seen.has(href) || !(label + ' ' + href).toLowerCase().includes(filter)) return;
+        seen.add(href);
+        const title = parseText(attr(el, 'title'));
+        return { text: label, href, ...(title && { title }) };
+      }, limit);
+    };
+    const tables = (filter, limit = 120000) => collect(all(tableSelector), el => {
+      if (filter) {
+        let matches = false;
+        try { matches = el.matches(filter); } catch {}
+        if (!matches && ![el.id, attr(el, 'aria-label'), text(el)].join(' ').toLowerCase().includes(filter.toLowerCase())) return;
+      }
+      return parseTable(el, limit - 128);
+    }, limit);
+    const metadata = () => {
+      const meta = Object.create(null), json_ld = [], json = [];
+      let budget = 60000, skipped = 0;
+      for (const el of all('meta,link[rel~="canonical"]')) {
+        const canonical = el.localName === 'link';
+        const k = canonical ? 'canonical' : attr(el, 'property') || attr(el, 'name') || attr(el, 'http-equiv');
+        const val = canonical ? absolute(el, 'href') : parseText(attr(el, 'content'));
+        if ((budget -= k.length + val.length + 6) < 0) break;
+        if (k && val) meta[k] ??= val;
+      }
+      budget = 80000;
+      for (const el of all('script[type],script#__NEXT_DATA__')) {
+        const type = (attr(el, 'type') || el.type || '').split(';')[0].trim().toLowerCase();
+        if (type !== 'application/ld+json' && type !== 'application/json' && el.id !== '__NEXT_DATA__') continue;
+        const raw = el.textContent || '';
+        if (!raw) continue;
+        if (raw.length > 2000000) { skipped++; continue; }
+        try {
+          const value = JSON.parse(raw);
+          const encoded = JSON.stringify(value);
+          // Keep well within the CDP/serde recursion limit even for untrusted scripts.
+          if (encoded.length > budget || /\\u[dD][89a-fA-F][\da-fA-F]{2}/.test(encoded)) { skipped++; continue; }
+          let depth = 0, max = 0;
+          for (const c of encoded.replace(/"(?:\\.|[^"\\])*"/g, '')) {
+            if (c === '[' || c === '{') max = Math.max(max, ++depth);
+            if (c === ']' || c === '}') depth--;
+          }
+          if (max > 64) { skipped++; continue; }
+          budget -= encoded.length + 1;
+          (type === 'application/ld+json' ? json_ld : json).push(value);
+        } catch { /* malformed or excessively deep script */ }
+      }
+      const microdata = collect(all('[itemscope]'), el => {
+        const properties = Object.create(null);
+        let left = 12000;
+        for (const child of el.querySelectorAll('[itemprop]')) {
+          if (child.parentElement?.closest('[itemscope]') !== el) continue;
+          const val = parseText(attr(child, 'content') || absolute(child, 'href') || absolute(child, 'src') || attr(child, 'datetime') || text(child));
+          const name = attr(child, 'itemprop');
+          if ((left -= name.length + val.length + 6) < 0) break;
+          properties[name] = val;
+        }
+        return { type: parseText(attr(el, 'itemtype')), properties };
+      }, 24000);
+      return { url: parseText(document.URL || globalThis.location?.href), title: parseText(document.title), meta, json_ld, json, microdata,
+        ...(skipped && { skipped_json_blocks: skipped }) };
+    };
+    function* repeated() {
+      const selector = 'article,li,tr,[role="article"],[role="listitem"],[role="row"],[data-mid],[data-message-id],.message,.card,.bubble,[data-testid="tweet"],[role="feed"] > *';
+      for (const { root } of sources) {
+        const matches = root.querySelectorAll(selector);
+        const ancestors = new Set();
+        for (const el of matches) {
+          for (let p = el.parentElement; p && !ancestors.has(p); p = p.parentElement) ancestors.add(p);
+          if (!isOverlayNode(el) && !el.parentElement?.closest?.(selector)) yield el;
+        }
+        // Unmarked virtual lists often have sibling divs with one shared class.
+        const groups = new Map();
+        for (const el of root.querySelectorAll('div,section,a,[data-id]')) {
+          if (!el.parentElement || isOverlayNode(el)) continue;
+          if (ancestors.has(el) || (matches.length && el.closest?.(selector))) continue;
+          let group = groups.get(el.parentElement);
+          if (!group) groups.set(el.parentElement, group = new Map());
+          const kind = el.localName + '.' + (el.classList?.[0] || '');
+          if (!group.has(kind)) group.set(kind, []);
+          group.get(kind).push(el);
+        }
+        for (const group of groups.values()) for (const siblings of group.values()) {
+          if (siblings.length >= (matches.length ? 3 : 2)) yield* siblings;
+        }
+      }
+    }
+    const items = (selector, fields, limit) => {
+      const cols = fields == null ? null : splitQuery(fields, ',').map(part => {
+        const eq = part.indexOf('=');
+        if (eq < 1) throw new Error('Expected field=selector@attr');
+        const [sel, name = 'text', extra] = splitQuery(part.slice(eq + 1), '@');
+        if (extra != null || !name) throw new Error('Invalid attribute projection');
+        return [part.slice(0, eq).trim(), sel, name];
+      });
+      return collect(selector ? all(selector) : repeated(), el => {
+        const id = parseText(attr(el, 'data-mid') || attr(el, 'data-id') || attr(el, 'data-message-id') || el.id || attr(el, 'id'));
+        const test = parseText(attr(el, 'data-testid'));
+        const label = parseText(text(el));
+        const first = sel => el.matches?.(sel) ? el : el.querySelector?.(sel);
+        const href = absolute(first('a[href]'), 'href');
+        const src = absolute(first('img,video,audio,source'), 'src');
+        const timeEl = first('time');
+        const time = timeEl && parseText(attr(timeEl, 'datetime') || text(timeEl));
+        const row = { text: label };
+        if (id || test) row.id = id || test;
+        if (href) row.href = href;
+        if (src) row.src = src;
+        if (time) row.time = time;
+        if (!selector && !label && !id && !href && !src) return;
+        const result = !cols ? row : Object.fromEntries(cols.map(([field, sel, name]) => {
+          const target = sel ? el.querySelector(sel) : el;
+          let value = '';
+          if (target) {
+            if (name === 'text') value = text(target);
+            else if (name === 'html') value = target.innerHTML;
+            else if (name === 'href' || name === 'src') value = absolute(target, name);
+            else if (name === 'value') value = target.type === 'password' ? '•••' : target.value ?? attr(target, name);
+            else value = attr(target, name);
+          }
+          return [field, parseText(value)];
+        }));
+        // A test ID can be shared by an entire feed. Include content and projected attributes.
+        if (details) {
+          const identity = id || JSON.stringify([test, href, label, src, time, cols && result]);
+          let hash = 2166136261;
+          for (let i = 0; i < identity.length; i++) hash = Math.imul(hash ^ identity.charCodeAt(i), 16777619);
+          const frame = el.ownerDocument?.defaultView?.frameElement;
+          const prefix = frame ? key(frame) + ':' : '';
+          keys.push(prefix + (id && id.length < 128 ? 'id:' + id : 'hash:' + (hash >>> 0)));
+        }
+        return result;
+      }, limit);
+    };
+    const mode = /^(links|media|tables)(?::([\s\S]*))?$/.exec(q);
+    const filter = (mode?.[2] || '').trim();
+    let data;
+    if (q === 'auto') data = { ...metadata(), tables: tables('', 125000), items: items(null, null, 60000), links: links('', 40000) };
+    else if (q === 'meta' || q === 'json') data = metadata();
+    else if (mode?.[1] === 'links') data = links(filter.toLowerCase());
+    else if (mode?.[1] === 'tables') data = tables(filter);
+    else if (mode?.[1] === 'media') {
+      data = collect(all('img,video,audio'), el => {
+        const tag = el.localName, alt = parseText(attr(el, 'alt') || attr(el, 'aria-label') || attr(el, 'title'));
+        const src = absolute(el, 'src') || absolute(el.querySelector?.('source'), 'src');
+        if (![src, alt, tag].join(' ').toLowerCase().includes(filter.toLowerCase())) return;
+        return { tag, src, alt, width: el.naturalWidth || el.videoWidth || el.width || 0, height: el.naturalHeight || el.videoHeight || el.height || 0 };
+      });
+    } else if (q === 'items') data = items();
+    else {
+      const [sel, fields, extra] = splitQuery(q.replace(/^css=/, ''), '|');
+      if (!sel || extra != null) throw new Error('Expected a CSS selector and optional | field=selector@attr');
+      data = items(sel, fields);
+    }
+    if (!details) return data;
+    let score = 0, scroller = null;
+    for (const [el, count] of scrolls) {
+      const weight = Math.sqrt(count) * el.clientHeight * (el.clientWidth || 1);
+      if (weight > score) { score = weight; scroller = key(el); }
+    }
+    keys.length = Math.min(keys.length, (Array.isArray(data) ? data : data.items || []).length);
+    return { data, keys, score, scroller };
+  };
+
+  // Only act invokes this. A row used as an anchor may unmount on the first scroll.
+  let lastAnchor;
+  const parseScroll = (k, x, y, up) => {
+    const el = k ? find(k) : null;
+    let sc;
+    if (el) {
+      sc = findScrollerOrSelf(el, 'y') || el.ownerDocument.scrollingElement || el.ownerDocument.documentElement;
+      lastAnchor = { k, ref: new WeakRef(sc) };
+    } else if (k) {
+      sc = lastAnchor?.k === k && lastAnchor.ref.deref();
+      if (!sc?.isConnected) throw new Error('parse scroll container is gone');
+    } else {
+      sc = scrollTargetAt(x, y).sc;
+    }
+    if (!sc) return false;
+    const before = sc.scrollTop;
+    // Do not clamp negative offsets in column-reverse chats.
+    const top = before + (up ? -1 : 1) * Math.max(1, Math.floor(sc.clientHeight * 0.8));
+    if (sc.scrollTo) sc.scrollTo({ top, behavior: 'instant' });
+    else sc.scrollTop = top;
+    return before !== sc.scrollTop;
+  };
+
   window.__cua = {
+    parse, parseScroll,
     snap, point, box, view, focus, setValue, valueNow, select, findOption, check, wait, settle, loc, findLoc, el: find,
     deepActive, deepElementFromPoint,
-    addShadowRoot, actClick, actHover, actDrag, actMouse, actType, actKey, actWheel, exportStorage, layout, captchaState, hudInit, hudMove, hudKey, hudOff,
-    text: () => bodyText().slice(0, 60000), textIn, scrollInfo, scrollNudge, fp: () => location.href + '#' + muts, waitQuiet,
+    addShadowRoot, actClick, actHover, actDrag, actMouse, actType, actKey, actWheel, exportStorage, layout, styles, captchaState, hudInit, hudMove, hudKey, hudOff,
+    text: () => clipText(bodyText(), 60000), textIn, scrollInfo, scrollNudge, fp: () => location.href + '#' + muts, waitQuiet,
     selection: () => String(window.getSelection ? window.getSelection() : ''),
   };
   return 'installed';

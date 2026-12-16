@@ -1,4 +1,6 @@
 /target/
+/dist/
+assets/demo.mp4
 *.log
 *.tmp
 *.old

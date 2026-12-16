@@ -16,6 +16,7 @@ mod exec;
 mod inspect;
 mod menu_chain;
 mod names;
+mod parsing;
 mod target_ops;
 
 pub use auth::AuthScope;
@@ -112,6 +113,17 @@ pub struct TargetInfo {
     pub title: String,
     /// URL for tabs, process name for windows.
     pub app: String,
+}
+
+#[derive(Default, Debug, serde::Deserialize)]
+pub struct ParseView {
+    pub data: Value,
+    #[serde(default)]
+    pub keys: Vec<String>,
+    #[serde(default)]
+    pub scroller: Option<String>,
+    #[serde(default)]
+    pub score: f64,
 }
 
 /// Pointer position for a driver: an element key or canonical client-area physical pixels.
@@ -514,8 +526,31 @@ pub(super) fn format_vision_os_summary(now: &DesktopState, last_act: Option<&Las
     out
 }
 
+pub struct MirrorPermit<'a>(&'a str);
+
+impl MirrorPermit<'_> {
+    pub fn allows(&self, url: &str, origin: &str) -> bool {
+        crate::net::host_of(url).as_deref() == Some(self.0)
+            && crate::net::host_of(origin).as_deref() == Some(self.0)
+            && crate::web::origin_of(url).is_some_and(|expected| crate::web::origin_of(origin).as_ref() == Some(&expected))
+    }
+}
+
+pub struct NetMockSpec<'a> {
+    pub url: Option<&'a str>,
+    pub method: Option<&'a str>,
+    pub status: Option<u16>,
+    pub headers: Option<&'a str>,
+    pub body: Option<&'a str>,
+    pub filter: Option<&'a str>,
+}
+
 pub trait Driver: Send + Sync {
     fn list(&self, filter: Option<&str>) -> Result<Vec<TargetInfo>, String>;
+    fn prepare_user(&self) -> Result<(), String> { Ok(()) }
+    fn open_url_profile(&self, url: &str, group: Option<&str>, _profile: Option<u32>) -> Result<TargetInfo, String> {
+        self.open_url_in_group(url, group)
+    }
     fn open_url(&self, _url: &str) -> Result<TargetInfo, String> {
         Err("this driver cannot open urls".into())
     }
@@ -586,13 +621,32 @@ pub trait Driver: Send + Sync {
     fn net_list(&self, _handle: &str, _filter: Option<&str>) -> Result<String, String> {
         Err("net works on browser tabs only".into())
     }
-    /// (request url, response body)
-    fn net_body(&self, _handle: &str, _n: u64) -> Result<(String, String), String> {
+    fn net_grep(&self, _handle: &str, _query: &str, _tab: Option<&str>, _cfg: &Config) -> Result<String, String> {
+        Err("response search requires CDP".into())
+    }
+    fn net_body(&self, _handle: &str, _n: u64) -> Result<(crate::web::cdp::NetEntry, String), String> {
         Err("net works on browser tabs only".into())
     }
     /// (final url after any redirect, formatted response)
     fn net_fetch(&self, _handle: &str, _url: &str, _method: &str, _headers: &str, _body: &str) -> Result<(String, String), String> {
         Err("net works on browser tabs only".into())
+    }
+    fn net_block(&self, _handle: &str, _url: Option<&str>, _filter: Option<&str>) -> Result<String, String> {
+        Err("net block requires CDP".into())
+    }
+    fn net_mock(&self, _handle: &str, _spec: &NetMockSpec<'_>) -> Result<String, String> {
+        Err("net mock requires CDP".into())
+    }
+    fn net_cookies(
+        &self,
+        _handle: &str,
+        _url: Option<&str>,
+        _filter: Option<&str>,
+        _headers: Option<&str>,
+        _body: Option<&str>,
+        _allow_browser_clear: bool,
+    ) -> Result<String, String> {
+        Err("net cookies requires CDP".into())
     }
     fn page_host(&self, _handle: &str) -> Option<String> {
         None
@@ -618,6 +672,19 @@ pub trait Driver: Send + Sync {
     /// Something the agent should know about this target that happened on its own (once).
     fn take_note(&self, _handle: &str) -> Option<String> {
         None
+    }
+    /// Isolated DOM read. Internal row keys and scroll hints stay out of MCP output.
+    fn parse(&self, _handle: &str, _query: &str) -> Result<ParseView, String> {
+        Err("parse requires a browser/CDP target (t*, u*, c*)".into())
+    }
+    fn parse_scroll(&self, _handle: &str, _at: Option<&Pointer>, _up: bool) -> Result<bool, String> {
+        Err("parse scroll requires a browser/CDP target".into())
+    }
+    fn styles(&self, _handle: &str, _find: Option<&str>) -> Result<Option<String>, String> {
+        Ok(None)
+    }
+    fn eval_page(&self, _handle: &str, _code: &str, _host: Option<&str>, _timeout: Duration) -> Result<String, String> {
+        Err("eval requires a CDP browser target".into())
     }
     /// Optional driver-native layout geometry audit (web checks text ranges, clipping, occlusion).
     fn layout(&self, _handle: &str, _id: &str) -> Result<Option<String>, String> {
@@ -662,7 +729,7 @@ pub trait Driver: Send + Sync {
         Err("session export is only supported on browser tabs".into())
     }
     /// Mirror `session` into a hidden agent browser tab and capture its rendered pixels.
-    fn render_session(&self, _source_id: &str, _session: &SessionSnapshot) -> Result<Frame, String> {
+    fn render_session(&self, _permit: MirrorPermit<'_>, _session: &SessionSnapshot) -> Result<Frame, String> {
         Err("hidden session rendering requires the agent browser".into())
     }
     /// Close any hidden mirror tab kept for `source_id`.
@@ -684,11 +751,11 @@ pub trait Driver: Send + Sync {
         Err("resize is not supported on this target".into())
     }
     /// List recorded downloads of a browser driver.
-    fn downloads_list(&self) -> Result<String, String> {
+    fn downloads_list(&self, _handle: &str) -> Result<String, String> {
         Err("downloads works on browser tabs only".into())
     }
     /// Newly finished downloads after `since`, returning `(new_cursor, lines)`.
-    fn downloads_since(&self, since: u64) -> (u64, Vec<String>) {
+    fn downloads_since(&self, _handle: &str, since: u64) -> (u64, Vec<String>) {
         (since, Vec::new())
     }
     /// Opt-in virtual-focus hook DLL for an already-running unprotected Session 1 desktop window.
@@ -798,6 +865,9 @@ struct SessionGroup {
     explicit: bool,
 }
 
+type DownloadScope = (u64, Kind, Option<u32>);
+type HostGrants = Mutex<HashMap<(u64, String), Instant>>;
+
 pub struct Engine {
     pub cfg: Config,
     drivers: Drivers,
@@ -812,7 +882,7 @@ pub struct Engine {
     baselines: Mutex<HashMap<(u64, String), u64>>,
     pub(super) pixel_baselines: Mutex<HashMap<(u64, String), u64>>,
     err_cursors: Mutex<HashMap<(u64, String), u64>>,
-    dl_cursors: Mutex<HashMap<(u64, Kind), u64>>,
+    dl_cursors: Mutex<HashMap<DownloadScope, u64>>,
     leases: Mutex<HashMap<String, Lease>>,
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Foreground lane lock for Child Session (`isolate: child`) so parallel tool calls on distinct
@@ -825,6 +895,10 @@ pub struct Engine {
     upload_grants: Mutex<HashMap<(u64, String, String), Instant>>,
     /// Per-session, per-host, per-HTTP-method TTL grants for mutating `net fetch` calls.
     net_write_grants: Mutex<HashMap<(u64, String, String), Instant>>,
+    session_sync_grants: HostGrants,
+    eval_grants: HostGrants,
+    session_user_profile: Mutex<HashMap<u64, u32>>,
+    local_dirs: Mutex<HashSet<(u64, std::path::PathBuf)>>,
     /// Active sessions (`session_id -> client_name`), removed on `session_closed`.
     live_sessions: Mutex<HashMap<u64, String>>,
     /// Per-session Chrome tab group name for `Kind::User` tabs, removed on `session_closed`.
@@ -985,6 +1059,10 @@ impl Engine {
             child_lane: Arc::new(Mutex::new(())),
             auth_grants: Mutex::new(HashMap::new()),
             upload_grants: Mutex::new(HashMap::new()),
+            session_sync_grants: Mutex::default(),
+            eval_grants: Mutex::default(),
+            session_user_profile: Mutex::default(),
+            local_dirs: Mutex::default(),
             net_write_grants: Mutex::new(HashMap::new()),
             live_sessions: Mutex::new(HashMap::new()),
             session_groups: Mutex::new(HashMap::new()),
@@ -1046,6 +1124,10 @@ impl Engine {
             child_lane: Arc::new(Mutex::new(())),
             auth_grants: Mutex::new(HashMap::new()),
             upload_grants: Mutex::new(HashMap::new()),
+            session_sync_grants: Mutex::default(),
+            eval_grants: Mutex::default(),
+            session_user_profile: Mutex::default(),
+            local_dirs: Mutex::default(),
             net_write_grants: Mutex::new(HashMap::new()),
             live_sessions: Mutex::new(HashMap::new()),
             session_groups: Mutex::new(HashMap::new()),
@@ -1072,7 +1154,7 @@ impl Engine {
             "target" => self.tool_target(sess, args),
             "observe" => self.tool_observe(sess.id, args),
             "act" => self.tool_act_sess(sess.id, Some(sess), args),
-            "vision" => self.tool_vision(args),
+            "vision" => self.tool_vision(sess, args),
             "net" => self.tool_net(sess, args),
             "skill" => crate::skill::tool(self, sess.id, Some(sess), args),
             _ => Err(format!("unknown tool '{name}'")),
@@ -1298,8 +1380,8 @@ impl Engine {
             .and_then(sanitize_group_name)
             .or_else(|| url_hint.and_then(host_label_from_url));
         let base = match (client, topic) {
-            (Some(c), Some(t)) => model::clip(&format!("{c} · {t}"), 36),
-            (None, Some(t)) => model::clip(&t, 36),
+            (Some(c), Some(t)) => clip_group_title(&format!("{c} · {t}"), GROUP_NAME_MAX_CHARS),
+            (None, Some(t)) => clip_group_title(&t, GROUP_NAME_MAX_CHARS),
             (Some(c), None) => c,
             (None, None) => format!("Agent #{session}"),
         };
@@ -1307,8 +1389,8 @@ impl Engine {
         let mut n = 2usize;
         while groups.iter().any(|(s, g)| *s != session && g.title.eq_ignore_ascii_case(&title)) {
             let suffix = format!(" ({n})");
-            let max_base = 36usize.saturating_sub(suffix.chars().count());
-            title = format!("{}{suffix}", model::clip(&base, max_base));
+            let max_base = GROUP_NAME_MAX_CHARS.saturating_sub(suffix.chars().count());
+            title = format!("{}{suffix}", clip_group_title(&base, max_base));
             n += 1;
         }
         groups.insert(session, SessionGroup { title: title.clone(), explicit: false });
@@ -1356,9 +1438,14 @@ impl Engine {
         lock_or_recover(&self.baselines).retain(|(s, _), _| *s != session);
         lock_or_recover(&self.pixel_baselines).retain(|(s, _), _| *s != session);
         lock_or_recover(&self.err_cursors).retain(|(s, _), _| *s != session);
-        lock_or_recover(&self.dl_cursors).retain(|(s, _), _| *s != session);
+        lock_or_recover(&self.dl_cursors).retain(|(s, _, _), _| *s != session);
         lock_or_recover(&self.auth_grants).retain(|(s, _, _), _| *s != session);
         lock_or_recover(&self.upload_grants).retain(|(s, _, _), _| *s != session);
+        lock_or_recover(&self.session_user_profile).remove(&session);
+        lock_or_recover(&self.local_dirs).retain(|(s, _)| *s != session);
+        for grants in [&self.session_sync_grants, &self.eval_grants] {
+            lock_or_recover(grants).retain(|(s, _), _| *s != session);
+        }
         lock_or_recover(&self.net_write_grants).retain(|(s, _, _), _| *s != session);
         lock_or_recover(&self.live_sessions).remove(&session);
         lock_or_recover(&self.session_groups).remove(&session);
@@ -1406,13 +1493,14 @@ impl Engine {
         lines
     }
 
-    fn take_downloads_for(&self, session: u64, kind: Kind, d: &dyn Driver) -> Vec<String> {
+    fn take_downloads_for(&self, session: u64, info: &TargetInfo, d: &dyn Driver) -> Vec<String> {
+        let kind = info.kind;
         if !matches!(kind, Kind::Tab | Kind::User | Kind::AppCdp) {
             return Vec::new();
         }
-        let key = (session, kind);
+        let key = (session, kind, crate::web::bridge_profile(&info.handle));
         let since = lock_or_recover(&self.dl_cursors).get(&key).copied().unwrap_or(0);
-        let (next, lines) = d.downloads_since(since);
+        let (next, lines) = d.downloads_since(&info.handle, since);
         if next != since {
             lock_or_recover(&self.dl_cursors).insert(key, next);
         }
@@ -1583,6 +1671,14 @@ impl Engine {
 
 const GROUP_NAME_MAX_CHARS: usize = 36;
 
+fn clip_group_title(title: &str, limit: usize) -> String {
+    if title.chars().nth(limit).is_none() {
+        return title.to_string();
+    }
+    let prefix: String = title.chars().take(limit.saturating_sub(1)).collect();
+    format!("{}…", prefix.trim_end())
+}
+
 fn sanitize_group_name(raw: &str) -> Option<String> {
     let mut out = String::with_capacity(raw.len());
     let mut prev_space = true;
@@ -1601,7 +1697,7 @@ fn sanitize_group_name(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    Some(model::clip(trimmed, GROUP_NAME_MAX_CHARS))
+    Some(clip_group_title(trimmed, GROUP_NAME_MAX_CHARS))
 }
 
 fn humanize_client_name(raw: &str) -> Option<String> {
@@ -1622,7 +1718,7 @@ fn humanize_client_name(raw: &str) -> Option<String> {
     }
     let mut base = cleaned.as_str();
     for suffix in ["-client", "_client", "-mcp", "_mcp"] {
-        if base.len() > suffix.len() && base[base.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
+        if base.len() > suffix.len() && low.ends_with(suffix) {
             base = &base[..base.len() - suffix.len()];
             break;
         }

@@ -1,5 +1,6 @@
 //! Test fixture: a classic Win32 window with a menu bar. Its menu opens as a window of its own
 //! (class #32768); the command picked shows in a label.
+#![cfg(windows)]
 #![windows_subsystem = "windows"]
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};

@@ -150,7 +150,7 @@ impl WebDriver {
         } else {
             (parent_sid.clone(), None)
         };
-        let use_chunked = matches!(self.mode, WebMode::LiveBridge) && total > BRIDGE_SINGLE_LIMIT;
+        let use_chunked = matches!(self.mode, WebMode::LiveBridge(_)) && total > BRIDGE_SINGLE_LIMIT;
         let out = if use_chunked {
             // Stage chunks inside an anonymous remote array object (zero page-global footprint).
             let buf_res = cdp.call(Some(&target_sid), "Runtime.evaluate", json!({"expression": "([])", "returnByValue": false}), T_CALL);
@@ -344,6 +344,11 @@ pub(crate) fn parse_upload_paths(raw: &str) -> Result<Vec<String>, String> {
         const BLOCKED_SEGMENTS: &[&str] = &[
             "/.ssh/",
             "/.aws/",
+            "/.azure/",
+            "/.config/gcloud/",
+            "/appdata/roaming/gcloud/",
+            "/.local/share/keyrings/",
+            "/library/keychains/",
             "/.gnupg/",
             "/.kube/",
             "/google/chrome/user data/",
@@ -354,6 +359,10 @@ pub(crate) fn parse_upload_paths(raw: &str) -> Result<Vec<String>, String> {
             "/microsoft/protect/",
             "/microsoft/vault/",
         ];
+        let basename = lower.rsplit('/').next().unwrap_or_default();
+        if basename == "passwords.json" || basename == ".env" || basename.starts_with(".env.") {
+            return Err("refused access to a protected file".into());
+        }
         if BLOCKED_SEGMENTS.iter().any(|seg| lower.contains(seg)) {
             return Err(format!("refused to upload a file from a protected credential/browser-profile directory: {c}"));
         }

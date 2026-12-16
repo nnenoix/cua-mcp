@@ -7,8 +7,7 @@ use std::path::Path;
 use cua_mcp::client::{Client, Elicit};
 use serde_json::json;
 
-use super::apps::first_line;
-use super::{Report, TestInstance, first_token, kill_pid, status, watchdog};
+use super::{Report, TestInstance, first_line, first_token, kill_pid, status, watchdog};
 
 const BRAW_PLAYER: &str = r"C:\Program Files (x86)\Blackmagic Design\Blackmagic RAW\Blackmagic RAW Player\BlackmagicRAWPlayer.exe";
 

@@ -109,7 +109,7 @@ fn likeness(want: &str, name: &str) -> (f64, f64) {
 
 fn word_likeness(a: &[char], b: &[char]) -> f64 {
     let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
-    let prefix = if short.len() >= 3 && long.starts_with(short) { 0.9 } else { 0.0 };
+    let prefix = if short.len() >= 4 && short.len() * 2 >= long.len() && long.starts_with(short) { 0.9 } else { 0.0 };
     similarity(a, b).max(prefix)
 }
 
@@ -230,4 +230,12 @@ mod tests {
         assert_eq!(named(&s, "Save As…"), Ok(Some(2)));
         assert_eq!(named(&s, "..."), Ok(Some(4)));
     }
+}
+
+#[test]
+fn prefix_bonus_requires_a_meaningful_length() {
+    let score = |a: &str, b: &str| word_likeness(&a.chars().collect::<Vec<_>>(), &b.chars().collect::<Vec<_>>());
+    assert!(score("cat", "cataloguing") < 0.5);
+    assert!(score("auto", "automatically") < 0.5);
+    assert!(score("Назван", "Название") >= 0.9);
 }

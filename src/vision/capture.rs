@@ -77,7 +77,7 @@ pub fn encode_frame(f: &Frame) -> Vec<u8> {
     b
 }
 
-fn decode_frame(b: &[u8]) -> Result<Frame, String> {
+fn frame_dimensions(b: &[u8], pixel_bytes: usize) -> Result<(u32, u32), String> {
     let word = |i: usize| b.get(i..i + 4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]));
     let (Some(width), Some(height)) = (word(0), word(4)) else { return Err("wgc helper: no frame header".into()) };
     if width == 0 || height == 0 {
@@ -87,11 +87,10 @@ fn decode_frame(b: &[u8]) -> Result<Frame, String> {
         .checked_mul(height as usize)
         .and_then(|n| n.checked_mul(4))
         .ok_or_else(|| format!("wgc helper: {width}x{height} frame size overflow"))?;
-    let pixels = &b[8..];
-    if pixels.len() != expected {
-        return Err(format!("wgc helper: {} bytes for a {width}x{height} frame", pixels.len()));
+    if pixel_bytes != expected {
+        return Err(format!("wgc helper: {pixel_bytes} bytes for a {width}x{height} frame"));
     }
-    Ok(Frame { width, height, bgra: pixels.to_vec() })
+    Ok((width, height))
 }
 
 // ---------- the serving helper's pipe protocol ----------
@@ -126,14 +125,25 @@ fn read_request(r: &mut impl Read) -> std::io::Result<Option<i64>> {
 /// A reply: tag (1 = frame, 0 = error), payload length (u32, little-endian), then the payload:
 /// `encode_frame` bytes or the error text.
 fn write_reply(w: &mut impl Write, reply: &Result<Frame, String>) -> std::io::Result<()> {
-    let (tag, payload) = match reply {
-        Ok(f) => (TAG_OK, encode_frame(f)),
-        Err(e) => (TAG_ERR, e.as_bytes().to_vec()),
+    // Send the frame from its existing buffer. Only the envelope and dimensions need staging.
+    let mut header = [0u8; 13];
+    let (header_len, payload) = match reply {
+        Ok(f) => {
+            header[0] = TAG_OK;
+            header[5..9].copy_from_slice(&f.width.to_le_bytes());
+            header[9..].copy_from_slice(&f.height.to_le_bytes());
+            (13, f.bgra.as_slice())
+        }
+        Err(e) => {
+            header[0] = TAG_ERR;
+            (5, e.as_bytes())
+        }
     };
-    let len = u32::try_from(payload.len()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "reply too long"))?;
-    w.write_all(&[tag])?;
-    w.write_all(&len.to_le_bytes())?;
-    w.write_all(&payload)?;
+    let len = u32::try_from(payload.len() + (header_len - 5))
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "reply too long"))?;
+    header[1..5].copy_from_slice(&len.to_le_bytes());
+    w.write_all(&header[..header_len])?;
+    w.write_all(payload)?;
     w.flush()
 }
 
@@ -152,11 +162,34 @@ fn read_reply(r: &mut impl Read) -> std::io::Result<Option<Result<Frame, String>
     if len > WGC_REPLY_LIMIT {
         return Err(bad(format!("a {len}-byte reply")));
     }
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload)?;
     match tag[0] {
-        TAG_OK => Ok(Some(decode_frame(&payload))),
-        TAG_ERR => Ok(Some(Err(String::from_utf8_lossy(&payload).into_owned()))),
+        TAG_OK => {
+            // Keep the frame header separate so the read buffer becomes the frame itself.
+            let mut header = [0; 8];
+            let header_len = len.min(header.len());
+            r.read_exact(&mut header[..header_len])?;
+            let pixel_bytes = len - header_len;
+            let (width, height) = match frame_dimensions(&header[..header_len], pixel_bytes) {
+                Ok(size) => size,
+                Err(e) => {
+                    // Drain without allocating the advertised frame, preserving the next reply.
+                    let mut rest = r.take(pixel_bytes as u64);
+                    std::io::copy(&mut rest, &mut std::io::sink())?;
+                    if rest.limit() != 0 {
+                        return Err(std::io::ErrorKind::UnexpectedEof.into());
+                    }
+                    return Ok(Some(Err(e)));
+                }
+            };
+            let mut bgra = vec![0; pixel_bytes];
+            r.read_exact(&mut bgra)?;
+            Ok(Some(Ok(Frame { width, height, bgra })))
+        }
+        TAG_ERR => {
+            let mut payload = vec![0; len];
+            r.read_exact(&mut payload)?;
+            Ok(Some(Err(String::from_utf8_lossy(&payload).into_owned())))
+        }
         t => Err(bad(format!("reply tag {t}"))),
     }
 }
@@ -1097,6 +1130,81 @@ mod tests {
     }
 
     #[test]
+    fn serving_frames_writes_the_original_pixels_with_the_existing_wire_header() {
+        #[derive(Default)]
+        struct Sink {
+            bytes: Vec<u8>,
+            last_buffer: Option<*const u8>,
+        }
+        impl Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.last_buffer = Some(buf.as_ptr());
+                self.bytes.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let f = frame(3, 2, 17);
+        let pixels = f.bgra.as_ptr();
+        let mut expected = vec![TAG_OK, 32, 0, 0, 0];
+        expected.extend(encode_frame(&f));
+        let reply = Ok(f);
+        let mut sink = Sink::default();
+        write_reply(&mut sink, &reply).unwrap();
+        assert_eq!(sink.last_buffer, Some(pixels));
+        assert_eq!(sink.bytes, expected);
+        let mut bytes = Vec::new();
+        write_reply(&mut bytes, &Err("я".into())).unwrap();
+        assert_eq!(bytes, [TAG_ERR, 2, 0, 0, 0, 0xd1, 0x8f]);
+    }
+
+    #[test]
+    fn wgc_reader_keeps_the_pixel_buffer_and_rejects_bad_tags_before_payload() {
+        struct Source<'a> {
+            bytes: &'a [u8],
+            last_buffer: *const u8,
+        }
+        impl Read for Source<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.last_buffer = buf.as_ptr();
+                self.bytes.read(buf)
+            }
+        }
+        let mut wire = Vec::new();
+        write_reply(&mut wire, &Ok(frame(10, 4, 9))).unwrap();
+        let mut src = Source { bytes: &wire, last_buffer: std::ptr::null() };
+        let f = read_reply(&mut src).unwrap().unwrap().unwrap();
+        assert_eq!(f.bgra.as_ptr(), src.last_buffer);
+        assert_eq!(f.bgra, vec![9; 160]);
+        assert!(read_reply(&mut &wire[..wire.len() - 1]).is_err());
+        wire[0] = 9;
+        let mut input = &wire[..];
+        assert_eq!(read_reply(&mut input).unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(input, &wire[5..]);
+    }
+
+    #[test]
+    fn inconsistent_wgc_dimensions_drain_in_bounded_reads_and_keep_stream_alignment() {
+        struct Bounded<'a>(&'a [u8]);
+        impl Read for Bounded<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(buf.len() < 1024 * 1024, "allocated the full invalid payload");
+                self.0.read(buf)
+            }
+        }
+        let mut wire = Vec::new();
+        let mut bad = frame(512, 512, 0);
+        bad.width = 1;
+        write_reply(&mut wire, &Ok(bad)).unwrap();
+        let cut = wire.len() - 1;
+        write_reply(&mut wire, &Ok(frame(1, 1, 7))).unwrap();
+        let mut source = Bounded(&wire);
+        assert!(read_reply(&mut source).unwrap().unwrap().unwrap_err().contains("1x512"));
+        assert_eq!(read_reply(&mut source).unwrap().unwrap().unwrap().bgra, [7; 4]);
+        assert_eq!(read_reply(&mut &wire[..cut]).unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
     fn serve_replies_cross_the_pipe_whole() {
         let mut pipe = Vec::new();
         write_reply(&mut pipe, &Ok(frame(2, 1, 7))).unwrap();
@@ -1277,6 +1385,12 @@ mod tests {
     #[test]
     fn a_frame_crosses_the_helper_pipe_whole() {
         let f = Frame { width: 2, height: 1, bgra: vec![1, 2, 3, 255, 4, 5, 6, 255] };
+        let decode_frame = |bytes: &[u8]| {
+            let mut wire = vec![TAG_OK];
+            wire.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            wire.extend_from_slice(bytes);
+            read_reply(&mut wire.as_slice()).unwrap().unwrap()
+        };
         let back = decode_frame(&encode_frame(&f)).expect("decodes");
         assert_eq!((back.width, back.height, back.bgra), (2, 1, f.bgra.clone()));
         assert!(decode_frame(&encode_frame(&f)[..9]).is_err(), "a cut stream is an error, not a short frame");

@@ -1,9 +1,6 @@
-//! Level B of `vision`: the ONNX detector, which Windows runs in a helper process. With your model
-//! (<data dir>\models\ui-detector.onnx) it measures the detector on a drawn window; without one it
-//! runs the stand-in model of the unit tests: the helper, the GPU and the unload after idle are
-//! real then, the speed is not a UI detector's.
+//! Level B of `vision`: the ONNX UI detector (`<data dir>\models\ui-detector.onnx`), run in a
+//! helper process so the master holds 0 VRAM.
 
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -14,13 +11,7 @@ use serde_json::json;
 
 use super::{Report, TestInstance, first_token, gpumem, kill_pid, stats, status};
 
-/// The stand-in's settings: plain 0..1 input, a find only on a red picture.
-const STAND_IN_SPEC: &str = r#"{"mean": [0, 0, 0], "std": [1, 1, 1], "threshold": 0.5}"#;
 const IDLE_SECS: u64 = 10;
-
-fn stand_in() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join("fixtures").join("tiny-detr.onnx")
-}
 
 /// The master's detector helpers: cua-mcp.exe processes it started.
 fn helpers_of(master: u32) -> Vec<u32> {
@@ -32,20 +23,12 @@ fn helpers_of(master: u32) -> Vec<u32> {
         .collect()
 }
 
-fn place_model(dir: &std::path::Path, yours: Option<&std::path::Path>) -> std::io::Result<()> {
+fn place_model(dir: &std::path::Path, yours: &std::path::Path) -> std::io::Result<()> {
     let models = dir.join("models");
     std::fs::create_dir_all(&models)?;
-    match yours {
-        Some(m) => {
-            std::fs::copy(m, models.join("ui-detector.onnx"))?;
-            if m.with_extension("json").exists() {
-                std::fs::copy(m.with_extension("json"), models.join("ui-detector.json"))?;
-            }
-        }
-        None => {
-            std::fs::copy(stand_in(), models.join("ui-detector.onnx"))?;
-            std::fs::write(models.join("ui-detector.json"), STAND_IN_SPEC)?;
-        }
+    std::fs::copy(yours, models.join("ui-detector.onnx"))?;
+    if yours.with_extension("json").exists() {
+        std::fs::copy(yours.with_extension("json"), models.join("ui-detector.json"))?;
     }
     Ok(())
 }
@@ -55,12 +38,15 @@ pub fn detect() -> i32 {
     let mut ti = TestInstance::new("det");
     ti.envs.push(("CUA_DETECT_IDLE", IDLE_SECS.to_string()));
     let yours = model_path();
-    let real = yours.exists();
-    if let Err(e) = place_model(&ti.dir, real.then_some(yours.as_path())) {
+    if !yours.exists() {
+        r.check("real ui-detector.onnx is installed", false, format!("missing {} (place a real UI detector model there)", yours.display()));
+        return r.finish();
+    }
+    if let Err(e) = place_model(&ti.dir, yours.as_path()) {
         r.check("the model is in place", false, e.to_string());
         return r.finish();
     }
-    println!("--- model: {}", if real { yours.display().to_string() } else { "the stand-in (tests/fixtures/tiny-detr.onnx): no UI detector is installed".into() });
+    println!("--- model: {}", yours.display());
     let c = ti.client(Elicit::Accept).expect("client");
     let (e, t) = c.call("target", json!({"action": "launch", "app": "fx-canvas", "isolate": "none"})).unwrap_or_else(|e| (true, e));
     let id = first_token(&t);
@@ -92,7 +78,7 @@ pub fn detect() -> i32 {
     let cached = series(&c, &id, master, 30, false);
     let fresh = series(&c, &id, master, 30, true);
     r.check(
-        &format!("detect p95 measured uncached, {want} ({})", if real { "your model" } else { "the stand-in model" }),
+        &format!("detect p95 measured uncached, {want} (ui-detector.onnx)"),
         fresh.p95 < 5_000.0 && fresh.cached == 0 && fresh.model.len() == 30,
         format!("{}; cached: {}", fresh.line(), cached.line()),
     );
@@ -124,7 +110,7 @@ pub fn detect() -> i32 {
     let mut tg = TestInstance::new("detcpu");
     tg.envs.push(("CUA_GAMES", "explorer.exe".into()));
     tg.envs.push(("CUA_DETECT_IDLE", IDLE_SECS.to_string()));
-    if let Err(e) = place_model(&tg.dir, real.then_some(yours.as_path())) {
+    if let Err(e) = place_model(&tg.dir, yours.as_path()) {
         r.check("the model is in place for the CPU run", false, e.to_string());
         return r.finish();
     }

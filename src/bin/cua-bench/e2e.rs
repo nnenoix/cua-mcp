@@ -7,8 +7,10 @@ use std::time::{Duration, Instant};
 use cua_mcp::client::{Client, Elicit};
 use serde_json::json;
 
-use super::apps::{QPROMPT, WINUI_APP, WINUI_EXE, first_line, observe_p95, pids_of};
-use super::{Report, TestInstance, box_list, clipboard_seq, first_token, inside, kill_pid, ocr_at, ocr_lines, site, status, watchdog};
+use super::{
+    QPROMPT, Report, TestInstance, WINUI_APP, WINUI_EXE, box_list, clipboard_seq, describe_pids, first_line, first_token, inside, kill_pid, observe_p95, ocr_at,
+    ocr_lines, pids_of, site, status, watchdog,
+};
 
 fn call(c: &Client, tool: &str, args: serde_json::Value) -> (bool, String) {
     c.call(tool, args).unwrap_or_else(|e| (true, e))
@@ -79,7 +81,7 @@ pub fn e2e() -> i32 {
     let winui = first_token(&t);
     let elements = t.lines().filter(|l| l.starts_with('[')).count();
     r.check("WinUI 3: started in the child session, element list read", !e && elements >= 10, format!("{} ({elements} elements)", first_line(&t)));
-    println!("--- WinUI copies after the start: {}", super::apps::describe_pids(WINUI_EXE));
+    println!("--- WinUI copies after the start: {}", describe_pids(WINUI_EXE));
     let (e, t) = call(&c, "act", json!({"target_id": winui, "steps": [{"op": "click", "name": "Basic input", "expect": "text:ToggleSwitch"}]}));
     r.check("WinUI 3: open a section", !e, first_line(&t));
     // Timed once the fresh session and the page transition have settled, as `child` does.
@@ -115,7 +117,7 @@ pub fn e2e() -> i32 {
     while !pids_of(WINUI_EXE).is_empty() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(200));
     }
-    r.check("WinUI 3: closed, its process ended", pids_of(WINUI_EXE).is_empty(), format!("left {}", super::apps::describe_pids(WINUI_EXE)));
+    r.check("WinUI 3: closed, its process ended", pids_of(WINUI_EXE).is_empty(), format!("left {}", describe_pids(WINUI_EXE)));
     let off = c.request("cua/child_logoff", json!({}), Duration::from_secs(30));
     r.check("the child session is logged off at the end", off.as_ref().is_ok_and(|v| v["result"]["logged_off"] == true), format!("{off:?}"));
     let master = status(&c)["pid"].as_u64().unwrap_or(0) as u32;

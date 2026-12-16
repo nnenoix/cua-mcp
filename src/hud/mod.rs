@@ -365,7 +365,7 @@ pub fn status() -> Value {
 
 fn game_stem(s: &str) -> &str {
     let base = s.rsplit(['\\', '/']).next().unwrap_or(s).trim();
-    if base.len() > 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+    if base.len() > 4 && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".exe") {
         &base[..base.len() - 4]
     } else {
         base
@@ -917,6 +917,15 @@ mod tests {
             let _ = DestroyWindow(cover);
             let _ = DestroyWindow(target);
         }
+    }
+
+    #[test]
+    fn unicode_game_stems_without_extensions_are_safe_to_match() {
+        let games = vec!["Игра2".into(), "星空".into()];
+        assert!(matches_game(r"C:\Игры\Игра2.ExE", &games));
+        assert!(matches_game("星空", &games));
+        assert!(!matches_game("Игра3", &games));
+        assert_eq!(running_game_in(["Игра3", "Игра2.exe"], &games).as_deref(), Some("Игра2.exe"));
     }
 
     #[test]

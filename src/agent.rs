@@ -120,10 +120,11 @@ impl Link {
             self.state.lock().unwrap().pending.remove(&id);
             return Err(format!("session agent pipe: {e}"));
         }
-        match rx.recv_timeout(timeout) {
+        match crate::workers::wait_reply(&rx, timeout, method == "wait") {
             Ok(r) => r,
             Err(_) => {
                 self.state.lock().unwrap().pending.remove(&id);
+                if crate::workers::is_cancelled() { return Err("request cancelled".into()); }
                 Err(format!("{NO_ANSWER} {method} in {} s", timeout.as_secs()))
             }
         }
@@ -652,7 +653,13 @@ impl Driver for AgentDriver {
     }
 
     fn wait(&self, handle: &str, cond: &DCond, timeout: Duration) -> Result<bool, String> {
-        self.call_for("wait", json!({"h": handle, "cond": cond, "ms": timeout.as_millis() as u64}), timeout + Duration::from_secs(30))
+        let until = Instant::now() + timeout;
+        loop {
+            if crate::workers::is_cancelled() { return Err("request cancelled".into()); }
+            let slice = until.saturating_duration_since(Instant::now()).min(Duration::from_millis(250));
+            let met: bool = self.call_for("wait", json!({"h": handle, "cond": cond, "ms": slice.as_millis() as u64}), slice + Duration::from_secs(5))?;
+            if met || Instant::now() >= until { return Ok(met); }
+        }
     }
 
     fn settle(&self, handle: &str, timeout: Duration) {

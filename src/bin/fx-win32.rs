@@ -1,4 +1,5 @@
 //! Test fixture: a classic Win32 form (standard controls, reachable through UIA's Win32 proxies).
+#![cfg(windows)]
 #![windows_subsystem = "windows"]
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};

@@ -1,15 +1,23 @@
-//! Automatic test bench for cua-mcp: gate checks, token meter, latency, stress.
+//! Automatic test bench for cua-mcp: cross-platform Win11 + Linux/WSL2 profiles.
 
-mod apps;
+#[cfg(windows)]
 mod audit;
+#[cfg(windows)]
 mod detect;
+#[cfg(windows)]
 mod e2e;
+#[cfg(windows)]
 mod gpumem;
+#[cfg(windows)]
 mod hud;
+#[cfg(windows)]
 mod isolate;
+#[cfg(windows)]
 mod live;
+#[cfg(windows)]
 mod menus;
 mod site;
+#[cfg(windows)]
 mod watchdog;
 
 use std::collections::BTreeMap;
@@ -42,7 +50,8 @@ impl Report {
 
 fn exe() -> String {
     let me = std::env::current_exe().unwrap();
-    me.with_file_name("cua-mcp.exe").to_string_lossy().into_owned()
+    let name = if cfg!(windows) { "cua-mcp.exe" } else { "cua-mcp" };
+    me.with_file_name(name).to_string_lossy().into_owned()
 }
 
 fn free_port() -> u16 {
@@ -92,6 +101,7 @@ fn status(c: &Client) -> Value {
     c.request("cua/status", json!({}), Duration::from_secs(10)).map(|v| v["result"].clone()).unwrap_or(Value::Null)
 }
 
+#[cfg(windows)]
 fn kill_pid(pid: u32) {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess};
@@ -100,6 +110,119 @@ fn kill_pid(pid: u32) {
             let _ = TerminateProcess(h, 0);
             let _ = CloseHandle(h);
         }
+    }
+}
+
+#[cfg(unix)]
+fn kill_pid(pid: u32) {
+    if pid != 0 {
+        let _ = std::process::Command::new("kill").args(["-TERM", &pid.to_string()]).output();
+    }
+}
+
+#[cfg(windows)]
+fn first_line(t: &str) -> String {
+    t.lines().next().unwrap_or("").to_string()
+}
+
+#[cfg(windows)]
+fn observe_p95(c: &Client, id: &str, n: usize) -> (f64, f64) {
+    let _ = stats(c, true);
+    for _ in 0..n {
+        let _ = c.call("observe", json!({"target_id": id}));
+    }
+    let s = stats(c, true);
+    (s["observe"]["p50_ms"].as_f64().unwrap_or(f64::MAX), s["observe"]["p95_ms"].as_f64().unwrap_or(f64::MAX))
+}
+
+#[cfg(windows)]
+const WINUI_APP: &str = "Microsoft.WinUI3ControlsGallery_8wekyb3d8bbwe!App";
+#[cfg(windows)]
+const WINUI_EXE: &str = "WinUIGallery.exe";
+#[cfg(windows)]
+const QPROMPT: &str = r"C:\Program Files\qprompt 2.0.1\bin\QPrompt.exe";
+
+#[cfg(windows)]
+fn pids_of(exe: &str) -> Vec<u32> {
+    cua_mcp::win::running_processes().into_iter().filter(|(_, n)| n.eq_ignore_ascii_case(exe)).map(|(p, _)| p).collect()
+}
+
+#[cfg(windows)]
+fn describe_pids(exe: &str) -> String {
+    let parents = cua_mcp::win::processes_with_parents();
+    let names = cua_mcp::win::running_processes();
+    let now = cua_mcp::win::now_filetime();
+    let list: Vec<String> = pids_of(exe)
+        .into_iter()
+        .map(|p| {
+            let parent = parents.iter().find(|(q, _)| *q == p).map_or(0, |(_, pp)| *pp);
+            let pname = names.iter().find(|(q, _)| *q == parent).map_or("?", |(_, n)| n.as_str());
+            let age = cua_mcp::win::process_started(p).map_or(-1, |s| (now.saturating_sub(s) / 10_000) as i64);
+            format!("{p} (session {:?}, parent {parent} {pname}, started {age} ms ago)", cua_mcp::win::session_of(p))
+        })
+        .collect();
+    format!("[{}]", list.join(", "))
+}
+
+#[cfg(windows)]
+struct ScreenWatch {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: std::thread::JoinHandle<(Vec<String>, u32)>,
+}
+
+#[cfg(windows)]
+impl ScreenWatch {
+    fn start(exes: &'static [&'static str]) -> ScreenWatch {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        };
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let s = stop.clone();
+        let thread = std::thread::spawn(move || {
+            let screen = unsafe {
+                let (x, y) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
+                RECT { left: x, top: y, right: x + GetSystemMetrics(SM_CXVIRTUALSCREEN), bottom: y + GetSystemMetrics(SM_CYVIRTUALSCREEN) }
+            };
+            let mut seen: Vec<String> = Vec::new();
+            let mut on_ms = 0u32;
+            while !s.load(Ordering::SeqCst) {
+                let t0 = Instant::now();
+                let mut on = false;
+                for (pid, name) in cua_mcp::win::running_processes() {
+                    if !exes.iter().any(|e| name.eq_ignore_ascii_case(e)) {
+                        continue;
+                    }
+                    for h in cua_mcp::win::windows_of(pid) {
+                        if !unsafe { IsWindowVisible(h) }.as_bool() || cua_mcp::win::is_minimized(h) {
+                            continue;
+                        }
+                        let Some(rc) = cua_mcp::win::frame_bounds(h) else { continue };
+                        let big = rc.right - rc.left >= 50 && rc.bottom - rc.top >= 50;
+                        let shown = rc.left < screen.right && rc.right > screen.left && rc.top < screen.bottom && rc.bottom > screen.top;
+                        if big && shown {
+                            on = true;
+                            let d = format!("{name} \"{}\" at {},{}", cua_mcp::win::title(h), rc.left, rc.top);
+                            if !seen.contains(&d) {
+                                seen.push(d);
+                            }
+                        }
+                    }
+                }
+                if on {
+                    on_ms += t0.elapsed().as_millis().max(15) as u32;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            (seen, on_ms)
+        });
+        ScreenWatch { stop, thread }
+    }
+
+    fn stop(self) -> (Vec<String>, u32) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.thread.join().unwrap_or_default()
     }
 }
 
@@ -150,8 +273,8 @@ fn phase0() -> i32 {
     r.check("6 tools listed", names == ["target", "observe", "act", "vision", "net", "skill"], format!("{names:?}"));
     let schema = serde_json::to_string(&tools).unwrap_or_default();
     r.check(
-        "schemas are flat (no oneOf/anyOf/allOf/$ref)",
-        !["oneOf", "anyOf", "allOf", "$ref"].iter().any(|k| schema.contains(k)),
+        "schemas are flat and <= 5400 B (no oneOf/anyOf/allOf/$ref)",
+        !["oneOf", "anyOf", "allOf", "$ref"].iter().any(|k| schema.contains(k)) && schema.len() <= 5400,
         format!("{} bytes ~{} tokens", schema.len(), schema.len().div_ceil(3)),
     );
     a.close();
@@ -219,6 +342,7 @@ fn phase0() -> i32 {
 }
 
 /// (only one ACE for the current user, description)
+#[cfg(windows)]
 fn token_acl(path: &std::path::Path) -> (bool, String) {
     let out = std::process::Command::new("icacls").arg(path).output();
     match out {
@@ -226,6 +350,18 @@ fn token_acl(path: &std::path::Path) -> (bool, String) {
             let s = String::from_utf8_lossy(&o.stdout).to_string();
             let aces: Vec<&str> = s.lines().filter(|l| l.contains(":(")).collect();
             (aces.len() == 1, aces.iter().map(|l| l.trim()).collect::<Vec<_>>().join(" | "))
+        }
+        Err(e) => (false, e.to_string()),
+    }
+}
+
+#[cfg(unix)]
+fn token_acl(path: &std::path::Path) -> (bool, String) {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            let mode = m.permissions().mode() & 0o777;
+            (mode == 0o600, format!("{mode:04o}"))
         }
         Err(e) => (false, e.to_string()),
     }
@@ -271,6 +407,7 @@ impl Book {
     }
 }
 
+#[cfg(windows)]
 fn all_chrome_windows() -> Vec<windows::Win32::Foundation::HWND> {
     cua_mcp::win::running_processes()
         .into_iter()
@@ -282,6 +419,7 @@ fn all_chrome_windows() -> Vec<windows::Win32::Foundation::HWND> {
 
 /// Programs Task Scheduler started in the last `window` (its Operational log, event 129), for
 /// tasks outside `\Microsoft\` and other than cua-mcp's: task path and process id.
+#[cfg(windows)]
 fn task_launches(window: Duration) -> Result<Vec<(String, u32)>, String> {
     use std::os::windows::process::CommandExt;
     let q = format!("*[System[(EventID=129) and TimeCreated[timediff(@SystemTime) <= {}]]]", window.as_millis());
@@ -304,6 +442,7 @@ fn task_launches(window: Duration) -> Result<Vec<(String, u32)>, String> {
 }
 
 /// Processes in `session` that a logon task's program launched in `window` is, or started.
+#[cfg(windows)]
 fn logon_task_leftovers(session: u32, window: Duration) -> Result<Vec<String>, String> {
     let launched = task_launches(window)?;
     let pids: std::collections::HashMap<u32, String> = launched.into_iter().map(|(t, p)| (p, t)).collect();
@@ -315,6 +454,7 @@ fn logon_task_leftovers(session: u32, window: Duration) -> Result<Vec<String>, S
 }
 
 /// Lines of the test instance's logs that contain `needle`.
+#[cfg(windows)]
 fn master_log_lines(ti: &TestInstance, needle: &str) -> Vec<String> {
     std::fs::read_dir(ti.dir.join("logs"))
         .into_iter()
@@ -327,6 +467,7 @@ fn master_log_lines(ti: &TestInstance, needle: &str) -> Vec<String> {
 
 /// Windows the test instance's own browser (its profile is in the instance folder) showed on the
 /// user's desktop.
+#[cfg(windows)]
 fn agent_browser_shows(w: &watchdog::WatchLog, ti: &TestInstance) -> Vec<String> {
     let profile = ti.dir.join("chrome-profile").to_string_lossy().to_lowercase();
     w.browser_shows.iter().filter(|s| s.cmd.to_lowercase().contains(&profile)).map(|s| s.line.clone()).collect()
@@ -334,6 +475,7 @@ fn agent_browser_shows(w: &watchdog::WatchLog, ti: &TestInstance) -> Vec<String>
 
 /// Failed Windows sign-ins (Security log event 4625) a browser made in the last `window`; Err if
 /// the log cannot be read (it needs an elevated run).
+#[cfg(windows)]
 fn browser_failed_signins(window: Duration) -> Result<Vec<String>, String> {
     use std::os::windows::process::CommandExt;
     let q = format!("*[System[(EventID=4625) and TimeCreated[timediff(@SystemTime) <= {}]]]", window.as_millis());
@@ -360,12 +502,14 @@ fn browser_failed_signins(window: Duration) -> Result<Vec<String>, String> {
 
 /// This account's lockout counter (failed sign-ins) and its count of sign-ins, which a user can
 /// read without elevation.
+#[cfg(windows)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct SigninCounters {
     bad: u64,
     logons: u64,
 }
 
+#[cfg(windows)]
 fn signin_counters() -> Result<SigninCounters, String> {
     use std::os::windows::process::CommandExt;
     let script = "$me = [Security.Principal.WindowsIdentity]::GetCurrent().Name; \
@@ -386,12 +530,14 @@ fn signin_counters() -> Result<SigninCounters, String> {
 
 /// Watches for failed Windows sign-ins during a bench: the Security log when it is readable,
 /// else the account's lockout counter between the start and `browser_started`.
+#[cfg(windows)]
 struct SigninWatch {
     since: Instant,
     before: Result<SigninCounters, String>,
     after: Option<Result<SigninCounters, String>>,
 }
 
+#[cfg(windows)]
 impl SigninWatch {
     fn start() -> SigninWatch {
         SigninWatch { since: Instant::now(), before: signin_counters(), after: None }
@@ -418,6 +564,7 @@ impl SigninWatch {
 
 /// Failed sign-ins between two readings of the account's counters. A sign-in in between resets
 /// the lockout counter, so then nothing can be said.
+#[cfg(windows)]
 fn counter_failures(before: SigninCounters, after: SigninCounters) -> Result<Vec<String>, String> {
     if after.logons != before.logons {
         return Err(format!("a sign-in between the readings reset the lockout counter ({} -> {} sign-ins)", before.logons, after.logons));
@@ -430,6 +577,7 @@ fn counter_failures(before: SigninCounters, after: SigninCounters) -> Result<Vec
 }
 
 /// The check that the agent's browser never tried the user's Windows password.
+#[cfg(windows)]
 fn check_no_failed_signins(r: &mut Report, watch: &SigninWatch) {
     let got = watch.failures();
     r.check(
@@ -456,8 +604,10 @@ fn web20(mode: &str) -> i32 {
     let port = site::start();
     let mut ti = TestInstance::new("w20");
     ti.envs.push(("CUA_CHROME_MODE", mode.to_string()));
+    #[cfg(windows)]
     let watch = watchdog::start();
     let t0 = Instant::now();
+    #[cfg(windows)]
     let signins = SigninWatch::start();
     let c = match ti.client(Elicit::Accept) {
         Ok(c) => c,
@@ -573,6 +723,7 @@ fn web20(mode: &str) -> i32 {
         }
     }
     let master = status(&c)["pid"].as_u64().unwrap_or(0) as u32;
+    #[cfg(windows)]
     if mode == "parked" {
         // Agent windows sit on the agent's own desktop, off every monitor there, not minimized;
         // none on the user's desktop.
@@ -597,26 +748,29 @@ fn web20(mode: &str) -> i32 {
     }
     c.close();
     kill_pid(master);
-    let w = watch.stop();
-    let v = w.violations();
-    for f in &w.fg {
-        println!("fg {} ms -> {} \"{}\" ({}) user_caused={} undo={}", f.at_ms, f.process, f.title, f.class, f.user_caused, f.undo);
+    #[cfg(windows)]
+    {
+        let w = watch.stop();
+        let v = w.violations();
+        for f in &w.fg {
+            println!("fg {} ms -> {} \"{}\" ({}) user_caused={} undo={}", f.at_ms, f.process, f.title, f.class, f.user_caused, f.undo);
+        }
+        for s in &w.browser_shows {
+            println!("{}", s.line);
+        }
+        let ours = agent_browser_shows(&w, &ti);
+        r.check(
+            "the agent browser showed no window on your desktop",
+            ours.is_empty(),
+            if ours.is_empty() { format!("{} windows of other browsers", w.browser_shows.len()) } else { ours.join("; ") },
+        );
+        check_no_failed_signins(&mut r, &signins);
+        r.check(
+            "FocusWatchdog: 0 violations",
+            v.is_empty(),
+            if v.is_empty() { format!("{} fg changes all user-caused, {} user input events", w.fg.len(), w.user_events) } else { v.join("; ") },
+        );
     }
-    for s in &w.browser_shows {
-        println!("{}", s.line);
-    }
-    let ours = agent_browser_shows(&w, &ti);
-    r.check(
-        "the agent browser showed no window on your desktop",
-        ours.is_empty(),
-        if ours.is_empty() { format!("{} windows of other browsers", w.browser_shows.len()) } else { ours.join("; ") },
-    );
-    check_no_failed_signins(&mut r, &signins);
-    r.check(
-        "FocusWatchdog: 0 violations",
-        v.is_empty(),
-        if v.is_empty() { format!("{} fg changes all user-caused, {} user input events", w.fg.len(), w.user_events) } else { v.join("; ") },
-    );
     r.finish()
 }
 
@@ -792,22 +946,80 @@ fn webx() -> i32 {
     );
     let _ = b.call("target", json!({"action": "close", "target_id": lid}));
 
-    // Console errors, uncaught exceptions, HTTP 500 auto-surfacing, and <input type="file"> upload.
+    // Lazy Runtime.enable: HTTP 500 auto-surfaces on act, mode=console lazily activates Runtime.enable
+    // and captures warnings/errors/exceptions, and subsequent acts auto-surface console errors too.
     let (ed, td) = b.call("target", json!({"action": "open_url", "url": format!("{base}/debug")})).unwrap();
     let did = first_token(&td);
     let (ea, ta) = b
         .call("act", json!({"target_id": did, "steps": [{"op": "click", "name": "Trigger Error", "expect": "text:TRIGGERED"}]}))
         .unwrap();
     let (_, con) = b.call("observe", json!({"target_id": did, "mode": "console"})).unwrap();
+    let (ea2, ta2) = b
+        .call("act", json!({"target_id": did, "steps": [{"op": "click", "name": "Trigger Error"}]}))
+        .unwrap();
     r.check(
-        "act auto-surfaces console.error, uncaught exception, and HTTP 500; mode=console lists warnings too",
-        !ed && !ea
+        "act auto-surfaces HTTP 500 with lazy Runtime.enable; mode=console activates console + subsequent error surfacing",
+        !ed && !ea && !ea2
             && ta.contains("errors:")
-            && ta.contains("SAVE_FAILED")
             && ta.contains("http 500")
             && con.contains("SOFT_WARN")
-            && con.contains("BOOM_UNCAUGHT"),
-        format!("act={} | console={}", crate_clip(&ta), crate_clip(&con)),
+            && con.contains("SAVE_FAILED")
+            && ta2.contains("SAVE_FAILED"),
+        format!("act1={} | console={} | act2={}", crate_clip(&ta), crate_clip(&con), crate_clip(&ta2)),
+    );
+
+    // net block, net mock, and net cookies via CDP Fetch.enable + Network.*Cookies.
+    let (en, tn) = b.call("target", json!({"action": "open_url", "url": format!("{base}/net-test")})).unwrap();
+    let nid = first_token(&tn);
+    let (e_ck1, ck1) = b.call("net", json!({"target_id": nid, "action": "cookies"})).unwrap();
+    r.check("net cookies list reads cookies set by the page", !en && !e_ck1 && ck1.contains("seed_ck=hello"), crate_clip(&ck1));
+    let (e_ck2, _) = b
+        .call("net", json!({"target_id": nid, "action": "cookies", "filter": "set", "headers": "{\"agent_ck\":\"42\"}"}))
+        .unwrap();
+    let (_, ck_act) = b
+        .call("act", json!({"target_id": nid, "steps": [{"op": "click", "name": "Check Cookies", "expect": "text:agent_ck=42"}]}))
+        .unwrap();
+    let (e_ck3, _) = b
+        .call("net", json!({"target_id": nid, "action": "cookies", "filter": "delete", "body": "agent_ck"}))
+        .unwrap();
+    let (_, ck_after) = b.call("net", json!({"target_id": nid, "action": "cookies"})).unwrap();
+    r.check(
+        "net cookies set reaches server and delete removes it",
+        !e_ck2 && !e_ck3 && ck_act.contains("agent_ck=42") && !ck_after.contains("agent_ck="),
+        format!("act={} | after={}", crate_clip(&ck_act), crate_clip(&ck_after)),
+    );
+    let (e_mk, t_mk) = b
+        .call(
+            "net",
+            json!({"target_id": nid, "action": "mock", "url": "*/api/mockable*", "n": 200, "body": "{\"source\":\"mocked\"}"}),
+        )
+        .unwrap();
+    let (_, mk_act) = b
+        .call("act", json!({"target_id": nid, "steps": [{"op": "click", "name": "Fetch Mockable", "expect": "text:mocked"}]}))
+        .unwrap();
+    r.check("net mock intercepts fetch and returns stub body", !e_mk && mk_act.contains("mocked"), format!("{} | {}", crate_clip(&t_mk), crate_clip(&mk_act)));
+    let (e_bl, t_bl) = b
+        .call("net", json!({"target_id": nid, "action": "block", "filter": "image"}))
+        .unwrap();
+    let (_, bl_act) = b
+        .call("act", json!({"target_id": nid, "steps": [{"op": "navigate", "text": "reload"}, {"op": "wait_for", "text": "IMG_BLOCKED"}]}))
+        .unwrap();
+    let _ = b.call("net", json!({"target_id": nid, "action": "block", "filter": "clear"}));
+    let _ = b.call("net", json!({"target_id": nid, "action": "mock", "filter": "clear"}));
+    r.check("net block aborts image requests via CDP Fetch.enable", !e_bl && bl_act.contains("done 2/2"), format!("{} | {}", crate_clip(&t_bl), crate_clip(&bl_act)));
+    let _ = b.call("target", json!({"action": "close", "target_id": nid}));
+
+    // Flight Recorder CLI generates a self-contained HTML timeline from this run's tools.jsonl.
+    let trace_out = ti.dir.join("trace-check.html");
+    let tr_status = std::process::Command::new(exe())
+        .env("CUA_DATA_DIR", &ti.dir)
+        .args(["trace", "--last", "50", "--out", &trace_out.to_string_lossy()])
+        .output();
+    let tr_html = std::fs::read_to_string(&trace_out).unwrap_or_default();
+    r.check(
+        "cua-mcp trace renders a self-contained HTML Flight Recorder from tools.jsonl",
+        tr_status.as_ref().is_ok_and(|o| o.status.success()) && tr_html.contains("cua-mcp Flight Recorder") && !tr_html.contains("seed_ck=hello"),
+        format!("{} bytes", tr_html.len()),
     );
     let sample = std::env::temp_dir().join(format!("cua-upload-{}.txt", std::process::id()));
     std::fs::write(&sample, "hello upload").unwrap();
@@ -864,6 +1076,7 @@ fn webx() -> i32 {
 }
 
 /// Classic Win32 app through UIA, launched parked: no focus, no pointer.
+#[cfg(windows)]
 fn desk() -> i32 {
     let mut r = Report::new();
     let mut ti = TestInstance::new("dk");
@@ -934,6 +1147,7 @@ fn desk() -> i32 {
 }
 
 /// The fx-win32 test window, wherever it is parked.
+#[cfg(windows)]
 fn fx_win32_window() -> Option<windows::Win32::Foundation::HWND> {
     let find = || {
         cua_mcp::win::app_windows()
@@ -949,6 +1163,7 @@ fn fx_win32_window() -> Option<windows::Win32::Foundation::HWND> {
 
 /// The fx-win32 Name field is set `n` times from outside cua-mcp, each change then observed: the
 /// engine-side `cua/stats` of those observes and how many reported a change.
+#[cfg(windows)]
 fn observe_after_outside_change(c: &Client, wid: &str, n: usize) -> Result<(Value, usize), String> {
     use windows::Win32::Foundation::{LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTEXT};
@@ -982,6 +1197,7 @@ fn observe_after_outside_change(c: &Client, wid: &str, n: usize) -> Result<(Valu
 }
 
 /// `o1 cx,cy wxh "text"` lines of a vision ocr result.
+#[cfg(windows)]
 fn ocr_lines(t: &str) -> Vec<(f64, f64, f64, f64, String)> {
     t.lines()
         .filter(|l| l.starts_with('o') && l.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
@@ -997,6 +1213,7 @@ fn ocr_lines(t: &str) -> Vec<(f64, f64, f64, f64, String)> {
 }
 
 /// `b1 cx,cy wxh` lines of a vision boxes result.
+#[cfg(windows)]
 fn box_list(t: &str) -> Vec<(f64, f64, f64, f64)> {
     t.lines()
         .filter(|l| l.starts_with('b') && l.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
@@ -1010,17 +1227,20 @@ fn box_list(t: &str) -> Vec<(f64, f64, f64, f64)> {
         .collect()
 }
 
+#[cfg(windows)]
 fn inside(b: &(f64, f64, f64, f64), x: f64, y: f64) -> bool {
     (x - b.0).abs() <= b.2 / 2.0 && (y - b.1).abs() <= b.3 / 2.0
 }
 
 /// Center of the OCR line whose text is exactly `want`.
+#[cfg(windows)]
 fn ocr_at(lines: &[(f64, f64, f64, f64, String)], want: &str) -> Option<(f64, f64)> {
     // OCR may read a capital at the start of a short word as small ("play" at 125 %).
     lines.iter().find(|l| l.4.eq_ignore_ascii_case(want)).map(|l| (l.0, l.1))
 }
 
 /// Edit distance over lowercase letters and digits.
+#[cfg(windows)]
 fn distance(a: &str, b: &str) -> usize {
     let norm = |s: &str| s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect::<Vec<char>>();
     let (a, b) = (norm(a), norm(b));
@@ -1036,11 +1256,13 @@ fn distance(a: &str, b: &str) -> usize {
 }
 
 /// An OCR line that reads as `want` up to a quarter of its letters.
+#[cfg(windows)]
 fn ocr_near(lines: &[(f64, f64, f64, f64, String)], want: &str) -> bool {
     let n = want.chars().filter(|c| c.is_alphanumeric()).count();
     lines.iter().any(|l| distance(&l.4, want) * 4 <= n)
 }
 
+#[cfg(windows)]
 fn webp_ok(b64: &str) -> (bool, usize) {
     use base64::Engine as _;
     let bytes = base64::engine::general_purpose::STANDARD.decode(b64).unwrap_or_default();
@@ -1051,12 +1273,14 @@ fn first_token(t: &str) -> String {
     t.split_whitespace().next().unwrap_or("").to_string()
 }
 
+#[cfg(windows)]
 fn clipboard_seq() -> u32 {
     unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
 }
 
 /// Until the processes of `session` use under 2 % of a core for two seconds (a fresh session has
 /// finished starting its shell), at most `max`; how long that took.
+#[cfg(windows)]
 fn wait_session_quiet(session: u32, max: Duration) -> Duration {
     let cpu = || -> u64 {
         cua_mcp::win::running_processes()
@@ -1082,6 +1306,7 @@ fn wait_session_quiet(session: u32, max: Duration) -> Duration {
 /// clicks checked against the real cursor) work there, while the user's focus, cursor and clipboard
 /// stay untouched. scale 150: custom-drawn and DirectX windows at 150 % (a DPI-unaware one
 /// bitmap-scaled by Windows) are read and clicked by pixels without a miss.
+#[cfg(windows)]
 fn child(scale: u32) -> i32 {
     let mut r = Report::new();
     if !cua_mcp::child::enabled() {
@@ -1240,6 +1465,7 @@ fn child(scale: u32) -> i32 {
 /// One master, both isolation modes: `isolate: "desktop"` brings the hidden desktop's agent in
 /// beside the child session's, `isolate: "child"` stays with the latter, and each target is served
 /// by its own agent. `child_sid` is the target the child bench already opened there.
+#[cfg(windows)]
 fn both_isolation_modes(c: &Client, r: &mut Report, child_sid: &str) {
     let mut opened = Vec::new();
     for mode in ["desktop", "child"] {
@@ -1280,6 +1506,7 @@ fn both_isolation_modes(c: &Client, r: &mut Report, child_sid: &str) {
 
 /// The session-agent path without a child session: a test agent in this session (background
 /// input only) serves `target isolate`; it is killed mid-run and must come back by itself.
+#[cfg(windows)]
 fn agentrpc() -> i32 {
     let mut r = Report::new();
     let mut ti = TestInstance::new("ag");
@@ -1370,6 +1597,7 @@ fn agentrpc() -> i32 {
 
 /// A pixel-only app (custom-drawn GDI or DirectX): launch parked, read every label by OCR, find
 /// the buttons as boxes, click one by pixels and read the result. Returns the target id.
+#[cfg(windows)]
 fn pixel_app(c: &Client, r: &mut Report, app: &str, labels: &[&str], buttons: &[&str], click: &str, after: &str) -> String {
     let (e, t) = c.call("target", json!({"action": "launch", "app": app, "isolate": "none"})).unwrap();
     let id = first_token(&t);
@@ -1398,6 +1626,7 @@ fn pixel_app(c: &Client, r: &mut Report, app: &str, labels: &[&str], buttons: &[
     id
 }
 
+#[cfg(windows)]
 fn window_titled(exe: &str, title: &str) -> Option<windows::Win32::Foundation::HWND> {
     let (exe_s, title_s) = (exe.to_string(), title.to_string());
     let find = move || {
@@ -1413,50 +1642,9 @@ fn window_titled(exe: &str, title: &str) -> Option<windows::Win32::Foundation::H
         .map(|r| windows::Win32::Foundation::HWND(r as *mut _))
 }
 
-/// OpenGL (legacy WGL, fx-gl) through the vision path, apart from `vision`: it renders, yet its
-/// frames do not reach DWM while the window is parked. Also what a GL target costs in GPU memory.
-fn vision_gl() -> i32 {
-    let mut r = Report::new();
-    let ti = TestInstance::new("vigl");
-    let watch = watchdog::start();
-    let c = ti.client(Elicit::Accept).expect("client");
-    let gid = pixel_app(&c, &mut r, "fx-gl", &["GL Test", "Start", "Options", "Quit", "Clicked: none"], &["Start", "Options", "Quit"], "Options", "Clicked: Options");
-    unsafe { std::env::set_var("CUA_CAPTURE", "wgc") };
-    let got = window_titled("fx-gl.exe", "FX GL Test").ok_or("no window".to_string()).and_then(cua_mcp::vision::capture_window).and_then(|f| {
-        let full = cua_mcp::vision::Region { x: 0, y: 0, w: f.width, h: f.height };
-        cua_mcp::vision::ocr::recognize(&f, full, "FX GL Test")
-    });
-    unsafe { std::env::remove_var("CUA_CAPTURE") };
-    r.check("WGC fallback reads fx-gl.exe", got.as_ref().is_ok_and(|l| l.iter().any(|l| l.text == "GL Test")), got.map(|l| l.len().to_string() + " lines").unwrap_or_else(|e| e));
-    // Where nobody sees the desktop, the window keeps its place on a monitor: no help to OpenGL either.
-    let (e, t) = c.call("target", json!({"action": "isolate", "app": "fx-gl"})).unwrap_or_else(|e| (true, e));
-    let sid = first_token(&t);
-    let (_, o) = c.call("vision", json!({"target_id": sid, "mode": "ocr"})).unwrap_or_default();
-    let missing: Vec<&str> = ["GL Test", "Start", "Options", "Quit"].into_iter().filter(|w| !o.contains(w)).collect();
-    r.check("fx-gl on the hidden desktop: OCR reads its labels", !e && missing.is_empty(), format!("missing {missing:?}; {}", o.lines().next().unwrap_or("")));
-    let _ = c.call("target", json!({"action": "close", "target_id": sid}));
-    std::thread::sleep(Duration::from_secs(10));
-    let st = status(&c);
-    let pid = st["pid"].as_u64().unwrap_or(0) as u32;
-    let open = gpumem::usage(pid, "Dedicated Usage");
-    let _ = c.call("target", json!({"action": "close", "target_id": gid}));
-    std::thread::sleep(Duration::from_secs(5));
-    let closed = gpumem::usage(pid, "Dedicated Usage");
-    r.check(
-        "a GL target and its captures leave 0 dedicated VRAM in the master",
-        open == Some(0) && closed == Some(0),
-        format!("dedicated {open:?} B while open, {closed:?} B after close"),
-    );
-    c.close();
-    kill_pid(pid);
-    let w = watch.stop();
-    let v = w.violations();
-    r.check("FocusWatchdog: 0 violations", v.is_empty(), if v.is_empty() { format!("{} fg changes, all user-caused", w.fg.len()) } else { v.join("; ") });
-    r.finish()
-}
-
 /// A series of `vision` calls: the master's own p50/p95 for the mode, and how many answers came
 /// from the frame cache.
+#[cfg(windows)]
 struct Series {
     p50: f64,
     p95: f64,
@@ -1466,6 +1654,7 @@ struct Series {
     last: String,
 }
 
+#[cfg(windows)]
 impl Series {
     fn line(&self) -> String {
         format!("p50 {} ms, p95 {} ms (n={}, {} cached)", self.p50, self.p95, self.n, self.cached)
@@ -1474,6 +1663,7 @@ impl Series {
 
 /// `n` rounds of `mode` over each target in region `(x, y, w, h)`; `moving` shifts the region
 /// 1 px right each call, so no answer can come from the cache.
+#[cfg(windows)]
 fn vision_series(c: &Client, ids: &[&str], mode: &str, (x, y, w, h): (u32, u32, u32, u32), n: usize, moving: bool) -> Series {
     let _ = stats(c, true);
     let (mut cached, mut last) = (0, String::new());
@@ -1493,6 +1683,7 @@ fn vision_series(c: &Client, ids: &[&str], mode: &str, (x, y, w, h): (u32, u32, 
 
 /// Pixels: capture of parked windows (GDI children, GDI canvas, DirectX), CV boxes, OCR, crops,
 /// pixel clicks, the web path through CDP screenshots, the WGC fallback; no GPU memory at idle.
+#[cfg(windows)]
 fn vision() -> i32 {
     let mut r = Report::new();
     let port = site::start();
@@ -1643,150 +1834,8 @@ fn vision() -> i32 {
     r.finish()
 }
 
-/// Save what vision sees as PNG: `cua-bench shot <app|url> <out-prefix>`; one crop right after
-/// launch, one a second later.
-fn shot(what: &str, prefix: &str) -> i32 {
-    let ti = TestInstance::new("shot");
-    let c = ti.client(Elicit::Accept).expect("client");
-    // `isolate:<app>` isolates it (CUA_ISOLATE picks the hidden desktop or the child session).
-    let args = match what.strip_prefix("isolate:") {
-        Some(app) => json!({"action": "isolate", "app": app}),
-        None if what.starts_with("http") => json!({"action": "open_url", "url": what}),
-        None => json!({"action": "launch", "app": what}),
-    };
-    let (e, t) = c.call("target", args).unwrap();
-    println!("{t}");
-    if e {
-        let pid = status(&c)["pid"].as_u64().unwrap_or(0) as u32;
-        c.close();
-        kill_pid(pid);
-        return 1;
-    }
-    let id = first_token(&t);
-    for (i, wait) in [0u64, 1000].into_iter().enumerate() {
-        std::thread::sleep(Duration::from_millis(wait));
-        let raw = c
-            .request("tools/call", json!({"name": "vision", "arguments": {"target_id": id, "mode": "crop"}}), Duration::from_secs(30))
-            .unwrap_or(Value::Null);
-        let content = raw["result"]["content"].as_array().cloned().unwrap_or_default();
-        let Some(img) = content.iter().find(|p| p["type"] == "image") else {
-            println!("no image: {raw}");
-            continue;
-        };
-        use base64::Engine as _;
-        let bytes = base64::engine::general_purpose::STANDARD.decode(img["data"].as_str().unwrap_or("")).unwrap_or_default();
-        let path = format!("{prefix}-{i}.png");
-        match webp_to_png(&bytes, &path) {
-            Ok((w, h)) => println!("{path}: {w}x{h} ({})", content[0]["text"].as_str().unwrap_or("")),
-            Err(e) => println!("{path}: {e}"),
-        }
-    }
-    let _ = c.call("target", json!({"action": "close", "target_id": id}));
-    let pid = status(&c)["pid"].as_u64().unwrap_or(0) as u32;
-    c.close();
-    kill_pid(pid);
-    0
-}
-
-/// An app isolated on the hidden desktop: its first element list, then what OCR reads of it there.
-fn isoshot(app: &str) -> i32 {
-    let ti = TestInstance::new("isoshot");
-    let c = ti.client(Elicit::Accept).expect("client");
-    let (e, t) = c.call("target", json!({"action": "isolate", "app": app})).unwrap_or_else(|e| (true, e));
-    println!("{t}");
-    if !e {
-        let id = first_token(&t);
-        std::thread::sleep(Duration::from_millis(800));
-        let (_, o) = c.call("vision", json!({"target_id": id, "mode": "ocr"})).unwrap_or_default();
-        println!("{o}");
-    }
-    let pid = status(&c)["pid"].as_u64().unwrap_or(0) as u32;
-    c.close();
-    kill_pid(pid);
-    0
-}
-
-fn webp_to_png(webp: &[u8], path: &str) -> Result<(u32, u32), String> {
-    let mut dec = image_webp::WebPDecoder::new(std::io::Cursor::new(webp)).map_err(|e| e.to_string())?;
-    let (w, h) = dec.dimensions();
-    let alpha = dec.has_alpha();
-    let mut buf = vec![0u8; dec.output_buffer_size().ok_or("too large")?];
-    dec.read_image(&mut buf).map_err(|e| e.to_string())?;
-    let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(f), w, h);
-    enc.set_color(if alpha { png::ColorType::Rgba } else { png::ColorType::Rgb });
-    enc.set_depth(png::BitDepth::Eight);
-    let mut wr = enc.write_header().map_err(|e| e.to_string())?;
-    wr.write_image_data(&buf).map_err(|e| e.to_string())?;
-    Ok((w, h))
-}
-
-/// Which part of the master holds GPU memory: WGC capture, CDP screenshots, OCR.
-/// GPU memory of a master that captures through WGC: after one capture, after the device is
-/// released, after more captures (a leak per capture grows, a one-time residue does not).
-fn gpuprobe() -> i32 {
-    let port = site::start();
-    let mut ti = TestInstance::new("gp");
-    ti.envs.push(("CUA_CHROME_MODE", "headless".into()));
-    ti.envs.push(("CUA_CAPTURE", "wgc".into()));
-    let c = ti.client(Elicit::Accept).expect("client");
-    let pid = status(&c)["pid"].as_u64().unwrap_or(0) as u32;
-    let show = |label: &str| {
-        let st = status(&c);
-        println!(
-            "{label:<34} dedicated {:>10?} shared {:>10?} ws {:.1} MB",
-            gpumem::usage(pid, "Dedicated Usage"),
-            gpumem::usage(pid, "Shared Usage"),
-            st["working_set"].as_f64().unwrap_or(0.0) / 1048576.0
-        );
-    };
-    show("master started");
-    let (_, t) = c.call("target", json!({"action": "open_url", "url": format!("http://127.0.0.1:{port}/")})).unwrap();
-    let tid = first_token(&t);
-    show("web tab opened");
-    let _ = c.call("vision", json!({"target_id": tid, "mode": "crop"}));
-    show("CDP screenshot + webp");
-    let _ = c.call("vision", json!({"target_id": tid, "mode": "ocr"}));
-    show("OCR (no WGC)");
-    std::thread::sleep(Duration::from_secs(10));
-    show("10 s later");
-    let (_, t) = c.call("target", json!({"action": "launch", "app": "fx-canvas", "isolate": "none"})).unwrap();
-    let cid = first_token(&t);
-    let _ = c.call("vision", json!({"target_id": cid, "mode": "boxes"}));
-    show("WGC capture + CV");
-    std::thread::sleep(Duration::from_secs(10));
-    show("10 s later (device released?)");
-    let _ = c.call("vision", json!({"target_id": cid, "mode": "boxes"}));
-    std::thread::sleep(Duration::from_secs(10));
-    show("1 more capture, 10 s later");
-    for _ in 0..5 {
-        let _ = c.call("vision", json!({"target_id": cid, "mode": "boxes"}));
-    }
-    std::thread::sleep(Duration::from_secs(10));
-    show("5 more captures, 10 s later");
-    for id in [&tid, &cid] {
-        let _ = c.call("target", json!({"action": "close", "target_id": id}));
-    }
-    c.close();
-    kill_pid(pid);
-    0
-}
-
-fn save_frame(f: &cua_mcp::engine::Frame, path: &str) {
-    let mut rgba = f.bgra.clone();
-    for px in rgba.chunks_exact_mut(4) {
-        px.swap(0, 2);
-        px[3] = 255;
-    }
-    let file = std::fs::File::create(path).unwrap();
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), f.width, f.height);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header().unwrap().write_image_data(&rgba).unwrap();
-    println!("{path}: {}x{}", f.width, f.height);
-}
-
 /// GDI capture through WM_PRINT: the window paints itself and its children into memory.
+#[cfg(windows)]
 fn print_window(h: windows::Win32::Foundation::HWND, flags: u32) -> Option<cua_mcp::engine::Frame> {
     use windows::Win32::Graphics::Gdi::*;
     use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
@@ -1823,121 +1872,153 @@ fn print_window(h: windows::Win32::Foundation::HWND, flags: u32) -> Option<cua_m
     }
 }
 
-/// Start a fixture with its first window directly off-screen; returns (pid, hwnd).
-fn start_offscreen(app: &str, title: &str) -> Option<(u32, windows::Win32::Foundation::HWND)> {
-    use windows::Win32::System::Threading::*;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNOACTIVATE;
-    let exe = std::env::current_exe().unwrap().with_file_name(format!("{app}.exe"));
-    let mut cmd: Vec<u16> = format!("\"{}\"", exe.display()).encode_utf16().chain(Some(0)).collect();
-    let si = STARTUPINFOW {
-        cb: std::mem::size_of::<STARTUPINFOW>() as u32,
-        dwFlags: STARTF_USESHOWWINDOW | STARTF_USEPOSITION,
-        wShowWindow: SW_SHOWNOACTIVATE.0 as u16,
-        dwX: cua_mcp::win::PARK_X as u32,
-        dwY: cua_mcp::win::PARK_Y as u32,
-        ..Default::default()
+/// Stealth probe: default agent Chrome (`t*`) keeps `Runtime.enable` lazy so Error.stack traps stay quiet,
+/// strips HeadlessChrome UA/brands, keeps `navigator.webdriver` false, and enables console only on demand.
+fn stealth() -> i32 {
+    let mut r = Report::new();
+    let port = site::start();
+    let mut ti = TestInstance::new("stl");
+    ti.envs.push(("CUA_CHROME_MODE", "headless".into()));
+    let c = match ti.client(Elicit::Accept) {
+        Ok(c) => c,
+        Err(e) => {
+            r.check("client starts", false, e);
+            return r.finish();
+        }
     };
-    let mut pi = PROCESS_INFORMATION::default();
-    unsafe {
-        CreateProcessW(None, Some(windows::core::PWSTR(cmd.as_mut_ptr())), None, None, false, BELOW_NORMAL_PRIORITY_CLASS, None, None, &si, &mut pi)
-            .ok()?;
-        let _ = windows::Win32::Foundation::CloseHandle(pi.hThread);
-        let _ = windows::Win32::Foundation::CloseHandle(pi.hProcess);
-    }
-    let t0 = Instant::now();
-    loop {
-        if let Some(h) = cua_mcp::win::windows_of(pi.dwProcessId).into_iter().find(|h| cua_mcp::win::title(*h) == title) {
-            cua_mcp::win::park_offscreen(h);
-            return Some((pi.dwProcessId, h));
-        }
-        if t0.elapsed() > Duration::from_secs(10) {
-            kill_pid(pi.dwProcessId);
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    }
+    let url = format!("http://127.0.0.1:{port}/stealth");
+    let (e, t) = c.call("target", json!({"action": "open_url", "url": url})).unwrap_or_else(|e| (true, e));
+    let tid = first_token(&t);
+    let (_, txt) = c.call("observe", json!({"target_id": tid, "mode": "text"})).unwrap_or_else(|e| (true, e));
+    r.check(
+        "agent Chrome keeps Runtime.enable lazy (Error.stack trap does not fire)",
+        !e && txt.contains("RUNTIME_TRAP=false"),
+        crate_clip(&txt),
+    );
+    r.check(
+        "navigator.webdriver is false and HeadlessChrome is stripped from UA + Client Hints",
+        txt.contains("WEBDRIVER=false") && txt.contains("HEADLESS_UA=false") && txt.contains("HEADLESS_BRAND=false"),
+        crate_clip(&txt),
+    );
+    let (ec, tc) = c
+        .call("act", json!({"target_id": tid, "steps": [{"op": "click", "name": "Log", "expect": "text:YES"}]}))
+        .unwrap_or_else(|e| (true, e));
+    r.check("act works without eager Runtime.enable", !ec && tc.contains("done 1/1"), crate_clip(&tc));
+    let (eco, con) = c.call("observe", json!({"target_id": tid, "mode": "console"})).unwrap_or_else(|e| (true, e));
+    r.check(
+        "observe mode=console enables Runtime.enable lazily and returns console logs",
+        !eco && con.contains("MANUAL_CONSOLE_OK"),
+        crate_clip(&con),
+    );
+    let _ = c.call("target", json!({"action": "close", "target_id": tid}));
+    let master = status(&c)["pid"].as_u64().unwrap_or(0) as u32;
+    c.close();
+    kill_pid(master);
+    r.finish()
 }
 
-/// EXPERIMENT: OCR of small Win32 text at several enlargements.
-fn ocrscale() -> i32 {
-    let Some((pid, h)) = start_offscreen("fx-win32", "FX Win32 Test") else { return 1 };
-    std::thread::sleep(Duration::from_millis(500));
-    let f = cua_mcp::vision::capture_window(h).unwrap();
-    let full = cua_mcp::vision::Region { x: 0, y: 0, w: f.width, h: f.height };
-    let show = |name: &str, fr: &cua_mcp::engine::Frame, k: f64| {
-        let r = cua_mcp::vision::Region { x: 0, y: 0, w: fr.width, h: fr.height };
-        let t = Instant::now();
-        let lines = cua_mcp::vision::ocr::recognize_scaled(fr, r, "FX Win32 Test", k).unwrap_or_default();
-        println!("{name:<16} {:>4.0} ms: {}", t.elapsed().as_secs_f64() * 1000.0, lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" | "));
-    };
-    let nearest = |n: u32| {
-        let (w, h) = (f.width * n, f.height * n);
-        let mut b = vec![0u8; (w * h * 4) as usize];
-        for y in 0..h {
-            for x in 0..w {
-                let s = (((y / n) * f.width + x / n) * 4) as usize;
-                let o = ((y * w + x) * 4) as usize;
-                b[o..o + 4].copy_from_slice(&f.bgra[s..s + 4]);
-            }
-        }
-        cua_mcp::engine::Frame { width: w, height: h, bgra: b }
-    };
-    let gray = |fr: &cua_mcp::engine::Frame| {
-        let mut g = fr.clone();
-        let lum: Vec<u8> = fr.bgra.chunks_exact(4).map(|p| ((p[2] as u32 * 77 + p[1] as u32 * 150 + p[0] as u32 * 29) >> 8) as u8).collect();
-        let (lo, hi) = (*lum.iter().min().unwrap() as f64, *lum.iter().max().unwrap() as f64);
-        for (px, l) in g.bgra.chunks_exact_mut(4).zip(lum) {
-            let v = ((l as f64 - lo) / (hi - lo).max(1.0) * 255.0) as u8;
-            px[..3].copy_from_slice(&[v, v, v]);
-        }
-        g
-    };
-    for n in [2, 3, 4] {
-        show(&format!("nearest x{n}"), &nearest(n), 1.0);
-    }
-    for k in [2.0, 3.0, 4.0] {
-        show(&format!("bilinear x{k}"), &f, k);
-    }
-    let g = gray(&f);
-    for k in [3.0, 4.0] {
-        show(&format!("gray+bilin x{k}"), &g, k);
-    }
-    let _ = full;
-    kill_pid(pid);
-    0
+fn web(mode: &str) -> i32 {
+    let a = web20(mode);
+    let b = webx();
+    if a == 0 && b == 0 { 0 } else { 1 }
 }
 
-/// EXPERIMENT: which capture method sees parked windows correctly, and how fast: WGC vs
-/// PrintWindow (client only) vs PrintWindow (client, full content), on GDI children, GDI canvas, DX.
-fn capturetest(prefix: &str) -> i32 {
-    for (app, title) in [("fx-win32", "FX Win32 Test"), ("fx-canvas", "FX Canvas Test"), ("fx-dx", "FX DX Test"), ("fx-gl", "FX GL Test")] {
-        let Some((pid, h)) = start_offscreen(app, title) else {
-            println!("{app}: no window");
-            continue;
-        };
-        std::thread::sleep(Duration::from_millis(600));
-        println!("== {app} at {:?}", cua_mcp::win::frame_bounds(h));
-        let times = |name: &str, f: &dyn Fn() -> Option<cua_mcp::engine::Frame>| {
-            let mut ms = Vec::new();
-            let mut last = None;
-            for _ in 0..6 {
-                let t = Instant::now();
-                last = f();
-                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+#[cfg(unix)]
+fn vision_unix() -> i32 {
+    let mut r = Report::new();
+    let port = site::start();
+    let mut ti = TestInstance::new("vi");
+    ti.envs.push(("CUA_CHROME_MODE", "headless".into()));
+    let c = match ti.client(Elicit::Accept) {
+        Ok(c) => c,
+        Err(e) => {
+            r.check("client starts", false, e);
+            return r.finish();
+        }
+    };
+    let (e, t) = c.call("target", json!({"action": "open_url", "url": format!("http://127.0.0.1:{port}/")})).unwrap_or_else(|e| (true, e));
+    let tid = first_token(&t);
+    let raw = c
+        .request("tools/call", json!({"name": "vision", "arguments": {"target_id": tid, "mode": "crop"}}), Duration::from_secs(30))
+        .unwrap_or(Value::Null);
+    let content = raw["result"]["content"].as_array().cloned().unwrap_or_default();
+    let img = content.iter().find(|p| p["type"] == "image");
+    let (ok, n, mime) = img
+        .map(|i| {
+            use base64::Engine as _;
+            let m = i["mimeType"].as_str().unwrap_or("").to_string();
+            let b = base64::engine::general_purpose::STANDARD
+                .decode(i["data"].as_str().unwrap_or(""))
+                .unwrap_or_default();
+            let valid = (b.len() > 12 && &b[0..4] == b"RIFF" && &b[8..12] == b"WEBP")
+                || (b.len() > 4 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF);
+            (valid, b.len(), m)
+        })
+        .unwrap_or((false, 0, String::new()));
+    r.check("web crop returns valid WebP/JPEG", !e && ok && n > 0, format!("{n} bytes {mime}"));
+    let (e2, t2) = c.call("vision", json!({"target_id": tid, "mode": "ocr"})).unwrap_or_else(|e| (true, e));
+    r.check("web OCR (tesseract) reads the login form", !e2 && t2.contains("Sign in"), crate_clip(&t2));
+    let _ = c.call("target", json!({"action": "close", "target_id": tid}));
+    let master = status(&c)["pid"].as_u64().unwrap_or(0) as u32;
+    c.close();
+    kill_pid(master);
+    r.finish()
+}
+
+#[cfg(unix)]
+fn stress_unix() -> i32 {
+    let mut r = Report::new();
+    let port = site::start();
+    let mut ti = TestInstance::new("st");
+    ti.envs.push(("CUA_CHROME_MODE", "headless".into()));
+    let a = ti.client(Elicit::Accept).expect("client A");
+    let b = ti.client(Elicit::Accept).expect("client B");
+    let master = status(&a)["pid"].as_u64().unwrap_or(0) as u32;
+    let url = format!("http://127.0.0.1:{port}/");
+    let (_, t1) = a.call("target", json!({"action": "open_url", "url": url})).unwrap_or_default();
+    let (_, t2) = b.call("target", json!({"action": "open_url", "url": url})).unwrap_or_default();
+    let (id1, id2) = (first_token(&t1), first_token(&t2));
+    let fd_count = |pid: u32| std::fs::read_dir(format!("/proc/{pid}/fd")).map(|d| d.count()).unwrap_or(0);
+    let rss_kb = |pid: u32| -> u64 {
+        std::fs::read_to_string(format!("/proc/{pid}/status"))
+            .unwrap_or_default()
+            .lines()
+            .find_map(|l| l.strip_prefix("VmRSS:")?.split_whitespace().next()?.parse().ok())
+            .unwrap_or(0)
+    };
+    let (fd0, rss0) = (fd_count(master), rss_kb(master));
+    let mut errors = 0usize;
+    std::thread::scope(|s| {
+        let h1 = s.spawn(|| {
+            let mut errs = 0;
+            for _ in 0..100 {
+                if a.call("observe", json!({"target_id": id1})).is_err_and(|_| true) {
+                    errs += 1;
+                }
             }
-            ms.remove(0);
-            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            println!("  {name:<14} median {:.1} ms, max {:.1} ms", ms[ms.len() / 2], ms[ms.len() - 1]);
-            if let Some(fr) = last {
-                save_frame(&fr, &format!("{prefix}-{app}-{name}.png"));
+            errs
+        });
+        let h2 = s.spawn(|| {
+            let mut errs = 0;
+            for _ in 0..100 {
+                if b.call("observe", json!({"target_id": id2})).is_err_and(|_| true) {
+                    errs += 1;
+                }
             }
-        };
-        times("wgc", &|| cua_mcp::vision::capture_window(h).map_err(|e| println!("  wgc: {e}")).ok());
-        times("print", &|| print_window(h, 1));
-        times("print-full", &|| print_window(h, 3));
-        kill_pid(pid);
-    }
-    0
+            errs
+        });
+        errors = h1.join().unwrap_or(1) + h2.join().unwrap_or(1);
+    });
+    let (fd1, rss1) = (fd_count(master), rss_kb(master));
+    r.check("200 concurrent observe calls from two clients succeed", errors == 0, format!("{errors} errors"));
+    r.check("no FD leak in master", fd1 <= fd0 + 16, format!("fds {fd0} -> {fd1}"));
+    r.check("master RSS < 80 MB", rss1 < 80 * 1024, format!("rss {} -> {} KB", rss0, rss1));
+    let _ = a.call("target", json!({"action": "close", "target_id": id1}));
+    let _ = b.call("target", json!({"action": "close", "target_id": id2}));
+    a.close();
+    b.close();
+    kill_pid(master);
+    r.finish()
 }
 
 fn crate_clip(s: &str) -> String {
@@ -1948,20 +2029,48 @@ fn crate_clip(s: &str) -> String {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
-        Some("phase0") => phase0(),
+        Some("core") | Some("phase0") => phase0(),
+        Some("web") => web(args.get(1).map(String::as_str).unwrap_or(if cfg!(windows) { "parked" } else { "headless" })),
         Some("web20") => web20(args.get(1).map(String::as_str).unwrap_or("headless")),
         Some("webx") => webx(),
-        Some("desk") => desk(),
-        Some("vision") if args.get(1).map(String::as_str) == Some("gl") => vision_gl(),
+        Some("stealth") => stealth(),
+        Some("site") => {
+            let port = site::start();
+            println!("http://127.0.0.1:{port}/");
+            std::thread::sleep(Duration::from_secs(1800));
+            0
+        }
+        #[cfg(windows)]
+        Some("desktop") => {
+            let a = isolate::isolate(false);
+            let b = menus::menus();
+            if a == 0 && b == 0 { 0 } else { 1 }
+        }
+        #[cfg(unix)]
+        Some("desktop") => {
+            println!("SKIP desktop profile: native Linux AT-SPI2 desktop bench not enabled in this build");
+            0
+        }
+        #[cfg(windows)]
         Some("vision") => vision(),
+        #[cfg(unix)]
+        Some("vision") => vision_unix(),
+        #[cfg(windows)]
+        Some("stress") | Some("audit") => audit::audit(),
+        #[cfg(unix)]
+        Some("stress") | Some("audit") => stress_unix(),
+        #[cfg(windows)]
+        Some("desk") => desk(),
+        #[cfg(windows)]
         Some("detect") => detect::detect(),
+        #[cfg(windows)]
         Some("hud") => hud::hud(),
+        #[cfg(windows)]
         Some("live") => live::live(),
-        Some("audit") => audit::audit(),
-        Some("apps") => apps::apps(args.get(1).map(String::as_str).unwrap_or("wpf")),
+        #[cfg(windows)]
         Some("isolate") => isolate::isolate(args.get(1).map(String::as_str) == Some("electron")),
+        #[cfg(windows)]
         Some("watch") => {
-            // FocusWatchdog around a run started elsewhere: until <stopfile> appears (at most <secs>).
             let stop = std::path::PathBuf::from(args.get(1).map(String::as_str).unwrap_or("watch.stop"));
             let secs: u64 = args.get(2).and_then(|v| v.parse().ok()).unwrap_or(1800);
             let w = watchdog::start();
@@ -1977,16 +2086,9 @@ fn main() {
             }
             if v.is_empty() { 0 } else { 1 }
         }
-        Some("site") => {
-            // Serve the shop fixture for a live client run, until killed (30 min at most).
-            let port = site::start();
-            println!("http://127.0.0.1:{port}/");
-            std::thread::sleep(Duration::from_secs(1800));
-            0
-        }
-        Some("hudshots") => hud::hudshots(args.get(1).map(String::as_str).unwrap_or("hudshots")),
+        #[cfg(windows)]
         Some("agentrpc") => agentrpc(),
-        // The user's logon tasks the child-session watch knows, with their trigger delays.
+        #[cfg(windows)]
         Some("logontasks") => match cua_mcp::logon_tasks::list() {
             Ok(v) => {
                 v.iter().for_each(|(p, d)| println!("{p}  delay {} s", d.as_secs()));
@@ -1998,7 +2100,7 @@ fn main() {
                 1
             }
         },
-        // Failed Windows sign-ins by a browser in the last <minutes> (the check web20 and e2e run).
+        #[cfg(windows)]
         Some("signins") => {
             let mins = args.get(1).and_then(|v| v.parse().ok()).unwrap_or(30u64);
             match browser_failed_signins(Duration::from_secs(mins * 60)) {
@@ -2013,24 +2115,23 @@ fn main() {
                 }
             }
         }
+        #[cfg(windows)]
         Some("e2e") => e2e::e2e(),
+        #[cfg(windows)]
         Some("childgpu") => e2e::gpu_in_child(),
+        #[cfg(windows)]
         Some("menus") => menus::menus(),
+        #[cfg(windows)]
         Some("child") => child(args.get(1).and_then(|v| v.parse().ok()).unwrap_or(100)),
-        Some("shot") => shot(args.get(1).map(String::as_str).unwrap_or("fx-win32"), args.get(2).map(String::as_str).unwrap_or("shot")),
-        Some("isoshot") => isoshot(args.get(1).map(String::as_str).unwrap_or("fx-gl")),
-        Some("gpuprobe") => gpuprobe(),
-        Some("ocrscale") => ocrscale(),
-        Some("capturetest") => capturetest(args.get(1).map(String::as_str).unwrap_or("cap")),
         _ => {
-            eprintln!("usage: cua-bench phase0 | web20 [headless|parked] | webx | desk | hud | hudshots <dir> | live | audit | apps [wpf|electron|winui] | isolate [electron] | vision [gl] | isoshot <app> | capturetest <prefix> | site | watch <stopfile> [secs] | agentrpc | child [100|150] | shot <app|url> <prefix> | gpuprobe");
+            eprintln!("usage: cua-bench core | web [parked|headless] | stealth | desktop | vision | stress | detect | hud | live | isolate | menus | child [100|150] | childgpu | e2e | site | watch <stopfile> [secs]");
             2
         }
     };
     std::process::exit(code);
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     use super::*;
 

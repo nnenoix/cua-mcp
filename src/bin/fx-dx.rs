@@ -1,6 +1,7 @@
 //! Test fixture: a window drawn with Direct2D on a flip-model DXGI swap chain, like games and
 //! GPU-rendered apps: no child windows, no accessibility, no GDI content. Per-monitor DPI aware;
 //! the layout is in DIPs and scales with the monitor.
+#![cfg(windows)]
 #![windows_subsystem = "windows"]
 
 use std::cell::RefCell;

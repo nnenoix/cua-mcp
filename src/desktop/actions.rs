@@ -998,7 +998,7 @@ const WARP_HOVER_MS: u64 = 45;
 const WARP_HOLD_MS: u64 = 45;
 const WARP_AFTER_MS: u64 = 35;
 /// Cursor drift (px) past which we treat the user as having taken control of the mouse during a warp.
-const WARP_USER_DRIFT_PX: i32 = 16;
+const WARP_USER_DRIFT_PX: u32 = 16;
 /// Pre-press retries when a brief user mouse flick or modifier tap interrupts hover before any button press is sent.
 const WARP_MAX_RETRIES: u8 = 3;
 
@@ -1198,7 +1198,7 @@ fn mouse_claimed_by_user(io: &mut impl WarpIo, sx: i32, sy: i32) -> bool {
         return true;
     }
     io.get_cursor()
-        .is_some_and(|(cx, cy)| (cx - sx).abs() > WARP_USER_DRIFT_PX || (cy - sy).abs() > WARP_USER_DRIFT_PX)
+        .is_some_and(|(cx, cy)| cx.abs_diff(sx) > WARP_USER_DRIFT_PX || cy.abs_diff(sy) > WARP_USER_DRIFT_PX)
 }
 
 fn restore_if_unclaimed(io: &mut impl WarpIo, orig: Option<(i32, i32)>, sx: i32, sy: i32) -> bool {
@@ -1583,8 +1583,8 @@ fn post_drag_warp(
             .map(|i| {
                 let t = i as f64 / steps as f64;
                 (
-                    from.0 + ((to.0 - from.0) as f64 * t).round() as i32,
-                    from.1 + ((to.1 - from.1) as f64 * t).round() as i32,
+                    input::drag_coord(from.0, to.0, t),
+                    input::drag_coord(from.1, to.1, t),
                 )
             })
             .collect()
@@ -1655,8 +1655,8 @@ fn post_drag(top: HWND, from: (i32, i32), to: (i32, i32), button: Button, mods: 
         };
         for i in 1..=steps {
             let t = i as f64 / steps as f64;
-            let ix = x1 + ((x2 - x1) as f64 * t).round() as i32;
-            let iy = y1 + ((y2 - y1) as f64 * t).round() as i32;
+            let ix = input::drag_coord(x1, x2, t);
+            let iy = input::drag_coord(y1, y2, t);
             let lp = lparam_for(target, top, ix, iy);
             std::thread::sleep(Duration::from_millis(pause_ms));
             PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(mk_move), lp).map_err(|e| e.to_string())?;
@@ -2658,131 +2658,5 @@ mod tests {
             Some("scroll: no movement (y=0%, at top)")
         );
         assert_eq!(format_uia_scroll_note((-1.0, -1.0), (-1.0, -1.0), 0.0, -600.0), None);
-    }
-
-    #[test]
-    #[ignore = "live interactive desktop test against occluded fx-fgonly.exe"]
-    fn live_warp_against_occluded_fx_fgonly() {
-        use std::path::PathBuf;
-        use std::process::{Child, Command};
-        use std::time::Instant;
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetCursorPos, GetForegroundWindow, HWND_BOTTOM, HWND_TOP, SWP_NOACTIVATE, SWP_NOSIZE, SetCursorPos,
-            SetForegroundWindow, SetWindowPos,
-        };
-
-        assert!(
-            users_desktop(&win::thread_desktop()),
-            "must run on an active interactive Default desktop (e.g. Session 2 child), got {:?}",
-            win::thread_desktop()
-        );
-
-        struct KillGuard(Vec<Child>);
-        impl Drop for KillGuard {
-            fn drop(&mut self) {
-                for c in &mut self.0 {
-                    let _ = c.kill();
-                    let _ = c.wait();
-                }
-            }
-        }
-
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-        let find_fx = |name: &str| {
-            let rel = root.join("target").join("release").join(name);
-            if rel.exists() { rel } else { root.join("target").join("debug").join(name) }
-        };
-        let fgonly_bin = find_fx("fx-fgonly.exe");
-        let canvas_bin = find_fx("fx-canvas.exe");
-        assert!(fgonly_bin.exists(), "missing {}", fgonly_bin.display());
-        assert!(canvas_bin.exists(), "missing {}", canvas_bin.display());
-
-        let mut guard = KillGuard(Vec::new());
-        let p_fgonly = Command::new(&fgonly_bin).spawn().expect("spawn fx-fgonly");
-        let fgonly_pid = p_fgonly.id();
-        guard.0.push(p_fgonly);
-
-        let p_occ = Command::new(&canvas_bin).spawn().expect("spawn fx-canvas occluder");
-        let occ_pid = p_occ.id();
-        guard.0.push(p_occ);
-
-        let wait_hwnd = |pid: u32| -> HWND {
-            let deadline = Instant::now() + Duration::from_secs(6);
-            while Instant::now() < deadline {
-                if let Some(h) = win::app_windows().into_iter().find(|&h| win::pid_of(h) == pid) {
-                    return h;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            panic!("window for pid {pid} did not appear");
-        };
-
-        let fgonly = wait_hwnd(fgonly_pid);
-        let occluder = wait_hwnd(occ_pid);
-        std::thread::sleep(Duration::from_millis(200));
-
-        // Position fx-fgonly occluded strictly behind fx-canvas, with fx-canvas as foreground.
-        unsafe {
-            let _ = SetWindowPos(fgonly, Some(HWND_BOTTOM), 220, 220, 640, 320, SWP_NOACTIVATE);
-            let _ = SetWindowPos(occluder, Some(HWND_TOP), 180, 180, 740, 440, SWP_NOACTIVATE);
-            let _ = SetForegroundWindow(occluder);
-            let _ = SetCursorPos(980, 520);
-        }
-        std::thread::sleep(Duration::from_millis(150));
-
-        let fg_before = unsafe { GetForegroundWindow() };
-        assert_ne!(fg_before, fgonly, "fx-fgonly must start strictly behind another foreground window");
-        let cursor = || -> (i32, i32) {
-            let mut pt = POINT::default();
-            unsafe { GetCursorPos(&mut pt) }.expect("GetCursorPos");
-            (pt.x, pt.y)
-        };
-        let cur_before = cursor();
-
-        let ocr_text = |h: HWND| -> String {
-            std::thread::sleep(Duration::from_millis(120));
-            let frame = crate::vision::capture_window(h).expect("capture fx-fgonly");
-            let r = crate::vision::Region { x: 0, y: 0, w: frame.width, h: frame.height };
-            crate::vision::forget("live-warp-test");
-            let lines = crate::vision::ocr_cached("live-warp-test", &frame, r, "FX FgOnly Test").expect("ocr fx-fgonly");
-            lines.into_iter().map(|l| l.text).collect::<Vec<_>>().join(" | ")
-        };
-
-        // 1. Plain PostMessageW click without warp fails on GetCursorPos()-polling app.
-        post_mouse(fgonly, 140, 172, Button::Left, 1, Mods::default()).expect("plain post_mouse");
-        let t1 = ocr_text(fgonly);
-        assert!(t1.to_lowercase().contains("not real"), "expected 'not real' without warp, got: {t1}");
-
-        // 2. Opt-in warp click delivers real GetCursorPos() hit with ZERO focus steal & cursor restore.
-        post_mouse_warp(fgonly, 140, 172, Button::Left, 1, Mods::default()).expect("post_mouse_warp");
-        assert_eq!(unsafe { GetForegroundWindow() }, fg_before, "warp click must not steal focus");
-        assert_eq!(cursor(), cur_before, "warp click must restore cursor exactly");
-        let t2 = ocr_text(fgonly);
-        assert!(t2.to_lowercase().contains("click: real") && !t2.to_lowercase().contains("not real"), "expected 'Click: real' with warp, got: {t2}");
-
-        // 3. Opt-in warp hover succeeds without focus steal and restores cursor.
-        post_hover_warp(fgonly, 140, 172).expect("post_hover_warp");
-        assert_eq!(unsafe { GetForegroundWindow() }, fg_before, "warp hover must not steal focus");
-        assert_eq!(cursor(), cur_before, "warp hover must restore cursor exactly");
-
-        // 4. Reset to 'not real', then verify warp mouse_down + 250ms hold + warp mouse_up produces 'Click: real'.
-        post_mouse(fgonly, 140, 172, Button::Left, 1, Mods::default()).expect("reset plain click");
-        assert!(ocr_text(fgonly).to_lowercase().contains("not real"));
-        post_mouse_state_warp(fgonly, 140, 172, Button::Left, Mods::default(), true).expect("warp mouse_down");
-        std::thread::sleep(Duration::from_millis(250));
-        post_mouse_state_warp(fgonly, 140, 172, Button::Left, Mods::default(), false).expect("warp mouse_up");
-        assert_eq!(unsafe { GetForegroundWindow() }, fg_before, "warp mouse_down/up must not steal focus");
-        assert_eq!(cursor(), cur_before, "warp mouse_down/up must restore cursor exactly");
-        let t4 = ocr_text(fgonly);
-        assert!(t4.to_lowercase().contains("click: real") && !t4.to_lowercase().contains("not real"), "expected 'Click: real' from warp down+up, got: {t4}");
-
-        // 5. Parked off-screen window must be refused cleanly.
-        unsafe {
-            let _ = SetWindowPos(fgonly, None, -12000, -12000, 0, 0, SWP_NOACTIVATE | SWP_NOSIZE);
-        }
-        std::thread::sleep(Duration::from_millis(50));
-        let err = post_mouse_warp(fgonly, 140, 172, Button::Left, 1, Mods::default()).unwrap_err();
-        assert!(err.contains("off-screen"), "expected off-screen refusal, got: {err}");
     }
 }

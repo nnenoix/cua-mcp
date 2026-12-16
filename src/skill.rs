@@ -44,6 +44,12 @@ pub struct SkillStep {
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until_at: Option<String>,
     /// Expectation; an element inside it is written as `@` and located by `expect_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expect: Option<String>,
@@ -411,8 +417,23 @@ fn to_skill_step(step: &Step, locate: &dyn Fn(u32) -> Option<String>) -> SkillSt
             s.expect_at = ea;
         }
         Action::WaitSettle { ms } => s.timeout_ms = Some(*ms),
-        Action::Read { label, at: target } => {
-            s.text = label.clone();
+        Action::Eval { code, key } => {
+            s.text = Some(code.clone());
+            s.key = key.clone();
+        }
+        Action::Read { at: target, .. } | Action::Parse { at: target, .. } => {
+            if let Action::Parse { query, up, .. } = &step.action {
+                s.text = Some(query.clone());
+                s.repeat = step.repeat;
+                if let Some(until) = &step.until {
+                    let (cond, loc) = expect_to_skill(until, &locate);
+                    s.until = Some(cond);
+                    s.until_at = loc;
+                }
+                if *up { s.key = Some("up".into()); }
+            } else if let Action::Read { label, .. } = &step.action {
+                s.text = label.clone();
+            }
             match target {
                 Some(Point::Element(id)) => s.at = at(*id),
                 Some(Point::Named(n)) => s.at = by_ref(&ElemRef::Name(n.clone())),
@@ -607,6 +628,21 @@ fn skill_step_to_json(s: &SkillStep, find: &dyn Fn(&str) -> Option<u32>, params:
     if let Some(t) = s.timeout_ms {
         m.insert("timeout_ms".into(), Value::from(t));
     }
+    if let Some(until) = &s.until {
+        let mut cond = substitute(until, params)?;
+        if let Some(loc) = &s.until_at {
+            if let Some(id) = find(loc) {
+                cond = cond.replacen('@', &id.to_string(), 1);
+            } else if cond == "gone:@" {
+                // Capture the current view even when the stop condition is already met.
+                m.insert("repeat".into(), Value::from(1));
+            } else {
+                return Err(format!("element not found: {loc}"));
+            }
+        }
+        if !m.contains_key("repeat") { m.insert("until".into(), Value::from(cond)); }
+    }
+    if let Some(n) = s.repeat { m.entry("repeat").or_insert_with(|| Value::from(n)); }
     if let Some(e) = &s.expect {
         let mut e = substitute(e, params)?;
         let mut keep_expect = true;
@@ -1055,6 +1091,16 @@ mod tests {
         assert_eq!(locate(&snap, "css=#save"), Some(3));
         assert_eq!(locate(&snap, "css=#old role=link name=\"Help\""), Some(4));
         assert_eq!(locate(&snap, "css=#missing"), None);
+    }
+
+    #[test]
+    fn parse_recording_keeps_the_projection_and_stop_condition() {
+        let input = json!({"op":"parse","text":".row | id=@id","key":"up","repeat":5,"until":"exists:7"});
+        let step = steps::parse_step(&input).unwrap();
+        let recorded = to_skill_step(&step, &|_| Some("css=#end".into()));
+        let mut expected = input;
+        expected["until"] = json!("exists:12");
+        assert_eq!(skill_step_to_json(&recorded, &|_| Some(12), &HashMap::new()).unwrap(), expected);
     }
 
     #[test]

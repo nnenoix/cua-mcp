@@ -1,5 +1,6 @@
 //! Test fixture: a custom-drawn window (GDI) with no child controls and no accessibility, so only
 //! pixels show what is on it. Clicks are handled by coordinates.
+#![cfg(windows)]
 #![windows_subsystem = "windows"]
 
 use std::sync::Mutex;

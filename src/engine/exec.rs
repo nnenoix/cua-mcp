@@ -70,7 +70,7 @@ fn settle_skippable(step: &Step, next: Option<&Step>) -> bool {
                     Action::KeyUp { .. } | Action::MouseUp { .. } | Action::Drag { .. } | Action::WaitFor { .. },
                 ) => true,
                 (Action::Key { chords }, _) => !is_opening_key(chords),
-                (Action::ScrollTo { .. } | Action::Wheel { .. }, _) if !matches!(&nxt.action, Action::Read { .. }) => true,
+                (Action::ScrollTo { .. } | Action::Wheel { .. }, _) if !matches!(&nxt.action, Action::Read { .. } | Action::Parse { .. }) => true,
                 _ => false,
             }
     })
@@ -480,7 +480,7 @@ impl Engine {
         // When an act batch only scrolls one container, scope `new text` to that container so live
         // sidebar chatter (typing indicators, unread counts) does not pollute the scroll response.
         let web = matches!(info.kind, Kind::Tab | Kind::User | Kind::AppCdp);
-        let has_reads = steps.iter().any(|s| matches!(s.action, Action::Read { .. }));
+        let has_reads = steps.iter().any(|s| matches!(s.action, Action::Read { .. } | Action::Eval { .. } | Action::Parse { .. }));
         let scroll_scope_ptr: Option<Pointer> = if web && !has_reads {
             let mut anchor: Option<Pointer> = None;
             let mut ok = false;
@@ -579,9 +579,12 @@ impl Engine {
                     continue;
                 }
             }
-            let max_iters = step.repeat.unwrap_or(if step.until.is_some() { 10 } else { 1 });
-            let is_transition_until = matches!(step.until, Some(Expect::Changed | Expect::PixelChanged(_)));
-            if let Some(ref u) = step.until
+            // Parse owns its repeat loop so the first view always survives, even if until is already true.
+            let parsing = matches!(step.action, Action::Parse { .. });
+            let until = step.until.as_ref().filter(|_| !parsing);
+            let max_iters = if parsing { 1 } else { step.repeat.unwrap_or(if until.is_some() { 10 } else { 1 }) };
+            let is_transition_until = matches!(until, Some(Expect::Changed | Expect::PixelChanged(_)));
+            if let Some(u) = until
                 && !is_transition_until
                 && self.check_until(id, &info, d.as_ref(), u, 0).unwrap_or(false)
             {
@@ -693,13 +696,13 @@ impl Engine {
                     outcome = Err("request cancelled".into());
                     break;
                 }
-                let base_fp = if matches!(step.until, Some(Expect::Changed)) {
+                let base_fp = if matches!(until, Some(Expect::Changed)) {
                     d.fingerprint(&info.handle).ok()
                 } else {
                     None
                 };
-                let base_px = match step.until {
-                    Some(Expect::PixelChanged(reg)) => d.region_hash(&info.handle, reg).ok().map(|h| (reg, h)),
+                let base_px = match until {
+                    Some(Expect::PixelChanged(reg)) => d.region_hash(&info.handle, *reg).ok().map(|h| (*reg, h)),
                     _ => None,
                 };
                 let mut iter_out = match carried.take() {
@@ -737,7 +740,7 @@ impl Engine {
                         break;
                     }
                     Ok(ok_val) => {
-                        if let Some(ref u) = step.until {
+                        if let Some(u) = until {
                             let poll_ms = match step.timeout_ms {
                                 Some(0) => 40,
                                 Some(ms) => ms.min(1_500),
@@ -879,6 +882,9 @@ impl Engine {
             && let Some((at, button, mods, warp)) = batch_ctx.held_mouse.take()
         {
             let _ = d.perform(&info.handle, &DAction::MouseUp { at, button, mods, warp });
+        }
+        if crate::workers::is_cancelled() {
+            return Err("request cancelled".into());
         }
         // An expect can be met while the page is still loading; let it finish before the final look.
         if failed.is_none() && steps.last().is_some_and(|s| s.expect.is_some() || matches!(s.action, Action::WaitFor { .. })) {
@@ -1066,7 +1072,7 @@ impl Engine {
         if !errs.is_empty() {
             let _ = writeln!(text, "errors: {}", errs.join(" | "));
         }
-        let dls = self.take_downloads_for(session, info.kind, d.as_ref());
+        let dls = self.take_downloads_for(session, &info, d.as_ref());
         if !dls.is_empty() {
             let _ = writeln!(text, "downloads: {}", dls.join(" | "));
         }
@@ -1544,7 +1550,7 @@ impl Engine {
         vis
     }
 
-    fn check_until(&self, id: &str, info: &TargetInfo, d: &dyn Driver, u: &Expect, wait_ms: u64) -> Result<bool, String> {
+    pub(super) fn check_until(&self, id: &str, info: &TargetInfo, d: &dyn Driver, u: &Expect, wait_ms: u64) -> Result<bool, String> {
         let pixel_only = match info.kind {
             Kind::Window | Kind::Session(_) => {
                 self.latest(id).is_some_and(|s| crate::profile::is_pixel_only_tree(&s.elements))
@@ -1575,7 +1581,7 @@ impl Engine {
         }
     }
 
-    fn wait_pixel_changed(d: &dyn Driver, handle: &str, region: Option<crate::vision::Region>, base: u64, timeout: Duration) -> Result<bool, String> {
+    pub(super) fn wait_pixel_changed(d: &dyn Driver, handle: &str, region: Option<crate::vision::Region>, base: u64, timeout: Duration) -> Result<bool, String> {
         let deadline = Instant::now() + timeout;
         loop {
             if crate::workers::is_cancelled() {
@@ -1717,6 +1723,55 @@ impl Engine {
                 } else {
                     Err("assertion is false".into())
                 };
+            }
+            Action::Parse { at, .. } => {
+                let ptr = at.as_ref().map(|p| self.resolve_point_with_fallback(id, p, ctx)).transpose()?;
+                let data = self.parse_batch(id, info, d, step, ptr)?;
+                return Ok(StepResult {
+                    note: Some(format!("parse: {data}")),
+                    captured: Some(("last_read".into(), data.to_string())),
+                    ..StepResult::default()
+                });
+            }
+            Action::Eval { code, key } => {
+                if !is_browser {
+                    return Err("eval runs on browser/CDP targets (t*, u*, c*) only".into());
+                }
+                let host = if info.kind == Kind::Tab {
+                    None
+                } else {
+                    let host = d.page_host(h).filter(|s| !s.is_empty()).ok_or("eval requires an HTTP(S) host on live targets")?;
+                    if !self.eval_allowed(&host) {
+                        let hint = format!("(or allow JS eval on this domain via: cua-mcp eval allow {host})");
+                        let msg = format!("Allow the agent to execute page JavaScript with your signed-in permissions on {host}?");
+                        let sess = elicit.ok_or_else(|| format!("eval blocked {hint}"))?;
+                        self.confirm_host(sess, &self.eval_grants, &host, &msg, locks.op_lock, &mut locks.lock_guard)
+                            .map_err(|e| format!("eval blocked: {e} {hint}"))?;
+                        self.reverify_after_elicit(session, id, d, h, &host)?;
+                    }
+                    Some(host)
+                };
+                let wait = step.timeout_ms.unwrap_or(DEFAULT_EXPECT_MS);
+                let before = match &step.expect {
+                    Some(Expect::PixelChanged(r)) => Some((*r, d.region_hash(h, *r)?)),
+                    _ => None,
+                };
+                let timeout = Duration::from_millis(step.timeout_ms.filter(|n| *n > 0).unwrap_or(15_000));
+                let value = d.eval_page(h, code, host.as_deref(), timeout)?;
+                if let Some(expect) = &step.expect {
+                    let met = if let Some((r, hash)) = before {
+                        Self::wait_pixel_changed(d, h, r, hash, Duration::from_millis(wait))?
+                    } else {
+                        self.check_until(id, info, d, expect, wait)?
+                    };
+                    if !met { return Err(format!("{AFTER_PERFORM_PREFIX}expect not met within {wait}ms")); }
+                }
+                let value: String = value.chars().take(4_000).collect();
+                return Ok(StepResult {
+                    note: Some(format!("eval: {value}")),
+                    captured: Some((key.clone().unwrap_or_else(|| "last_read".into()), value)),
+                    ..StepResult::default()
+                });
             }
             Action::Read { label, at } => {
                 if let Some(e) = &step.expect {
@@ -1902,7 +1957,13 @@ impl Engine {
                 }
                 None => DAction::Select { key: self.resolve_ref(id, at)?, option: option.clone() },
             },
-            Action::Navigate { url } => DAction::Navigate { url: url.clone() },
+            Action::Navigate { url } => {
+                let url = self.authorize_url(info.kind, url, session, elicit, Some((locks.op_lock, &mut locks.lock_guard)))?;
+                if url.starts_with("file:") {
+                    self.lease(session, id)?;
+                }
+                DAction::Navigate { url }
+            }
         };
         // On the user's visible desktop, refuse actions that pop a native menu or risk focus while
         // a game or full-screen app is in front (unless vfocus handles input virtually).

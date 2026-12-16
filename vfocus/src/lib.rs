@@ -992,6 +992,12 @@ fn text_utf16_chars(text: &str) -> Vec<u16> {
     out
 }
 
+fn drag_coord(from: i32, to: i32, t: f64) -> i32 {
+    // The displacement can exceed i32 even though both endpoints fit.
+    let start = f64::from(from);
+    (start + ((f64::from(to) - start) * t).round()) as i32
+}
+
 fn client_to_screen(hwnd: HWND, x: i32, y: i32) -> (i32, i32) {
     let mut pt = POINT { x, y };
     unsafe { let _ = ClientToScreen(hwnd, &mut pt); }
@@ -1170,8 +1176,8 @@ fn handle_cmd(cmd: Cmd) -> (bool, Result<(), String>) {
             };
             for i in 1..=steps {
                 let t = i as f64 / steps as f64;
-                let ix = x1 + ((x2 - x1) as f64 * t).round() as i32;
-                let iy = y1 + ((y2 - y1) as f64 * t).round() as i32;
+                let ix = drag_coord(x1, x2, t);
+                let iy = drag_coord(y1, y2, t);
                 let (sx, sy) = client_to_screen(h, ix, iy);
                 set_cursor(sx, sy);
                 std::thread::sleep(Duration::from_millis(pause_ms));
@@ -1354,12 +1360,16 @@ fn serve(pipe: HANDLE) {
         if unsafe { ReadFile(pipe, Some(&mut chunk), Some(&mut n), None) }.is_err() || n == 0 {
             return;
         }
-        acc.extend_from_slice(&chunk[..n as usize]);
-        while let Some(pos) = acc.iter().position(|&b| b == b'\n') {
-            let line = String::from_utf8_lossy(&acc[..pos]).trim().to_string();
-            acc.drain(..=pos);
+        // Scan only new bytes. A long command may span many reads, including inside a UTF-8 character.
+        for part in chunk[..n as usize].split_inclusive(|&b| b == b'\n') {
+            acc.extend_from_slice(part);
+            if !part.ends_with(b"\n") {
+                continue;
+            }
+            let line = String::from_utf8_lossy(&acc);
+            let line = line.trim();
             if !line.is_empty() {
-                match answer(pipe, &line) {
+                match answer(pipe, line) {
                     ServeStep::Continue => {}
                     ServeStep::Detach => {
                         // DisconnectNamedPipe drops unread bytes: let the client read the reply first.
@@ -1369,6 +1379,7 @@ fn serve(pipe: HANDLE) {
                     ServeStep::Abort => return,
                 }
             }
+            acc.clear();
         }
     }
 }
@@ -1673,6 +1684,27 @@ mod tests {
     }
 
     #[test]
+    fn pipe_handles_fragmented_utf8_and_multiple_commands_per_read() {
+        use std::io::{BufRead, BufReader, Write};
+        let name = format!(r"\\.\pipe\cua-vfocus-lines-{}", std::process::id());
+        let server = {
+            let name = name.clone();
+            std::thread::spawn(move || serve_round(&name, serve))
+        };
+        let mut client = open_client(&name);
+        // U+3000 is trimmed only if the multibyte sequence survives the split.
+        let batch = format!("{}\u{3000}{{\"cmd\":\"ping\"}}\r\n \ninvalid\n{{\"cmd\":\"detach\"}}\n", " ".repeat(8191));
+        client.write_all(&batch.as_bytes()[..8192]).unwrap();
+        client.write_all(&batch.as_bytes()[8192..]).unwrap();
+        let mut replies = BufReader::new(client).lines();
+        for ok in [true, false, true] {
+            let reply: serde_json::Value = serde_json::from_str(&replies.next().unwrap().unwrap()).unwrap();
+            assert_eq!(reply["ok"], ok);
+        }
+        assert_eq!(server.join().unwrap(), Round::Served);
+    }
+
+    #[test]
     fn the_worker_serves_a_new_client_after_the_last_one_detached() {
         const OK: &str = r#"{"ok":true}"#;
         let name = format!(r"\\.\pipe\cua-vfocus-test-{}", std::process::id());
@@ -1770,6 +1802,17 @@ mod tests {
         assert!(!other, "other threads must not observe this thread's own_call");
         let _ = std::panic::catch_unwind(|| own_call::<()>(|| panic!("boom")));
         assert!(!Live.in_own_call(), "Drop guard must reset OWN_CALLS on unwind");
+    }
+
+    #[test]
+    fn drag_displacements_span_signed_coordinates_without_overflow() {
+        for (from, to) in [(i32::MIN, i32::MAX), (i32::MAX, i32::MIN), (-1920, 1920)] {
+            assert_eq!(drag_coord(from, to, 0.0), from);
+            assert_eq!(drag_coord(from, to, 1.0), to);
+        }
+        assert_eq!(drag_coord(i32::MIN, i32::MAX, 0.5), 0);
+        assert_eq!(drag_coord(i32::MAX, i32::MIN, 0.5), -1);
+        assert_eq!(drag_coord(-2, -1, 0.5), -1);
     }
 
     #[test]

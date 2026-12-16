@@ -20,7 +20,9 @@ struct OpenUrlOpts<'a> {
     kind: Kind,
     group: Option<&'a str>,
     read: bool,
+    profile: Option<u32>,
     trim_now: bool,
+    size: Option<&'a ResizeSpec>,
 }
 
 impl Engine {
@@ -72,7 +74,7 @@ impl Engine {
 
     /// Atomically claim an idle/reusable agent-opened user Chrome tab for `open_url browser=user`.
     /// Never claims tabs opened by the user themselves (only `reg.opened` entries).
-    fn claim_reusable_user_tab(&self, session: u64, url: &str) -> Option<(String, TargetInfo)> {
+    fn claim_reusable_user_tab(&self, session: u64, url: &str, profile: Option<u32>) -> Option<(String, TargetInfo)> {
         let want_host = crate::net::host_of(url);
         let now = Instant::now();
         let mut reg = self.reg.lock().unwrap();
@@ -80,7 +82,7 @@ impl Engine {
         let mut cands: Vec<(bool, Instant, String)> = Vec::new();
         for id in &reg.opened {
             let Some(info) = reg.entries.get(id) else { continue };
-            if info.kind != Kind::User {
+            if info.kind != Kind::User || crate::web::bridge_profile(&info.handle) != profile {
                 continue;
             }
             let lease = leases.get(id);
@@ -256,7 +258,35 @@ impl Engine {
                 )))
             }
             "user" => {
-                self.user_driver(true)?;
+                let user = self.driver(Kind::User)?;
+                user.prepare_user()?;
+                if self.cfg.user_chrome_dir.is_none() && crate::web::bridge::connected() {
+                    let query = arg_str(args, "filter");
+                    let selected = query.and_then(crate::web::bridge::select_link);
+                    let mut out = String::new();
+                    if let Some(link) = &selected {
+                        lock_or_recover(&self.session_user_profile).insert(sess.id, link.link_id);
+                    }
+                    if let Some(g) = arg_str(args, "group") {
+                        self.set_session_group(sess.id, g, true);
+                    }
+                    let active = lock_or_recover(&self.session_user_profile).get(&sess.id).copied();
+                    for link in crate::web::bridge::links() {
+                        let mark = if active == Some(link.link_id) { " (selected)" } else { "" };
+                        if let Some((dir, name)) = link.profile() {
+                            let _ = writeln!(out, "p{} {dir} {}{mark}", link.link_id, model::clip(name, 80));
+                        } else {
+                            let _ = writeln!(out, "p{}{mark}", link.link_id);
+                        }
+                    }
+                    let tabs = user.list(if selected.is_some() { None } else { query })?;
+                    for tab in tabs {
+                        if selected.as_ref().is_some_and(|l| crate::web::bridge_profile(&tab.handle) != Some(l.link_id)) { continue; }
+                        let id = self.register(tab.clone());
+                        let _ = writeln!(out, "{id} user {} {}", model::clip(&tab.title, 70), model::clip(&tab.app, 80));
+                    }
+                    return Ok(ToolOutput::text(out));
+                }
                 if let Some(g) = arg_str(args, "group") {
                     self.set_session_group(sess.id, g, true);
                 }
@@ -282,17 +312,33 @@ impl Engine {
                 Ok(ToolOutput::text(out))
             }
             "open_url" => {
+                let size = arg_str(args, "size").map(parse_resize_spec).transpose()?;
+                let size = size.as_ref();
                 let urls = arg_str_list(args, "urls", "url", "open_url")?;
                 if urls.len() > 12 {
                     return Err("open_url accepts at most 12 urls in one batch".into());
                 }
                 let read = args.get("read").and_then(Value::as_bool).unwrap_or(false);
                 let kind = if arg_str(args, "browser") == Some("user") { Kind::User } else { Kind::Tab };
+                let urls = urls.iter().map(|u| self.authorize_url(kind, u, sess.id, Some(sess), None))
+                    .collect::<Result<Vec<_>, _>>()?;
                 let group = (kind == Kind::User)
                     .then(|| self.resolve_session_group(sess.id, arg_str(args, "group"), urls.first().map(String::as_str), None));
                 let d = self.driver(kind)?;
+                let profile = if kind == Kind::User {
+                    d.prepare_user()?;
+                    if let Some(query) = arg_str(args, "filter") {
+                        let link = crate::web::bridge::select_link(query)
+                            .filter(|_| self.cfg.user_chrome_dir.is_none())
+                            .ok_or("no unique connected user profile matches filter; select pN with target user")?;
+                        Some(link.link_id)
+                    } else {
+                        lock_or_recover(&self.session_user_profile).get(&sess.id).copied()
+                            .or_else(|| self.cfg.user_chrome_dir.is_none().then(crate::web::bridge::current).flatten().map(|l| l.link_id))
+                    }
+                } else { None };
                 if urls.len() == 1 {
-                    let opts = OpenUrlOpts { session: sess.id, kind, group: group.as_deref(), read, trim_now: true };
+                    let opts = OpenUrlOpts { session: sess.id, kind, group: group.as_deref(), read, size, profile, trim_now: true };
                     return self.open_or_reuse_url(&urls[0], opts, d);
                 }
                 let next = std::sync::atomic::AtomicUsize::new(0);
@@ -311,7 +357,7 @@ impl Engine {
                                 if idx >= urls.len() {
                                     break;
                                 }
-                                let opts = OpenUrlOpts { session: sess.id, kind, group: group_ref, read, trim_now: false };
+                                let opts = OpenUrlOpts { session: sess.id, kind, group: group_ref, read, size, profile, trim_now: false };
                                 let res = self
                                     .open_or_reuse_url(&urls[idx], opts, d.clone())
                                     .map(|o| o.first_text().to_string());
@@ -553,12 +599,13 @@ impl Engine {
         let info = match kind {
             Kind::Tab => {
                 let _permit = self.net_guard.acquire(&start.open, false, true)?;
-                d.open_url(&start.open)?
+                d.open_url(&self.authorize_url(kind, &start.open, session, None, None)?)?
             }
             Kind::User => {
                 let _permit = self.net_guard.acquire(&start.open, true, true)?;
                 let grp = self.resolve_session_group(session, None, Some(&start.open), Some(skill_name));
-                d.open_url_in_group(&start.open, Some(&grp))?
+                let profile = lock_or_recover(&self.session_user_profile).get(&session).copied();
+                d.open_url_profile(&start.open, Some(&grp), profile)?
             }
             Kind::Window | Kind::Session(_) => d.launch(&start.open, "")?,
             Kind::AppCdp => return Err("skills cannot reopen an external CDP app; attach it first with target attach_cdp".into()),
@@ -693,6 +740,8 @@ impl Engine {
             if body.is_empty() {
                 s.push_str("(no visible text)");
             }
+            s.push_str(&controls_digest(&snap));
+            lock_or_recover(&self.baselines).insert((session, id.to_owned()), rev);
             ToolOutput::text(s)
         } else {
             ToolOutput::text(self.render_for(session, id, rev, &snap, true))
@@ -713,11 +762,11 @@ impl Engine {
     /// Open `url`, or on `Kind::User` reuse an idle/reusable agent-opened tab via `Navigate` to avoid
     /// tab pile-up in the user's Chrome. Never touches tabs opened by the user themselves.
     fn open_or_reuse_url(&self, url: &str, opts: OpenUrlOpts<'_>, d: Arc<dyn Driver>) -> Result<ToolOutput, String> {
-        let OpenUrlOpts { session, kind, group, read, trim_now } = opts;
+        let OpenUrlOpts { session, kind, group, read, size, profile, trim_now } = opts;
         let net_permit = self.net_guard.acquire(url, kind == Kind::User, true)?;
         if kind == Kind::User {
             self.reap_idle_user_tabs();
-            while let Some((id, info)) = self.claim_reusable_user_tab(session, url) {
+            while let Some((id, info)) = self.claim_reusable_user_tab(session, url, profile) {
                 let lock = self.op_lock(&id);
                 let g = lock_or_recover(&lock);
                 if !d.alive(&info.handle) {
@@ -743,6 +792,9 @@ impl Engine {
                     return Err(e);
                 }
                 drop(net_permit);
+                if let Some(spec) = size {
+                    d.resize(&info.handle, spec)?;
+                }
                 let out = self.render_opened_locked(session, &id, &info, d.as_ref(), read);
                 drop(g);
                 if read {
@@ -754,12 +806,15 @@ impl Engine {
                 return out;
             }
         }
-        let info = d.open_url_in_group(url, group)?;
+        let info = d.open_url_profile(url, group, profile)?;
         drop(net_permit);
         let id = self.register_opened_by(info.clone(), session);
         let _ = self.lease(session, &id);
         let lock = self.op_lock(&id);
         let g = lock_or_recover(&lock);
+        if let Some(spec) = size {
+            d.resize(&info.handle, spec)?;
+        }
         let out = self.render_opened_locked(session, &id, &info, d.as_ref(), read);
         drop(g);
         if kind == Kind::User && read {
@@ -901,4 +956,25 @@ pub(super) fn arg_str_list(args: &Value, array_key: &str, single_key: &str, acti
     }
     let one = arg_str(args, single_key).ok_or_else(|| format!("{action} needs {single_key} or {array_key}"))?;
     Ok(vec![one.to_string()])
+}
+
+fn controls_digest(snap: &model::Snapshot) -> String {
+    use model::Role;
+    let controls = snap.elements.iter().filter(|e| !e.name.trim().is_empty()
+        && matches!(e.role, Role::Button | Role::Link | Role::Input | Role::Combo | Role::Check | Role::Radio | Role::Switch | Role::Tab));
+    let total = controls.clone().count();
+    if total == 0 { return String::new(); }
+    let mut line = String::from("\ncontrols:");
+    let mut shown = 0;
+    for e in controls.take(12) {
+        let label = model::clip(&e.name.split_whitespace().collect::<Vec<_>>().join(" "), 40).replace('"', "'");
+        let entry = format!(" [{}] {} \"{label}\"", e.id, e.role.code());
+        if line.chars().count() + entry.chars().count() > 284 { break; }
+        line.push_str(&entry);
+        shown += 1;
+    }
+    if shown < total {
+        let _ = write!(line, " (+{} more; observe for full list)", total - shown);
+    }
+    line
 }

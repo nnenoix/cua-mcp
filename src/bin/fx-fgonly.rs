@@ -2,6 +2,7 @@
 //! read the keyboard state (posted messages do not change it), typing counts only while the window
 //! is in front, a click counts only if the real cursor is on the button, and Ctrl+C puts the typed
 //! text on the clipboard. Custom-drawn: pixels only.
+#![cfg(windows)]
 #![windows_subsystem = "windows"]
 
 use std::sync::Mutex;

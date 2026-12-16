@@ -184,5 +184,50 @@ r.onsuccess = () => {
         };
         return ("200 OK", "text/html; charset=utf-8", "", html.to_string());
     }
+    if path.starts_with("/stealth") {
+        let html = r#"<!doctype html><html><head><title>Stealth Probe</title></head><body>
+<div id="probe">running</div>
+<button id="logbtn" onclick="console.warn('MANUAL_CONSOLE_OK'); document.getElementById('clicked').textContent='YES'">Log</button>
+<div id="clicked">no</div>
+<script>
+let runtimeTrapFired = false;
+const err = new Error();
+Object.defineProperty(err, 'stack', { get() { runtimeTrapFired = true; return ''; } });
+console.debug(err);
+const wd = navigator.webdriver === true;
+const ua = navigator.userAgent || '';
+const headlessUa = ua.includes('HeadlessChrome');
+const brands = (navigator.userAgentData && navigator.userAgentData.brands) ? navigator.userAgentData.brands.map(b => b.brand).join(',') : '';
+const headlessBrand = brands.includes('HeadlessChrome');
+document.getElementById('probe').textContent =
+  'RUNTIME_TRAP=' + runtimeTrapFired +
+  ' WEBDRIVER=' + wd +
+  ' HEADLESS_UA=' + headlessUa +
+  ' HEADLESS_BRAND=' + headlessBrand;
+</script></body></html>"#;
+        return ("200 OK", "text/html; charset=utf-8", "", html.to_string());
+    }
+    if path.starts_with("/asset/banner.svg") {
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="#2563eb"/></svg>"##;
+        return ("200 OK", "image/svg+xml", "", svg.to_string());
+    }
+    if path.starts_with("/api/mockable") {
+        return ("200 OK", "application/json", "", r#"{"source":"real"}"#.to_string());
+    }
+    if path.starts_with("/api/cookies") {
+        let safe = cookie.replace('"', "\\\"");
+        return ("200 OK", "application/json", "", format!(r#"{{"cookie":"{safe}"}}"#));
+    }
+    if path.starts_with("/net-test") {
+        let html = r#"<!doctype html><html><head><title>Net Test</title></head><body>
+<img id="img" src="/asset/banner.svg" onload="document.getElementById('imgst').textContent='IMG_LOADED'" onerror="document.getElementById('imgst').textContent='IMG_BLOCKED'">
+<div id="imgst">pending</div>
+<button id="fetchbtn" onclick="fetch('/api/mockable').then(r=>r.text()).then(t=>document.getElementById('res').textContent='FETCH:'+t)">Fetch Mockable</button>
+<div id="res">idle</div>
+<button id="ckbtn" onclick="fetch('/api/cookies').then(r=>r.text()).then(t=>document.getElementById('ck').textContent='CK:'+t)">Check Cookies</button>
+<div id="ck">idle</div>
+</body></html>"#;
+        return ("200 OK", "text/html; charset=utf-8", "Set-Cookie: seed_ck=hello; Path=/\r\n", html.to_string());
+    }
     ("200 OK", "text/html; charset=utf-8", "", SHOP.to_string())
 }

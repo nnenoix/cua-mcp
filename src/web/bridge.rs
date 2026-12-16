@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::engine::{DAction, DCond, Driver, Frame, Kind, Pointer, SessionCookie, SessionSnapshot, TargetInfo};
 use crate::master::Instance;
-use crate::model::{Flags, RawElement, RawSnapshot, Rect, Role};
+use crate::model::RawSnapshot;
 use crate::security::UserOnly;
 use crate::steps::{Button, Mods};
 use crate::transport::pipe::{self, Pipe};
@@ -30,7 +30,7 @@ pub const NATIVE_HOST_NAME: &str = "com.cua_mcp.bridge";
 /// Deterministic Chrome extension ID derived from the RSA public key embedded in `extension/manifest.json`.
 pub const EXTENSION_ID: &str = "ekoeaagpafmimjjofkiolidmomcekiaj";
 /// Version shipped in `extension/manifest.json` and `extension/background.js`.
-pub const EXTENSION_VERSION: &str = "0.3.8";
+pub const EXTENSION_VERSION: &str = "0.3.9";
 
 const EXT_MANIFEST: &str = include_str!("../../extension/manifest.json");
 const EXT_BACKGROUND: &str = include_str!("../../extension/background.js");
@@ -43,10 +43,17 @@ const T_CALL: Duration = Duration::from_secs(20);
 
 pub fn read_native_frame(r: &mut impl Read) -> std::io::Result<Option<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
-    match r.read_exact(&mut len_buf) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(e),
+    // Only EOF between frames is clean. A partially read length must not look like shutdown.
+    loop {
+        match r.read(&mut len_buf) {
+            Ok(0) => return Ok(None),
+            Ok(n) => {
+                r.read_exact(&mut len_buf[n..])?;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
     let len = u32::from_le_bytes(len_buf) as usize;
     if len == 0 || len > MAX_NATIVE_FRAME {
@@ -69,7 +76,6 @@ pub fn write_native_frame(w: &mut impl Write, payload: &[u8]) -> std::io::Result
 // ---------------- master side ----------------
 
 struct PendingState {
-    alive: bool,
     hello_seen: bool,
     calls: HashMap<u64, Sender<Result<Value, String>>>,
 }
@@ -77,11 +83,19 @@ struct PendingState {
 pub struct BridgeLink {
     pipe: Arc<Pipe>,
     write: Mutex<()>,
+    // Registry reads must never take a link's pending-call lock.
+    alive: AtomicBool,
     pending: Mutex<PendingState>,
     hello_cv: Condvar,
     cdp_sink: Mutex<Option<Sender<Value>>>,
     cdp_capable: AtomicBool,
     next: AtomicU64,
+    pub link_id: u32,
+    pub browser_pid: u32,
+    profile_dir: String,
+    profile_name: String,
+    ambiguous_profile: AtomicBool,
+    profile_key: std::sync::OnceLock<String>,
     pub pid: u32,
     pub browser: Mutex<String>,
     pub extension_version: Mutex<String>,
@@ -89,10 +103,18 @@ pub struct BridgeLink {
 
 impl BridgeLink {
     fn new(pipe: Arc<Pipe>, pid: u32, browser: String) -> BridgeLink {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         BridgeLink {
+            link_id: NEXT.fetch_add(1, Ordering::Relaxed),
+            browser_pid: 0,
+            profile_dir: "Default".into(),
+            profile_name: "Default".into(),
+            ambiguous_profile: AtomicBool::new(false),
+            profile_key: std::sync::OnceLock::new(),
             pipe,
             write: Mutex::new(()),
-            pending: Mutex::new(PendingState { alive: true, hello_seen: false, calls: HashMap::new() }),
+            alive: AtomicBool::new(true),
+            pending: Mutex::new(PendingState { hello_seen: false, calls: HashMap::new() }),
             hello_cv: Condvar::new(),
             cdp_sink: Mutex::new(None),
             cdp_capable: AtomicBool::new(false),
@@ -104,7 +126,11 @@ impl BridgeLink {
     }
 
     pub fn alive(&self) -> bool {
-        self.pending.lock().unwrap().alive
+        self.alive.load(Ordering::Acquire)
+    }
+
+    pub fn profile(&self) -> Option<(&str, &str)> {
+        (!self.ambiguous_profile.load(Ordering::Acquire)).then_some((&self.profile_dir, &self.profile_name))
     }
 
     pub fn supports_cdp(&self) -> bool {
@@ -112,12 +138,13 @@ impl BridgeLink {
     }
 
     fn mark_disconnected(&self) {
-        let calls: Vec<_> = {
+        let calls = {
             let mut p = self.pending.lock().unwrap();
-            p.alive = false;
-            self.cdp_sink.lock().unwrap().take();
-            p.calls.drain().collect()
+            // Serialize the transition with call registration so no waiter can be missed.
+            self.alive.store(false, Ordering::Release);
+            std::mem::take(&mut p.calls)
         };
+        self.cdp_sink.lock().unwrap().take();
         self.hello_cv.notify_all();
         for (_, tx) in calls {
             let _ = tx.send(Err("the browser bridge disconnected".into()));
@@ -127,7 +154,7 @@ impl BridgeLink {
     fn wait_hello(&self, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         let mut p = self.pending.lock().unwrap();
-        while p.alive && !p.hello_seen {
+        while self.alive() && !p.hello_seen {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -143,12 +170,12 @@ impl BridgeLink {
 
     /// Subscribe to CDP replies (`cdp_reply`) and pushed events (`cdp_event`) over this bridge link.
     pub fn attach_cdp(&self) -> Result<mpsc::Receiver<Value>, String> {
-        let p = self.pending.lock().unwrap();
-        if !p.alive {
+        let mut sink = self.cdp_sink.lock().unwrap();
+        if !self.alive() {
             return Err("the browser bridge disconnected".into());
         }
         let (tx, rx) = mpsc::channel();
-        *self.cdp_sink.lock().unwrap() = Some(tx);
+        *sink = Some(tx);
         Ok(rx)
     }
 
@@ -174,7 +201,7 @@ impl BridgeLink {
         let (tx, rx) = mpsc::channel();
         {
             let mut p = self.pending.lock().unwrap();
-            if !p.alive {
+            if !self.alive() {
                 return Err("the browser bridge disconnected".into());
             }
             p.calls.insert(id, tx);
@@ -188,10 +215,11 @@ impl BridgeLink {
             self.close();
             return Err(format!("browser bridge write: {e}"));
         }
-        match rx.recv_timeout(timeout) {
+        match crate::workers::wait_reply(&rx, timeout, method == "call") {
             Ok(r) => r,
             Err(_) => {
                 self.pending.lock().unwrap().calls.remove(&id);
+                if crate::workers::is_cancelled() { return Err("request cancelled".into()); }
                 Err(format!("browser bridge timed out on {method}"))
             }
         }
@@ -205,7 +233,7 @@ impl BridgeLink {
             match r.read_line(&mut line) {
                 Ok(0) | Err(_) => break,
                 Ok(_) => {
-                    let Ok(v) = serde_json::from_str::<Value>(&line) else { continue };
+                    let Ok(mut v) = serde_json::from_str::<Value>(&line) else { continue };
                     if v.get("hello").is_some() {
                         if let Some(b) = v["hello"]["browser"].as_str() {
                             *self.browser.lock().unwrap() = b.to_string();
@@ -222,19 +250,22 @@ impl BridgeLink {
                         if v["hello"]["cdp"].as_bool() == Some(true) {
                             self.cdp_capable.store(true, Ordering::SeqCst);
                         }
+                        if let Some(key) = v["hello"]["profileKey"].as_str().filter(|s| !s.is_empty()) {
+                            let _ = self.profile_key.set(key.to_owned());
+                        }
                         self.pending.lock().unwrap().hello_seen = true;
                         self.hello_cv.notify_all();
                         continue;
                     }
-                    if let Some(ev) = v.get("cdp_event") {
+                    if let Some(ev) = v.get_mut("cdp_event") {
                         if let Some(tx) = self.cdp_sink.lock().unwrap().as_ref() {
-                            let _ = tx.send(ev.clone());
+                            let _ = tx.send(ev.take());
                         }
                         continue;
                     }
-                    if let Some(rep) = v.get("cdp_reply") {
+                    if let Some(rep) = v.get_mut("cdp_reply") {
                         if let Some(tx) = self.cdp_sink.lock().unwrap().as_ref() {
-                            let _ = tx.send(rep.clone());
+                            let _ = tx.send(rep.take());
                         }
                         continue;
                     }
@@ -242,7 +273,7 @@ impl BridgeLink {
                     if let Some(tx) = self.pending.lock().unwrap().calls.remove(&id) {
                         let res = match v.get("err").and_then(Value::as_str) {
                             Some(e) => Err(e.to_string()),
-                            None => Ok(v.get("ok").cloned().unwrap_or(Value::Null)),
+                            None => Ok(v.get_mut("ok").map(Value::take).unwrap_or(Value::Null)),
                         };
                         let _ = tx.send(res);
                     }
@@ -250,110 +281,121 @@ impl BridgeLink {
             }
         }
         self.mark_disconnected();
-        BRIDGE.on_disconnect(self.pid);
+        BRIDGE.on_disconnect(self.link_id);
         crate::log!("bridge pid {} disconnected", self.pid);
     }
 }
 
-struct SlotState {
-    active: Option<Arc<BridgeLink>>,
-    standby: Vec<Arc<BridgeLink>>,
-}
-
-struct Slot {
-    state: Mutex<SlotState>,
+struct BridgeRegistry {
+    state: Mutex<Vec<Arc<BridgeLink>>>,
     arrived: Condvar,
 }
 
-impl Slot {
-    const fn new() -> Slot {
-        Slot { state: Mutex::new(SlotState { active: None, standby: Vec::new() }), arrived: Condvar::new() }
+impl BridgeRegistry {
+    const fn new() -> Self {
+        Self { state: Mutex::new(Vec::new()), arrived: Condvar::new() }
+    }
+
+    fn finish_greeting(&self, link: Arc<BridgeLink>, reader: std::io::Result<std::thread::JoinHandle<()>>) {
+        if let Err(e) = reader {
+            crate::log!("bridge pid {}: cannot start reply reader: {e}", link.pid);
+            link.close();
+            return;
+        }
+        link.wait_hello(Duration::from_millis(500));
+        if link.alive() {
+            self.admit(link);
+        }
     }
 
     fn admit(&self, link: Arc<BridgeLink>) {
-        let mut s = self.state.lock().unwrap();
-        s.standby.retain(|l| l.alive());
-        if s.active.as_ref().is_some_and(|a| !a.alive()) {
-            s.active = None;
-        }
-        if s.active.is_none() {
-            s.active = Some(link);
-            self.arrived.notify_all();
-        } else {
-            // Keep secondary profiles/browsers as standby instead of kicking the active link.
-            if s.standby.len() >= 4
-                && let Some(evicted) = s.standby.first().cloned()
-            {
-                s.standby.remove(0);
-                evicted.close();
-            }
-            s.standby.push(link);
-        }
-    }
-
-    fn on_disconnect(&self, pid: u32) {
-        let mut s = self.state.lock().unwrap();
-        s.standby.retain(|l| l.alive() && l.pid != pid);
-        let active_dead = s.active.as_ref().is_some_and(|a| !a.alive() || a.pid == pid);
-        if active_dead {
-            s.active = None;
-            while !s.standby.is_empty() {
-                let next = s.standby.remove(0);
-                if next.alive() {
-                    crate::log!("bridge pid {} promoted from standby", next.pid);
-                    s.active = Some(next);
-                    self.arrived.notify_all();
-                    break;
+        let mut state = self.state.lock().unwrap();
+        state.retain(|l| l.alive());
+        if !link.alive() { return; }
+        let replaced = state.iter().position(|l| {
+            l.browser_pid != 0 && l.browser_pid == link.browser_pid
+                && match (link.profile_key.get(), l.profile_key.get()) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => l.profile_dir.eq_ignore_ascii_case(&link.profile_dir),
+                }
+        });
+        // The parent command line describes the browser launch, not each extension instance.
+        // Once two keys collide, a disconnect cannot tell us which one owned that directory.
+        if let Some(key) = link.profile_key.get().filter(|_| link.browser_pid != 0) {
+            for other in state.iter().filter(|l| l.browser_pid == link.browser_pid) {
+                if let Some(other_key) = other.profile_key.get()
+                    && other_key != key && other.profile_dir.eq_ignore_ascii_case(&link.profile_dir)
+                {
+                    other.ambiguous_profile.store(true, Ordering::Release);
+                    link.ambiguous_profile.store(true, Ordering::Release);
                 }
             }
         }
+        if let Some(i) = replaced {
+            if state[i].profile().is_none() {
+                link.ambiguous_profile.store(true, Ordering::Release);
+            }
+            state[i] = link;
+        } else {
+            state.push(link);
+        }
+        self.arrived.notify_all();
     }
 
-    fn current(&self) -> Option<Arc<BridgeLink>> {
-        let mut s = self.state.lock().unwrap();
-        if let Some(a) = &s.active
-            && a.alive()
-        {
-            return Some(a.clone());
+    fn on_disconnect(&self, id: u32) {
+        self.state.lock().unwrap().retain(|l| l.link_id != id && l.alive());
+    }
+
+    fn links(&self) -> Vec<Arc<BridgeLink>> {
+        self.state.lock().unwrap().iter().filter(|l| l.alive()).cloned().collect()
+    }
+
+    fn by_id(&self, id: u32) -> Option<Arc<BridgeLink>> {
+        let link = self.state.lock().unwrap().iter().find(|l| l.link_id == id).cloned()?;
+        link.alive().then_some(link)
+    }
+
+    fn select(&self, query: &str) -> Option<Arc<BridgeLink>> {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() { return None; }
+        if let Some(id) = q.strip_prefix('p').and_then(|n| n.parse::<u32>().ok()) {
+            return self.by_id(id);
         }
-        s.active = None;
-        while !s.standby.is_empty() {
-            let next = s.standby.remove(0);
-            if next.alive() {
-                s.active = Some(next.clone());
-                return Some(next);
-            }
-        }
-        None
+        let mut matches = self.links().into_iter().filter(|l| {
+            l.profile().is_some_and(|(dir, name)| dir.to_lowercase().contains(&q) || name.to_lowercase().contains(&q))
+                || l.browser.lock().unwrap().to_lowercase().contains(&q)
+        });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     }
 
     fn wait_connected(&self, timeout: Duration) -> bool {
-        let deadline = Instant::now() + timeout;
-        let mut s = self.state.lock().unwrap();
-        loop {
-            if s.active.as_ref().is_some_and(|a| a.alive()) {
-                return true;
-            }
-            while !s.standby.is_empty() {
-                let next = s.standby.remove(0);
-                if next.alive() {
-                    s.active = Some(next);
-                    return true;
-                }
-            }
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return false;
-            }
-            s = self.arrived.wait_timeout(s, left).unwrap().0;
-        }
+        let state = self.state.lock().unwrap();
+        let (state, _) = self.arrived.wait_timeout_while(state, timeout, |links| !links.iter().any(|l| l.alive())).unwrap();
+        state.iter().any(|l| l.alive())
     }
 }
 
-static BRIDGE: Slot = Slot::new();
+static BRIDGE: BridgeRegistry = BridgeRegistry::new();
+
+pub fn links() -> Vec<Arc<BridgeLink>> {
+    BRIDGE.links()
+}
 
 pub fn current() -> Option<Arc<BridgeLink>> {
-    BRIDGE.current()
+    links().into_iter().next()
+}
+
+pub fn link_by_id(id: u32) -> Option<Arc<BridgeLink>> {
+    BRIDGE.by_id(id)
+}
+
+pub(super) fn is_registered(id: u32) -> bool {
+    BRIDGE.state.lock().unwrap().iter().any(|l| l.link_id == id && l.alive())
+}
+
+pub fn select_link(query: &str) -> Option<Arc<BridgeLink>> {
+    BRIDGE.select(query)
 }
 
 pub fn connected() -> bool {
@@ -369,12 +411,20 @@ pub fn supports_cdp() -> bool {
 }
 
 pub fn status() -> Value {
-    match current() {
+    let links = links();
+    let profiles = links.iter().map(|l| {
+        let (dir, name) = l.profile().unwrap_or_default();
+        json!({
+            "id": format!("p{}", l.link_id), "pid": l.pid, "browser_pid": l.browser_pid,
+            "profile_dir": dir, "profile_name": name, "cdp": l.supports_cdp(),
+        })
+    }).collect::<Vec<_>>();
+    match links.first() {
         Some(l) => {
             let ver = l.extension_version.lock().unwrap().clone();
             let outdated = !ver.is_empty() && ver != EXTENSION_VERSION;
             json!({
-                "connected": true,
+                "connected": true, "profiles": profiles,
                 "cdp": l.supports_cdp(),
                 "pid": l.pid,
                 "browser": l.browser.lock().unwrap().clone(),
@@ -383,7 +433,7 @@ pub fn status() -> Value {
                 "extension_outdated": outdated,
             })
         }
-        None => json!({"connected": false, "expected_extension_version": EXTENSION_VERSION}),
+        None => json!({"connected": false, "profiles": [], "expected_extension_version": EXTENSION_VERSION}),
     }
 }
 
@@ -434,6 +484,17 @@ fn listen(inst: &Instance) {
     }
 }
 
+#[cfg(any(windows, test))]
+fn profile_label(state: &Value, dir: &str) -> String {
+    let entry = &state["profile"]["info_cache"][dir];
+    let field = |key: &str| entry[key].as_str().filter(|s| !s.trim().is_empty());
+    let name = field("name").or_else(|| field("gaia_name")).unwrap_or(dir);
+    match field("user_name") {
+        Some(mail) if mail != name => format!("{name} ({mail})"),
+        _ => name.into(),
+    }
+}
+
 fn greet(p: Arc<Pipe>) {
     let pid = p.client_pid().unwrap_or(0);
     let me = std::env::current_exe().map(|m| m.to_string_lossy().into_owned()).unwrap_or_default();
@@ -444,14 +505,29 @@ fn greet(p: Arc<Pipe>) {
             return;
         }
     }
-    let link = Arc::new(BridgeLink::new(p, pid, String::new()));
+    let link = BridgeLink::new(p, pid, String::new());
+    #[cfg(windows)]
+    let mut link = link;
+    #[cfg(windows)]
+    if let Some((_, parent)) = crate::win::processes_with_parents().into_iter().find(|(child, _)| *child == pid) {
+        link.browser_pid = parent;
+        let exe = crate::win::process_path(parent);
+        let name = Path::new(&exe).file_name().unwrap_or_default().to_string_lossy().to_ascii_lowercase();
+        let cmd = crate::win::command_line(parent).unwrap_or_default();
+        link.profile_dir = super::chrome::switch(&cmd, "profile-directory").unwrap_or_else(|| "Default".into());
+        let root = super::chrome::switch(&cmd, "user-data-dir").map(PathBuf::from)
+            .or_else(|| super::chrome::default_dir(&name));
+        link.profile_name = root.filter(|p| p.is_absolute() && !p.to_string_lossy().starts_with(['\\', '/']))
+            .and_then(|p| std::fs::read(p.join("Local State")).ok())
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .map(|state| profile_label(&state, &link.profile_dir))
+            .unwrap_or_else(|| link.profile_dir.clone());
+    }
+    let link = Arc::new(link);
     crate::log!("browser bridge pid {pid} connected");
     let reader = link.clone();
-    let _ = std::thread::Builder::new().name("bridge-replies".into()).spawn(move || reader.read_replies());
-    link.wait_hello(Duration::from_millis(500));
-    if link.alive() {
-        BRIDGE.admit(link);
-    }
+    let started = std::thread::Builder::new().name("bridge-replies".into()).spawn(move || reader.read_replies());
+    BRIDGE.finish_greeting(link, started);
 }
 
 // ---------------- Native Messaging host process ----------------
@@ -594,7 +670,6 @@ impl BridgeDriver {
         BridgeDriver { link: None }
     }
 
-    #[cfg(test)]
     pub fn with_link(link: Arc<BridgeLink>) -> BridgeDriver {
         BridgeDriver { link: Some(link) }
     }
@@ -604,7 +679,7 @@ impl BridgeDriver {
             .as_ref()
             .filter(|l| l.alive())
             .cloned()
-            .or_else(current)
+            .or_else(|| if self.link.is_none() { current() } else { None })
             .ok_or_else(|| "the Chrome MV3 bridge is not connected; run `cua-mcp extension install` and load the extension in Chrome".into())
     }
 
@@ -694,23 +769,7 @@ impl Driver for BridgeDriver {
     fn snapshot(&self, handle: &str, all: bool) -> Result<RawSnapshot, String> {
         let v = self.call_agent(handle, "snap", json!([all]), T_CALL)?;
         let dpr = v["dpr"].as_f64().filter(|d| d.is_finite() && *d > 0.0).unwrap_or(1.0);
-        let mut elements = Vec::new();
-        for e in v["els"].as_array().cloned().unwrap_or_default() {
-            let a = e.as_array().cloned().unwrap_or_default();
-            if a.len() < 9 {
-                continue;
-            }
-            let num = |i: usize| a[i].as_f64().unwrap_or(0.0) * dpr;
-            elements.push(RawElement {
-                key: a[0].as_str().unwrap_or("").to_string(),
-                role: Role::from_code(a[1].as_str().unwrap_or("")),
-                name: a[2].as_str().unwrap_or("").to_string(),
-                value: a[3].as_str().map(str::to_string),
-                flags: Flags::from_names(a[4].as_array().map(|f| f.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default()),
-                rect: Rect { x: num(5), y: num(6), w: num(7), h: num(8) },
-                locator: None,
-            });
-        }
+        let elements = super::observe::snapshot_elements(&v, dpr);
         Ok(RawSnapshot {
             title: v["t"].as_str().unwrap_or("").to_string(),
             location: v["u"].as_str().unwrap_or("").to_string(),
@@ -885,11 +944,49 @@ impl Driver for BridgeDriver {
         }
     }
 
+    fn parse(&self, handle: &str, query: &str) -> Result<crate::engine::ParseView, String> {
+        let Value::Array(frames) = self.link()?.call("parse", json!({"h": handle, "query": query}), T_CALL)? else {
+            return Err("missing parse frames".into());
+        };
+        let mut frames = frames.into_iter();
+        let mut main = frames.next().ok_or("missing main frame")?;
+        let mut view = super::parse::decode(main["result"].take())?;
+        for mut child in frames {
+            if let Ok(other) = super::parse::decode(child["result"].take()) {
+                super::parse::merge(&mut view, other, &child["frameId"].to_string(), query);
+            }
+        }
+        Ok(view)
+    }
+
+    fn parse_scroll(&self, handle: &str, at: Option<&Pointer>, up: bool) -> Result<bool, String> {
+        let (frame, args) = match at {
+            Some(Pointer::Key(k)) => match super::parse_frame_key(k) {
+                Some((fid, key)) => (Some(fid), json!([key, null, null, up])),
+                None => (None, json!([k, null, null, up])),
+            },
+            Some(Pointer::Pixel(x, y)) => {
+                let v = self.call_agent(handle, "view", json!([]), T_CALL)?;
+                let dpr = v["dpr"].as_f64().filter(|n| *n > 0.0).unwrap_or(1.0);
+                (None, json!([null, x / dpr, y / dpr, up]))
+            }
+            None => (None, json!([null, null, null, up])),
+        };
+        let v = self.link()?.call("call", json!({"h": handle, "fn": "parseScroll", "args": args, "frame": frame}), T_CALL)?;
+        v.as_bool().ok_or_else(|| "missing scroll result".into())
+    }
+
+    fn styles(&self, handle: &str, find: Option<&str>) -> Result<Option<String>, String> {
+        let v = self.call_agent(handle, "styles", json!([find]), T_CALL)?;
+        Ok(v.as_str().map(str::to_owned))
+    }
+
     fn wait(&self, handle: &str, cond: &DCond, timeout: Duration) -> Result<bool, String> {
         let c = Self::cond_json(cond);
         let deadline = Instant::now() + timeout;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            if crate::workers::is_cancelled() { return Err("request cancelled".into()); }
+            let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(250));
             let r = if left.is_zero() {
                 self.call_agent(handle, "check", json!([c]), T_CALL)
             } else {
@@ -950,7 +1047,7 @@ impl Driver for BridgeDriver {
         Ok(out)
     }
 
-    fn net_body(&self, _handle: &str, _n: u64) -> Result<(String, String), String> {
+    fn net_body(&self, _handle: &str, _n: u64) -> Result<(crate::web::cdp::NetEntry, String), String> {
         Err("response bodies of past requests are not exposed by MV3 without chrome.debugger; use `net action=fetch` to fetch the URL with the tab's cookies".into())
     }
 
@@ -1141,6 +1238,168 @@ mod tests {
         let bogus = (MAX_NATIVE_FRAME as u32 + 1).to_le_bytes();
         let mut bad = std::io::Cursor::new(bogus.as_slice());
         assert!(read_native_frame(&mut bad).is_err());
+    }
+
+    #[test]
+    fn native_message_truncation_is_distinct_from_clean_eof() {
+        let mut wire = Vec::new();
+        write_native_frame(&mut wire, "привет".as_bytes()).unwrap();
+        assert_eq!(read_native_frame(&mut &wire[..0]).unwrap(), None);
+        for end in 1..wire.len() {
+            let err = read_native_frame(&mut &wire[..end]).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof, "cut at {end}");
+        }
+        let mut fragmented = (&wire[..1]).chain(&wire[1..]);
+        assert_eq!(read_native_frame(&mut fragmented).unwrap().unwrap(), "привет".as_bytes());
+    }
+
+    #[test]
+    fn bridge_registry_rejects_a_link_without_a_reply_reader() {
+        let registry = BridgeRegistry::new();
+        let sec = UserOnly::new().unwrap();
+        let name = format!(r"\\.\pipe\cua-reader-start-test-{}", std::process::id());
+        let link = Arc::new(BridgeLink::new(Arc::new(Pipe::server(&name, &sec, true).unwrap()), 1, "Chrome".into()));
+        registry.finish_greeting(link.clone(), Err(std::io::Error::other("thread unavailable")));
+        assert!(!link.alive());
+        assert!(registry.state.lock().unwrap().is_empty());
+        assert!(!registry.wait_connected(Duration::ZERO));
+    }
+
+    #[test]
+    fn busy_profile_does_not_block_selection_by_another_profiles_id() {
+        let registry = Arc::new(BridgeRegistry::new());
+        let sec = UserOnly::new().unwrap();
+        let make = |id| {
+            let name = format!(r"\\.\pipe\cua-select-profile-{}-{id}", std::process::id());
+            let mut l = BridgeLink::new(Arc::new(Pipe::server(&name, &sec, true).unwrap()), id, "Chrome".into());
+            l.link_id = id;
+            Arc::new(l)
+        };
+        let busy = make(1);
+        let other = make(2);
+        registry.admit(busy.clone());
+        registry.admit(other.clone());
+        let held = busy.pending.lock().unwrap();
+        let (tx, rx) = mpsc::channel();
+        let lookup = registry.clone();
+        let worker = std::thread::spawn(move || {
+            tx.send(lookup.select("p2").map(|l| l.link_id)).unwrap();
+        });
+        let result = rx.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        worker.join().unwrap();
+        assert_eq!(result, Ok(Some(2)));
+        other.mark_disconnected();
+        assert!(registry.select("p2").is_none());
+        assert!(registry.select("p3").is_none());
+    }
+
+    #[test]
+    fn bridge_registry_liveness_does_not_wait_for_pending_calls() {
+        let registry = Arc::new(BridgeRegistry::new());
+        let sec = UserOnly::new().unwrap();
+        let name = format!(r"\\.\pipe\cua-liveness-test-{}", std::process::id());
+        let link = Arc::new(BridgeLink::new(Arc::new(Pipe::server(&name, &sec, true).unwrap()), 1, "Chrome".into()));
+        registry.admit(link.clone());
+        let events = link.attach_cdp().unwrap();
+        let (reply, result) = mpsc::channel();
+        let mut held = link.pending.lock().unwrap();
+        held.calls.insert(1, reply);
+        let (tx, rx) = mpsc::channel();
+        let lookup = registry.clone();
+        let worker = std::thread::spawn(move || {
+            tx.send((lookup.links().len(), lookup.wait_connected(Duration::ZERO))).unwrap();
+        });
+        let listed = rx.recv_timeout(Duration::from_secs(2));
+        drop(held);
+        worker.join().unwrap();
+        assert_eq!(listed, Ok((1, true)));
+
+        link.mark_disconnected();
+        assert!(registry.links().is_empty());
+        assert!(!registry.wait_connected(Duration::ZERO));
+        assert!(result.try_recv().unwrap().is_err());
+        assert_eq!(events.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert!(link.attach_cdp().is_err());
+        assert!(link.call("ping", Value::Null, Duration::ZERO).is_err());
+        assert!(link.pending.lock().unwrap().calls.is_empty());
+    }
+
+    #[test]
+    fn shared_browser_profile_keys_invalidate_the_common_launch_hint() {
+        let registry = BridgeRegistry::new();
+        let sec = UserOnly::new().unwrap();
+        let make = |id, key: &str| {
+            let name = format!(r"\\.\pipe\cua-shared-profile-{}-{id}", std::process::id());
+            let mut l = BridgeLink::new(Arc::new(Pipe::server(&name, &sec, true).unwrap()), id, "Chrome".into());
+            l.link_id = id;
+            l.browser_pid = 200;
+            l.profile_name = "Home".into();
+            l.profile_key.set(key.into()).unwrap();
+            Arc::new(l)
+        };
+        registry.admit(make(1, "a"));
+        assert_eq!(registry.select("Home").unwrap().link_id, 1);
+        registry.admit(make(2, "b"));
+        assert_eq!(registry.links().len(), 2);
+        for id in ["p1", "p2"] {
+            let link = registry.select(id).unwrap();
+            assert!(link.profile().is_none());
+            let info = TargetInfo { kind: Kind::User, handle: "42".into(), title: "Test".into(), app: String::new() };
+            assert_eq!(super::super::scoped(info, &link, true).title, format!("[{id}] Test"));
+        }
+        registry.on_disconnect(1);
+        registry.admit(make(3, "b"));
+        registry.on_disconnect(2);
+        assert!(registry.select("Default").is_none());
+        assert!(registry.select("Home").is_none());
+        assert!(registry.select("p3").unwrap().profile().is_none());
+        assert_eq!(registry.links().len(), 1);
+    }
+
+    #[test]
+    fn simultaneous_profiles_are_independent_and_reloads_retire_old_handles() {
+        let registry = BridgeRegistry::new();
+        let sec = UserOnly::new().unwrap();
+        let make = |id, dir: &str, profile: &str| {
+            let name = format!(r"\\.\pipe\cua-profile-test-{}-{id}", std::process::id());
+            let mut l = BridgeLink::new(Arc::new(Pipe::server(&name, &sec, true).unwrap()), id, "Chrome".into());
+            l.link_id = id;
+            l.browser_pid = 200;
+            l.profile_dir = dir.into();
+            l.profile_name = profile.into();
+            Arc::new(l)
+        };
+        let state = json!({"profile":{"info_cache":{"Profile 2":{"name":"Work","user_name":"joe@example.org"}}}});
+        let work = profile_label(&state, "Profile 2");
+        assert_eq!(work, "Work (joe@example.org)");
+        assert_eq!(profile_label(&Value::Null, "Default"), "Default");
+        let a = make(1, "Default", "Home");
+        let b = make(2, "Profile 2", &work);
+        registry.admit(a.clone());
+        registry.admit(b.clone());
+        assert!(registry.wait_connected(Duration::ZERO));
+        assert_eq!(registry.links().len(), 2);
+        for q in ["p2", "PROFILE 2", "JOE@", "Work"] {
+            assert_eq!(registry.select(q).unwrap().link_id, 2);
+        }
+        assert!(registry.select("chrome").is_none());
+        for (link, number, expected) in [(a, "101", "b1:101"), (b, "202", "b2:202")] {
+            let info = TargetInfo { kind: Kind::User, handle: number.into(), title: "Test".into(), app: "https://site.test/a".into() };
+            let tab = super::super::scoped(info, &link, true);
+            assert_eq!(tab.handle, expected);
+            assert_eq!(super::super::bridge_profile(expected), Some(link.link_id));
+            assert_eq!(super::super::tab_handle(expected), number);
+            assert_eq!(super::super::tab_handle(number), number);
+            assert_eq!(crate::net::host_of(&tab.app).as_deref(), Some("site.test"));
+            assert!(tab.title.contains(&link.profile_dir));
+        }
+        registry.on_disconnect(1);
+        assert_eq!(registry.links()[0].link_id, 2);
+        registry.admit(make(3, "Profile 2", "Work"));
+        registry.on_disconnect(2);
+        assert_eq!(registry.links().len(), 1);
+        assert_eq!(registry.links()[0].link_id, 3);
     }
 
     #[test]

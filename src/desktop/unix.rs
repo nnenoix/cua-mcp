@@ -197,8 +197,8 @@ impl X11State {
     }
 
     fn motion(&self, rx: i16, ry: i16) -> Result<(), String> {
-        let cx = rx.clamp(0, self.screen_w.saturating_sub(1) as i16);
-        let cy = ry.clamp(0, self.screen_h.saturating_sub(1) as i16);
+        let cx = motion_axis(rx, self.screen_w);
+        let cy = motion_axis(ry, self.screen_h);
         self.conn
             .xtest_fake_input(MOTION_NOTIFY, 0, 0, self.root, cx, cy, 0)
             .map_err(|e| format!("xtest motion: {e}"))?;
@@ -244,15 +244,7 @@ impl X11State {
     }
 
     fn with_mods(&self, m: Mods, f: impl FnOnce(&Self) -> Result<(), String>) -> Result<(), String> {
-        let kcs = self.mod_keycodes(m);
-        for &kc in &kcs {
-            self.key_ev(true, kc)?;
-        }
-        let res = f(self);
-        for &kc in kcs.iter().rev() {
-            let _ = self.key_ev(false, kc);
-        }
-        res
+        with_pressed(&self.mod_keycodes(m), false, |down, kc| self.key_ev(down, kc), || f(self))
     }
 
     fn type_keysym(&self, sym: u32, extra_mods: Mods, press_only: Option<bool>) -> Result<(), String> {
@@ -262,18 +254,13 @@ impl X11State {
                 m.shift = true;
             }
             return match press_only {
-                Some(true) => {
-                    for mod_kc in self.mod_keycodes(m) {
-                        self.key_ev(true, mod_kc)?;
-                    }
-                    self.key_ev(true, kc)
-                }
+                Some(true) => with_pressed(&self.mod_keycodes(m), true, |down, code| self.key_ev(down, code), || self.key_ev(true, kc)),
                 Some(false) => {
-                    let _ = self.key_ev(false, kc);
+                    let mut result = self.key_ev(false, kc);
                     for mod_kc in self.mod_keycodes(m).into_iter().rev() {
-                        let _ = self.key_ev(false, mod_kc);
+                        result = result.and(self.key_ev(false, mod_kc));
                     }
-                    Ok(())
+                    result
                 }
                 None => self.with_mods(m, |s| {
                     s.key_ev(true, kc)?;
@@ -463,6 +450,37 @@ impl Drop for DesktopDriver {
     fn drop(&mut self) {
         self.shutdown();
     }
+}
+
+// Unwind successful XTest presses in reverse order, even after a later press or motion fails.
+fn with_pressed(
+    codes: &[u8],
+    keep_down: bool,
+    mut emit: impl FnMut(bool, u8) -> Result<(), String>,
+    action: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let mut pressed = 0;
+    let mut result = codes.iter().try_for_each(|&code| {
+        emit(true, code)?;
+        pressed += 1;
+        Ok(())
+    }).and_then(|()| action());
+    if !keep_down || result.is_err() {
+        for &code in codes[..pressed].iter().rev() {
+            result = result.and(emit(false, code));
+        }
+    }
+    result
+}
+
+fn motion_axis(point: i16, size: u16) -> i16 {
+    // X11 dimensions are unsigned but XTest coordinates are signed.
+    point.clamp(0, i16::try_from(size.saturating_sub(1)).unwrap_or(i16::MAX))
+}
+
+fn drag_coord(from: i16, to: i16, t: f64) -> i16 {
+    let start = f64::from(from);
+    (start + ((f64::from(to) - start) * t).round()) as i16
 }
 
 fn x11_button(b: Button) -> u8 {
@@ -818,14 +836,14 @@ impl Driver for DesktopDriver {
                 let (x1, y1) = Self::resolve_point(&x11, w, from)?;
                 let (x2, y2) = Self::resolve_point(&x11, w, to)?;
                 let b = x11_button(*button);
-                x11.with_mods(*mods, |s| {
-                    s.motion(x1, y1)?;
-                    s.button_ev(true, b)?;
-                    let dist = ((x2 - x1) as f64).hypot((y2 - y1) as f64).max(1.0);
+                let motion = || {
+                    let dx = f64::from(x2) - f64::from(x1);
+                    let dy = f64::from(y2) - f64::from(y1);
+                    let dist = dx.hypot(dy).max(1.0);
                     if *human && dist >= 24.0 {
                         let total_ms = duration_ms.unwrap_or_else(|| (dist * 1.4).clamp(240.0, 520.0).round() as u64);
-                        let ux = (x2 - x1) as f64 / dist;
-                        let uy = (y2 - y1) as f64 / dist;
+                        let ux = dx / dist;
+                        let uy = dy / dist;
                         let over = (dist * 0.09).clamp(8.0, 26.0);
                         let ox = (x2 as f64 + ux * over).round() as i16;
                         let oy = (y2 as f64 + uy * over).round() as i16;
@@ -835,34 +853,38 @@ impl Driver for DesktopDriver {
                             let u = i as f64 / fwd as f64;
                             let k = u * u * u * (10.0 + u * (-15.0 + 6.0 * u));
                             let drift = (std::f64::consts::PI * u).sin() * 1.8;
-                            let ix = (x1 as f64 + (ox - x1) as f64 * k - uy * drift).round() as i16;
-                            let iy = (y1 as f64 + (oy - y1) as f64 * k + ux * drift).round() as i16;
+                            let ix = (x1 as f64 + (f64::from(ox) - f64::from(x1)) * k - uy * drift).round() as i16;
+                            let iy = (y1 as f64 + (f64::from(oy) - f64::from(y1)) * k + ux * drift).round() as i16;
                             std::thread::sleep(Duration::from_millis(fp));
-                            s.motion(ix, iy)?;
+                            x11.motion(ix, iy)?;
                         }
                         for i in 1..=5 {
                             let u = i as f64 / 5.0;
                             let k = u * u * (3.0 - 2.0 * u);
-                            let ix = (ox as f64 + (x2 - ox) as f64 * k).round() as i16;
-                            let iy = (oy as f64 + (y2 - oy) as f64 * k).round() as i16;
+                            let ix = (ox as f64 + (f64::from(x2) - f64::from(ox)) * k).round() as i16;
+                            let iy = (oy as f64 + (f64::from(y2) - f64::from(oy)) * k).round() as i16;
                             std::thread::sleep(Duration::from_millis(12));
-                            s.motion(ix, iy)?;
+                            x11.motion(ix, iy)?;
                         }
                         std::thread::sleep(Duration::from_millis(50));
-                        return s.button_ev(false, b);
+                        return Ok(());
                     }
                     let steps = duration_ms.map(|ms| (ms / 12).clamp(10, 100) as i32).unwrap_or(10);
                     let pause = duration_ms.map(|ms| (ms / steps as u64).max(4)).unwrap_or(6);
                     for i in 1..=steps {
                         let u = i as f64 / steps as f64;
                         let k = u * u * (3.0 - 2.0 * u);
-                        let ix = x1 + ((x2 - x1) as f64 * k).round() as i16;
-                        let iy = y1 + ((y2 - y1) as f64 * k).round() as i16;
+                        let ix = drag_coord(x1, x2, k);
+                        let iy = drag_coord(y1, y2, k);
                         std::thread::sleep(Duration::from_millis(pause));
-                        s.motion(ix, iy)?;
+                        x11.motion(ix, iy)?;
                     }
                     std::thread::sleep(Duration::from_millis(6));
-                    s.button_ev(false, b)
+                    Ok(())
+                };
+                x11.with_mods(*mods, |s| {
+                    s.motion(x1, y1)?;
+                    with_pressed(&[b], false, |down, btn| s.button_ev(down, btn), motion)
                 })
             }
             DAction::Wheel { at, dx, dy, mods } => {
@@ -1005,5 +1027,59 @@ impl Driver for DesktopDriver {
 
     fn shutdown(&self) {
         DesktopDriver::shutdown(self);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x11_partial_modifier_press_unwinds_only_accepted_keys() {
+        let mut events = Vec::new();
+        let result = with_pressed(&[1, 2, 3], true, |down, code| {
+            events.push((down, code));
+            match (down, code) {
+                (true, 3) => Err("press".into()),
+                (false, 2) => Err("release".into()),
+                _ => Ok(()),
+            }
+        }, || panic!("incomplete chord"));
+        assert_eq!(result, Err("press".into()));
+        assert_eq!(events, [(true, 1), (true, 2), (true, 3), (false, 2), (false, 1)]);
+        events.clear();
+        with_pressed(&[1], true, |down, code| { events.push((down, code)); Ok(()) }, || Ok(())).unwrap();
+        assert_eq!(events, [(true, 1)]);
+    }
+
+    #[test]
+    fn x11_drag_motion_error_still_releases_the_button() {
+        let mut events = Vec::new();
+        let result = with_pressed(&[3], false, |down, code| {
+            events.push((down, code));
+            Ok(())
+        }, || Err("motion".into()));
+        assert_eq!(result, Err("motion".into()));
+        assert_eq!(events, [(true, 3), (false, 3)]);
+    }
+
+    #[test]
+    fn x11_drag_spans_the_signed_coordinate_range() {
+        for (start, end) in [(i16::MIN, i16::MAX), (i16::MAX, i16::MIN)] {
+            assert_eq!(drag_coord(start, end, 0.0), start);
+            assert_eq!(drag_coord(start, end, 1.0), end);
+        }
+        assert_eq!(drag_coord(i16::MIN, i16::MAX, 0.5), 0);
+        assert_eq!(drag_coord(i16::MAX, i16::MIN, 0.5), -1);
+        assert_eq!(drag_coord(-2, -1, 0.5), -1);
+    }
+
+    #[test]
+    fn x11_motion_handles_screens_wider_than_signed_coordinates() {
+        assert_eq!(motion_axis(-80, 1920), 0);
+        assert_eq!(motion_axis(1920, 1920), 1919);
+        assert_eq!(motion_axis(30, 0), 0);
+        assert_eq!(motion_axis(42, 32769), 42);
+        assert_eq!(motion_axis(i16::MAX, u16::MAX), i16::MAX);
     }
 }

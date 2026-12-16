@@ -395,7 +395,6 @@ struct WatchdogEntry {
     id: u64,
     deadline: Instant,
     pipe: Arc<Pipe>,
-    fired: Arc<AtomicBool>,
 }
 
 struct Watchdog {
@@ -409,7 +408,7 @@ static WATCHDOG: Watchdog = Watchdog {
     wake: Condvar::new(),
     next_id: AtomicU64::new(1),
 };
-static WATCHDOG_THREAD: std::sync::Once = std::sync::Once::new();
+static WATCHDOG_STARTED: AtomicBool = AtomicBool::new(false);
 
 fn watchdog_loop() {
     let mut g = WATCHDOG.entries.lock().unwrap();
@@ -427,7 +426,6 @@ fn watchdog_loop() {
         if !expired.is_empty() {
             drop(g);
             for e in expired {
-                e.fired.store(true, Ordering::Release);
                 e.pipe.close_now();
             }
             g = WATCHDOG.entries.lock().unwrap();
@@ -443,41 +441,45 @@ fn watchdog_loop() {
 }
 
 struct PipeDeadline {
-    id: u64,
-    fired: Arc<AtomicBool>,
+    id: Option<u64>,
 }
 
 impl PipeDeadline {
-    fn arm(pipe: &Arc<Pipe>, timeout: Duration) -> Self {
-        WATCHDOG_THREAD.call_once(|| {
-            let _ = std::thread::Builder::new().name("vfocus-watchdog".into()).spawn(watchdog_loop);
-        });
-        let id = WATCHDOG.next_id.fetch_add(1, Ordering::Relaxed);
-        let fired = Arc::new(AtomicBool::new(false));
-        {
-            let mut g = WATCHDOG.entries.lock().unwrap();
-            g.push(WatchdogEntry {
-                id,
-                deadline: Instant::now() + timeout,
-                pipe: pipe.clone(),
-                fired: fired.clone(),
-            });
-        }
-        WATCHDOG.wake.notify_one();
-        Self { id, fired }
+    fn arm(pipe: &Arc<Pipe>, timeout: Duration) -> Result<Self, String> {
+        Self::arm_with(pipe, timeout, &WATCHDOG_STARTED, || {
+            std::thread::Builder::new().name("vfocus-watchdog".into()).spawn(watchdog_loop).map(drop)
+        })
     }
 
-    fn expired(&self) -> bool {
-        self.fired.load(Ordering::Acquire)
+    fn arm_with(pipe: &Arc<Pipe>, timeout: Duration, started: &AtomicBool, spawn: impl FnOnce() -> std::io::Result<()>) -> Result<Self, String> {
+        let deadline = Instant::now().checked_add(timeout).ok_or("vfocus timeout out of range")?;
+        let id = WATCHDOG.next_id.fetch_add(1, Ordering::Relaxed);
+        {
+            // Serialize startup with registration. A failed spawn leaves the next call free to retry.
+            let mut g = WATCHDOG.entries.lock().unwrap();
+            if !started.load(Ordering::Relaxed) {
+                spawn().map_err(|e| format!("vfocus watchdog: {e}"))?;
+                started.store(true, Ordering::Relaxed);
+            }
+            g.push(WatchdogEntry { id, deadline, pipe: pipe.clone() });
+        }
+        WATCHDOG.wake.notify_one();
+        Ok(Self { id: Some(id) })
+    }
+
+    // Once the watchdog claims an entry it will close the pipe, even if a reply just arrived.
+    fn disarm(&mut self) -> bool {
+        let Some(id) = self.id.take() else { return false };
+        let mut g = WATCHDOG.entries.lock().unwrap();
+        let Some(pos) = g.iter().position(|e| e.id == id) else { return false };
+        g.swap_remove(pos);
+        true
     }
 }
 
 impl Drop for PipeDeadline {
     fn drop(&mut self) {
-        let mut g = WATCHDOG.entries.lock().unwrap();
-        if let Some(pos) = g.iter().position(|e| e.id == self.id) {
-            g.swap_remove(pos);
-        }
+        self.disarm();
     }
 }
 
@@ -486,29 +488,16 @@ const CTRL_TIMEOUT: Duration = Duration::from_secs(3);
 
 fn exchange_line(pipe: &Arc<Pipe>, payload: &Value, timeout: Duration) -> Result<Value, String> {
     let line = format!("{payload}\n");
-    let guard = PipeDeadline::arm(pipe, timeout);
-    if let Err(e) = pipe.write_all(line.as_bytes()) {
-        if guard.expired() {
-            return Err(format!("vfocus timed out after {} ms", timeout.as_millis()));
-        }
-        return Err(format!("vfocus write: {e}"));
-    }
-    let mut reader = BufReader::new(&**pipe);
+    let mut guard = PipeDeadline::arm(pipe, timeout)?;
     let mut resp = String::new();
-    match reader.read_line(&mut resp) {
-        Ok(0) => {
-            if guard.expired() {
-                return Err(format!("vfocus timed out after {} ms", timeout.as_millis()));
-            }
-            return Err("vfocus pipe closed".into());
-        }
-        Ok(_) => {}
-        Err(e) => {
-            if guard.expired() {
-                return Err(format!("vfocus timed out after {} ms", timeout.as_millis()));
-            }
-            return Err(format!("vfocus read: {e}"));
-        }
+    let result = pipe.write_all(line.as_bytes()).map_err(|e| format!("vfocus write: {e}")).and_then(|_| {
+        BufReader::new(&**pipe).read_line(&mut resp).map_err(|e| format!("vfocus read: {e}"))
+    });
+    if !guard.disarm() {
+        return Err(format!("vfocus timed out after {} ms", timeout.as_millis()));
+    }
+    if result? == 0 {
+        return Err("vfocus pipe closed".into());
     }
     serde_json::from_str(resp.trim()).map_err(|e| format!("vfocus response: {e}"))
 }
@@ -745,6 +734,40 @@ mod tests {
         for non_blocking in ["explorer.exe", "svchost.exe", "steam.exe", "notepad.exe"] {
             assert!(!is_blocking_game_or_anticheat(non_blocking, &games), "{non_blocking} must not block unrelated targets");
         }
+    }
+
+    #[test]
+    fn vfocus_watchdog_start_failure_does_not_arm_or_prevent_retry() {
+        let name = format!(r"\\.\pipe\cua-vfocus-start-test-{}", std::process::id());
+        let sec = security::UserOnly::new().unwrap();
+        let server = Arc::new(Pipe::server(&name, &sec, false).unwrap());
+        let started = AtomicBool::new(false);
+        let failure = PipeDeadline::arm_with(&server, CMD_TIMEOUT, &started, || Err(std::io::Error::other("no thread")));
+        assert!(failure.err().unwrap().contains("no thread"));
+        assert!(!started.load(Ordering::Relaxed));
+        assert_eq!(Arc::strong_count(&server), 1);
+        assert!(PipeDeadline::arm(&server, Duration::MAX).is_err());
+        let mut retry = PipeDeadline::arm_with(&server, CMD_TIMEOUT, &started, || Ok(())).unwrap();
+        assert!(started.load(Ordering::Relaxed));
+        assert!(retry.disarm());
+    }
+
+    #[test]
+    fn vfocus_reply_cannot_reuse_a_pipe_claimed_by_the_watchdog() {
+        let name = format!(r"\\.\pipe\cua-vfocus-claim-test-{}", std::process::id());
+        let sec = security::UserOnly::new().unwrap();
+        let server = Arc::new(Pipe::server(&name, &sec, false).unwrap());
+        let mut completed = PipeDeadline::arm(&server, CMD_TIMEOUT).unwrap();
+        assert!(completed.disarm());
+        let mut late = PipeDeadline::arm(&server, CMD_TIMEOUT).unwrap();
+        // Pause between the watchdog removing just this entry and closing its pipe.
+        let claimed = {
+            let mut entries = WATCHDOG.entries.lock().unwrap();
+            let pos = entries.iter().position(|e| Some(e.id) == late.id).unwrap();
+            entries.swap_remove(pos)
+        };
+        assert!(!late.disarm());
+        claimed.pipe.close_now();
     }
 
     #[test]

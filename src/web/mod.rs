@@ -2,14 +2,17 @@
 
 pub mod app_cdp;
 pub mod bridge;
+pub(crate) mod bodies;
 mod captcha;
 pub mod cdp;
 #[cfg_attr(unix, path = "chrome_unix.rs")]
 pub mod chrome;
 mod input;
+mod page;
 pub mod keys;
 mod nav;
 mod observe;
+mod parse;
 mod upload;
 
 use std::collections::{HashMap, HashSet};
@@ -17,12 +20,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use base64::Engine as _;
 use serde_json::{Value, json};
 
 use self::cdp::{Cdp, PageState};
 use self::chrome::Chrome;
 use self::nav::validate_nav_url;
+pub(crate) use self::nav::local_file;
 pub(crate) use self::upload::parse_upload_paths;
 use crate::config::{ChromeMode, Config};
 use crate::engine::{DAction, DCond, Driver, Frame, Kind, Pointer, SessionSnapshot, TargetInfo};
@@ -68,7 +71,7 @@ impl View {
 enum WebMode {
     Agent,
     LiveCdp,
-    LiveBridge,
+    LiveBridge(u32),
     AppCdp { port: u16, ws_path: String },
 }
 
@@ -92,6 +95,11 @@ pub struct WebDriver {
     archived: Mutex<HashMap<String, cdp::ArchivedPage>>,
     /// Per-target concise feedback from the last `perform` call (e.g. scroll position telemetry).
     action_notes: Mutex<HashMap<String, String>>,
+}
+
+fn eval_value(mut reply: Value) -> Value {
+    // Move even large snapshots out of Runtime.evaluate, retaining null for JS undefined.
+    reply.get_mut("result").and_then(|r| r.get_mut("value")).map(Value::take).unwrap_or(Value::Null)
 }
 
 fn js_str(s: &str) -> String {
@@ -140,16 +148,19 @@ pub fn key_ref(key: &str) -> String {
     format!("{{{{key:{key}}}}}")
 }
 
-/// Detect common CAPTCHA widget/iframe markers (reCAPTCHA, hCaptcha, Cloudflare Turnstile,
-/// Yandex SmartCaptcha, Arkose/FunCaptcha, GeeTest, DataDome, AWS WAF, FriendlyCaptcha,
-/// generic human-verification checkboxes in English and Russian).
-fn origin_of(url: &str) -> Option<String> {
+/// Compare browser-reported origins without userinfo or explicit default ports.
+pub(crate) fn origin_of(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
-    let host_port = rest.split(['/', '?', '#']).next()?;
-    if host_port.is_empty() {
-        return None;
-    }
-    Some(format!("{}://{}", scheme.to_ascii_lowercase(), host_port.to_ascii_lowercase()))
+    let scheme = scheme.to_ascii_lowercase();
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    let host_port = authority.rsplit('@').next()?;
+    let host_port = match scheme.as_str() {
+        "http" => host_port.strip_suffix(":80"),
+        "https" => host_port.strip_suffix(":443"),
+        _ => None,
+    }.unwrap_or(host_port);
+    if host_port.is_empty() { return None; }
+    Some(format!("{scheme}://{}", host_port.to_ascii_lowercase()))
 }
 
 impl WebDriver {
@@ -172,7 +183,7 @@ impl WebDriver {
             archived: Mutex::new(HashMap::new()),
             action_notes: Mutex::new(HashMap::new()),
         });
-        if matches!(mode, WebMode::LiveBridge) && cfg.bridge_detach_secs > 0 {
+        if matches!(mode, WebMode::LiveBridge(_)) && cfg.bridge_detach_secs > 0 {
             let weak = Arc::downgrade(&d);
             let ttl = Duration::from_secs(cfg.bridge_detach_secs);
             let _ = std::thread::Builder::new().name("bridge-reaper".into()).spawn(move || {
@@ -187,6 +198,31 @@ impl WebDriver {
             });
         }
         d
+    }
+
+    fn release_target(&self, handle: &str, closed_on: Option<&Cdp>) {
+        self.opened.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
+        let tlock = self.target_lock(handle);
+        let _tg = tlock.lock().unwrap_or_else(|e| e.into_inner());
+        self.archived.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
+        self.last_use.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
+        self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
+        let sid = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
+        if let (Some(sid), Some(cdp)) = (&sid, closed_on) {
+            // A successful close need not be followed by a separate detach event.
+            cdp.forget_session(sid);
+        } else if let Some(sid) = sid {
+            let cdp = self.browser.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.cdp.clone());
+            if let Some(cdp) = cdp.filter(|c| c.page(&sid).is_some()) {
+                let _ = cdp.call(None, "Target.detachFromTarget", json!({"sessionId": sid}), T_CALL);
+                cdp.forget_session(&sid);
+            }
+        }
+        // Only the map and this call may hold the lock. A waiting attach must keep the same mutex.
+        let mut locks = self.target_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if Arc::strong_count(&tlock) == 2 {
+            locks.remove(handle);
+        }
     }
 
     fn target_lock(&self, tid: &str) -> Arc<Mutex<()>> {
@@ -288,38 +324,9 @@ impl WebDriver {
     /// install`, tunneling full CDP via `chrome.debugger` with 0 Allow dialogs and 0 open TCP ports)
     /// whenever connected, falling back to Chrome's built-in `DevToolsActivePort` CDP.
     pub fn user_or_bridge(cfg: Config) -> Result<Arc<dyn Driver>, String> {
-        let allow_bridge = cfg.user_chrome_dir.is_none();
-        let bridge_installed = allow_bridge && crate::config::data_dir_path().join("native-host.json").exists();
-        if allow_bridge && bridge::connected() {
-            let initial_bridge = if bridge::supports_cdp() { WebDriver::user_bridge(cfg.clone()).ok() } else { None };
-            return Ok(Arc::new(UserBrowserDriver::new(cfg, initial_bridge, None)));
-        }
-        if chrome::user_endpoint(&cfg).is_ok() {
-            match WebDriver::user(cfg.clone()) {
-                Ok(d) => return Ok(Arc::new(UserBrowserDriver::new(cfg, None, Some(d)))),
-                Err(_) if allow_bridge && bridge::connected() => {
-                    let initial_bridge = if bridge::supports_cdp() { WebDriver::user_bridge(cfg.clone()).ok() } else { None };
-                    return Ok(Arc::new(UserBrowserDriver::new(cfg, initial_bridge, None)));
-                }
-                Err(e) => {
-                    if bridge_installed && crate::workers::without_slot(|| bridge::wait_connected(Duration::from_millis(2500))) {
-                        let initial_bridge = if bridge::supports_cdp() { WebDriver::user_bridge(cfg.clone()).ok() } else { None };
-                        return Ok(Arc::new(UserBrowserDriver::new(cfg, initial_bridge, None)));
-                    }
-                    return Err(format!(
-                        "{e}. For zero Allow dialogs forever, install the MV3 bridge: `cua-mcp extension install`"
-                    ));
-                }
-            }
-        }
-        if bridge_installed && crate::workers::without_slot(|| bridge::wait_connected(Duration::from_millis(2500))) {
-            let initial_bridge = if bridge::supports_cdp() { WebDriver::user_bridge(cfg.clone()).ok() } else { None };
-            return Ok(Arc::new(UserBrowserDriver::new(cfg, initial_bridge, None)));
-        }
-        Err(format!(
-            "your browser is not connected: run `cua-mcp extension install` and load %LOCALAPPDATA%\\cua-mcp\\extension in chrome://extensions (0 Allow dialogs forever), or {}",
-            chrome::USER_HOWTO
-        ))
+        let user = Arc::new(UserBrowserDriver::new(cfg));
+        user.prepare_user()?;
+        Ok(user)
     }
 
     /// Connect to the browser the user runs through its own remote debugging switch
@@ -332,7 +339,8 @@ impl WebDriver {
 
     /// Connect to the user's browser by tunneling full CDP through the connected MV3 extension.
     pub fn user_bridge(cfg: Config) -> Result<Arc<WebDriver>, String> {
-        let d = WebDriver::with(cfg, WebMode::LiveBridge);
+        let link = bridge::current().ok_or("MV3 bridge disconnected")?;
+        let d = WebDriver::with(cfg, WebMode::LiveBridge(link.link_id));
         d.cdp()?;
         Ok(d)
     }
@@ -347,7 +355,7 @@ impl WebDriver {
     fn kind(&self) -> Kind {
         match self.mode {
             WebMode::Agent => Kind::Tab,
-            WebMode::LiveCdp | WebMode::LiveBridge => Kind::User,
+            WebMode::LiveCdp | WebMode::LiveBridge(_) => Kind::User,
             WebMode::AppCdp { .. } => Kind::AppCdp,
         }
     }
@@ -400,8 +408,8 @@ impl WebDriver {
         *g = None;
         self.sessions.lock().unwrap().clear();
         match self.mode {
-            WebMode::LiveBridge => {
-                let link = bridge::current().filter(|l| l.supports_cdp()).ok_or("MV3 CDP bridge is not connected")?;
+            WebMode::LiveBridge(id) => {
+                let link = bridge::link_by_id(id).filter(|l| l.supports_cdp()).ok_or("MV3 CDP bridge is not connected")?;
                 let cdp = Cdp::from_bridge(link)?;
                 let _ = cdp.send_pipelined(None, "Browser.setDownloadBehavior", json!({"behavior": "default", "eventsEnabled": true}));
                 crate::log!("web: connected to the user's browser via MV3 CDP bridge");
@@ -533,16 +541,24 @@ impl WebDriver {
             .map_err(|e| if e.contains("No target with given id") { cdp::TAB_CLOSED.to_string() } else { e })?;
         let sid = r["sessionId"].as_str().ok_or("attach: no session")?.to_string();
         let ps = cdp.add_page(&sid, target);
-        if let Some(saved) = self.archived.lock().unwrap_or_else(|e| e.into_inner()).remove(target) {
+        let saved = self.archived.lock().unwrap_or_else(|e| e.into_inner()).remove(target);
+        let had_history = saved.is_some();
+        if let Some(saved) = saved {
             ps.data.lock().unwrap_or_else(|e| e.into_inner()).restore(saved);
         }
-        cdp.call(Some(&sid), "Page.enable", json!({}), T_CALL)?;
-        // Omit unconditional Runtime.enable on user-browser / stealth sessions to avoid the V8
-        // console/Error.stack CDP anti-bot side effect; Runtime.enable is enabled lazily in console().
-        let eager_runtime = !self.is_live() && !self.cfg.stealth;
-        if eager_runtime {
-            let _ = cdp.send_pipelined(Some(&sid), "Runtime.enable", json!({}));
-        }
+        // Until setup succeeds, no entry in sessions owns this debugger attachment.
+        let rollback = |_: &String| {
+            let _ = cdp.send_pipelined(None, "Target.detachFromTarget", json!({"sessionId": sid}));
+            cdp.forget_session(&sid);
+            self.last_use.lock().unwrap().remove(target);
+            if had_history {
+                let history = ps.data.lock().unwrap_or_else(|e| e.into_inner()).archive();
+                self.archived.lock().unwrap_or_else(|e| e.into_inner()).insert(target.into(), history);
+            }
+        };
+        cdp.call(Some(&sid), "Page.enable", json!({}), T_CALL).inspect_err(rollback)?;
+        // Keep Runtime.enable lazy by default on both agent (t*) and user (u*) tabs to avoid the V8
+        // console/Error.stack CDP anti-bot detection; Runtime.enable activates on observe mode=console.
         let _ = cdp.send_pipelined(Some(&sid), "Network.enable", json!({"maxTotalBufferSize": 25_000_000, "maxResourceBufferSize": 10_000_000}));
         let _ = cdp.send_pipelined(Some(&sid), "Page.setInterceptFileChooserDialog", json!({"enabled": true}));
         // Suppress native desktop FedCmAccountSelectionView dialogs on background tabs (avoids
@@ -596,12 +612,12 @@ impl WebDriver {
             "Target.setAutoAttach",
             json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
         );
-        let ft = cdp.call(Some(&sid), "Page.getFrameTree", json!({}), T_CALL)?;
+        let ft = cdp.call(Some(&sid), "Page.getFrameTree", json!({}), T_CALL).inspect_err(rollback)?;
         {
             let mut d = ps.data.lock().unwrap();
             d.main_frame = ft["frameTree"]["frame"]["id"].as_str().unwrap_or("").to_string();
             d.url = ft["frameTree"]["frame"]["url"].as_str().unwrap_or("").to_string();
-            d.runtime_enabled = eager_runtime;
+            d.runtime_enabled = false;
         }
         self.sessions.lock().unwrap().insert(target.to_string(), sid.clone());
         Ok((cdp, sid, ps))
@@ -609,20 +625,33 @@ impl WebDriver {
 
     /// The isolated world with the agent installed; recreated after navigations.
     fn context(&self, cdp: &Cdp, sid: &str, ps: &PageState) -> Result<i64, String> {
-        if let Some(c) = ps.data.lock().unwrap().context {
-            return Ok(c);
+        for _ in 0..2 {
+            let (frame, epoch) = {
+                let d = ps.data.lock().unwrap();
+                if d.closed { return Err(cdp::TAB_CLOSED.into()); }
+                if let Some(c) = d.context { return Ok(c); }
+                (d.main_frame.clone(), d.contexts_epoch)
+            };
+            let installed = self.install_context(cdp, sid, frame);
+            let mut d = ps.data.lock().unwrap();
+            if d.closed { return Err(cdp::TAB_CLOSED.into()); }
+            // Navigation can invalidate the world while Runtime.evaluate is still in flight.
+            if d.contexts_epoch != epoch { continue; }
+            let ctx = installed?;
+            d.context = Some(ctx);
+            return Ok(ctx);
         }
-        let frame = {
-            let d = ps.data.lock().unwrap();
-            d.main_frame.clone()
-        };
+        Err("page navigated during agent installation".into())
+    }
+
+    fn install_context(&self, cdp: &Cdp, sid: &str, frame: String) -> Result<i64, String> {
         let frame = if frame.is_empty() {
             let ft = cdp.call(Some(sid), "Page.getFrameTree", json!({}), T_CALL)?;
             ft["frameTree"]["frame"]["id"].as_str().unwrap_or("").to_string()
         } else {
             frame
         };
-        let r = cdp.call(Some(sid), "Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "cua", "grantUniveralAccess": true}), T_CALL)?;
+        let r = cdp.call(Some(sid), "Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "", "grantUniveralAccess": true}), T_CALL)?;
         let ctx = r["executionContextId"].as_i64().ok_or("no isolated world")?;
         let r = cdp.call(Some(sid), "Runtime.evaluate", json!({"expression": AGENT_JS, "contextId": ctx, "returnByValue": true}), T_CALL)?;
         if let Some(ex) = r.get("exceptionDetails") {
@@ -636,7 +665,6 @@ impl WebDriver {
                 Duration::from_secs(2),
             );
         }
-        ps.data.lock().unwrap().context = Some(ctx);
         Ok(ctx)
     }
 
@@ -661,7 +689,7 @@ impl WebDriver {
                         }
                         return Err(format!("page script error: {}", crate::model::clip(&desc, 200)));
                     }
-                    return Ok(r["result"]["value"].clone());
+                    return Ok(eval_value(r));
                 }
                 Err(e) if (e.contains("context") || e.contains("navigated")) && !ps.data.lock().unwrap().closed => {
                     ps.data.lock().unwrap().context = None;
@@ -727,6 +755,7 @@ impl WebDriver {
     /// that Chromium keeps in the parent renderer process (no `Target.attachedToTarget` OOPIF event,
     /// yet blocked from `iframe.contentDocument` by SOP) via `Page.getFrameTree`.
     fn sync_inproc_subframes(&self, cdp: &Cdp, parent_sid: &str, ps: &PageState) {
+        let epoch = ps.data.lock().unwrap_or_else(|e| e.into_inner()).frames_epoch;
         let Ok(ft) = cdp.call(Some(parent_sid), "Page.getFrameTree", json!({}), Duration::from_secs(2)) else {
             return;
         };
@@ -751,6 +780,7 @@ impl WebDriver {
         walk_tree(&ft["frameTree"], main_origin.as_deref(), &mut found);
         let live_ids: HashSet<&str> = found.iter().map(|(id, _)| id.as_str()).collect();
         let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+        if d.frames_epoch != epoch { return; }
         d.frames_dirty = false;
         d.subframes.retain(|fid, sf| !sf.in_process || live_ids.contains(fid.as_str()));
         for (fid, url) in found {
@@ -758,7 +788,7 @@ impl WebDriver {
                 Some(sf) if sf.in_process => {
                     if sf.url != url {
                         sf.url = url;
-                        sf.context = None;
+                        sf.invalidate_context();
                         sf.skip_until = None;
                     }
                 }
@@ -771,6 +801,7 @@ impl WebDriver {
                             target_id: fid,
                             url,
                             context: None,
+                            context_epoch: cdp::SubFrame::next_context_epoch(),
                             initialized: true,
                             in_process: true,
                             skip_until: None,
@@ -782,44 +813,52 @@ impl WebDriver {
     }
 
     fn subframe_context(&self, cdp: &Cdp, ps: &PageState, frame_id: &str) -> Result<(String, i64), String> {
-        let (child_sid, existing_ctx, initialized) = {
-            let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
-            let sf = d.subframes.get(frame_id).ok_or_else(|| "iframe is gone".to_string())?;
-            (sf.session_id.clone(), sf.context, sf.initialized)
-        };
+        for _ in 0..2 {
+            let (child_sid, epoch, initialized) = {
+                let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+                if d.closed { return Err(cdp::TAB_CLOSED.into()); }
+                let sf = d.subframes.get(frame_id).ok_or("iframe is gone")?;
+                if let Some(ctx) = sf.context { return Ok((sf.session_id.clone(), ctx)); }
+                (sf.session_id.clone(), sf.context_epoch, sf.initialized)
+            };
+            let installed = self.install_subframe_context(cdp, ps, frame_id, &child_sid, initialized);
+            let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+            if d.closed { return Err(cdp::TAB_CLOSED.into()); }
+            let sf = d.subframes.get_mut(frame_id).ok_or("iframe is gone")?;
+            if sf.context_epoch != epoch { continue; }
+            let ctx = installed?;
+            sf.context = Some(ctx);
+            return Ok((child_sid, ctx));
+        }
+        Err("iframe navigated during agent installation".into())
+    }
+
+    fn install_subframe_context(&self, cdp: &Cdp, ps: &PageState, frame_id: &str, child_sid: &str, initialized: bool) -> Result<i64, String> {
         if !initialized {
-            let _ = cdp.send_pipelined(Some(&child_sid), "Page.enable", json!({}));
-            let _ = cdp.send_pipelined(Some(&child_sid), "Page.setInterceptFileChooserDialog", json!({"enabled": true}));
-            if !self.is_live() && !self.cfg.stealth {
-                let _ = cdp.send_pipelined(Some(&child_sid), "Runtime.enable", json!({}));
+            let _ = cdp.send_pipelined(Some(child_sid), "Page.enable", json!({}));
+            let _ = cdp.send_pipelined(Some(child_sid), "Page.setInterceptFileChooserDialog", json!({"enabled": true}));
+            if ps.data.lock().unwrap_or_else(|e| e.into_inner()).runtime_enabled {
+                let _ = cdp.send_pipelined(Some(child_sid), "Runtime.enable", json!({}));
             }
-            let _ = cdp.send_pipelined(Some(&child_sid), "Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
+            let _ = cdp.send_pipelined(Some(child_sid), "Emulation.setFocusEmulationEnabled", json!({"enabled": true}));
             if let Some(sf) = ps.data.lock().unwrap_or_else(|e| e.into_inner()).subframes.get_mut(frame_id)
                 && sf.session_id == child_sid
             {
                 sf.initialized = true;
             }
         }
-        if let Some(ctx) = existing_ctx {
-            return Ok((child_sid, ctx));
-        }
         let r = cdp.call(
-            Some(&child_sid),
+            Some(child_sid),
             "Page.createIsolatedWorld",
-            json!({"frameId": frame_id, "worldName": "cua", "grantUniveralAccess": true}),
+            json!({"frameId": frame_id, "worldName": "", "grantUniveralAccess": true}),
             Duration::from_secs(5),
         )?;
         let ctx = r["executionContextId"].as_i64().ok_or("no iframe isolated world")?;
-        let r = cdp.call(Some(&child_sid), "Runtime.evaluate", json!({"expression": AGENT_JS, "contextId": ctx, "returnByValue": true}), Duration::from_secs(5))?;
+        let r = cdp.call(Some(child_sid), "Runtime.evaluate", json!({"expression": AGENT_JS, "contextId": ctx, "returnByValue": true}), Duration::from_secs(5))?;
         if let Some(ex) = r.get("exceptionDetails") {
             return Err(format!("iframe agent failed: {}", ex["exception"]["description"].as_str().unwrap_or("?")));
         }
-        if let Some(sf) = ps.data.lock().unwrap().subframes.get_mut(frame_id)
-            && sf.session_id == child_sid
-        {
-            sf.context = Some(ctx);
-        }
-        Ok((child_sid, ctx))
+        Ok(ctx)
     }
 
     fn eval_subframe(&self, target: &str, frame_id: &str, expr: &str, await_promise: bool, timeout: Duration) -> Result<Value, String> {
@@ -848,7 +887,7 @@ impl WebDriver {
                         }
                         return Err(format!("iframe script error: {}", crate::model::clip(&desc, 200)));
                     }
-                    return Ok(r["result"]["value"].clone());
+                    return Ok(eval_value(r));
                 }
                 Err(e) if e.contains("context") || e.contains("navigated") => {
                     if let Some(sf) = ps.data.lock().unwrap().subframes.get_mut(frame_id)
@@ -916,6 +955,32 @@ impl WebDriver {
 
     fn page_state(&self, target: &str) -> Result<Arc<PageState>, String> {
         Ok(self.attach(target)?.2)
+    }
+
+    fn sync_fetch_interception(&self, cdp: &Cdp, sid: &str, ps: &PageState) -> Result<(), String> {
+        let (active, patterns, was_enabled) = {
+            let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+            let active = !d.fetch_blocks.is_empty() || !d.fetch_mocks.is_empty();
+            let patterns = if !active {
+                Vec::new()
+            } else if d.fetch_mocks.is_empty() && d.fetch_blocks.iter().all(|b| b.url_pattern.is_none() && b.resource_type.is_some()) {
+                d.fetch_blocks
+                    .iter()
+                    .filter_map(|b| b.resource_type.as_deref().map(|rt| json!({"urlPattern": "*", "resourceType": rt})))
+                    .collect()
+            } else {
+                vec![json!({"urlPattern": "*"})]
+            };
+            (active, patterns, d.fetch_enabled)
+        };
+        if active {
+            cdp.call(Some(sid), "Fetch.enable", json!({"patterns": patterns}), T_CALL)?;
+            ps.data.lock().unwrap_or_else(|e| e.into_inner()).fetch_enabled = true;
+        } else if was_enabled {
+            let _ = cdp.call(Some(sid), "Fetch.disable", json!({}), T_CALL);
+            ps.data.lock().unwrap_or_else(|e| e.into_inner()).fetch_enabled = false;
+        }
+        Ok(())
     }
 }
 
@@ -986,18 +1051,7 @@ impl Driver for WebDriver {
     }
 
     fn forget(&self, handle: &str) {
-        self.opened.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
-        self.archived.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
-        let tlock = self.target_lock(handle);
-        let _tg = tlock.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(sid) = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(handle) else { return };
-        self.last_use.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
-        self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
-        let cdp = self.browser.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.cdp.clone());
-        if let Some(cdp) = cdp.filter(|c| c.page(&sid).is_some()) {
-            let _ = cdp.call(None, "Target.detachFromTarget", json!({"sessionId": sid}), T_CALL);
-            cdp.forget_session(&sid);
-        }
+        self.release_target(handle, None);
     }
 
     fn list(&self, filter: Option<&str>) -> Result<Vec<TargetInfo>, String> {
@@ -1142,43 +1196,12 @@ impl Driver for WebDriver {
         Ok(format_entries(&d.net))
     }
 
-    fn net_body(&self, handle: &str, n: u64) -> Result<(String, String), String> {
-        let (cdp, sid, ps) = self.attach(handle)?;
-        let (rid, url, done, size, sse_chunks) = {
-            let d = ps.data.lock().unwrap();
-            let e = d.net.iter().find(|e| e.n == n).ok_or_else(|| format!("no request #{n}; net list shows recent ones"))?;
-            (e.request_id.clone(), e.url.clone(), e.done, e.size, e.body_chunks.clone())
-        };
-        let text = match cdp.call(Some(&sid), "Network.getResponseBody", json!({"requestId": rid}), T_CALL) {
-            Ok(r) => {
-                let body = r["body"].as_str().unwrap_or("");
-                if r["base64Encoded"].as_bool() == Some(true) {
-                    let bytes = base64::engine::general_purpose::STANDARD.decode(body).unwrap_or_default();
-                    match String::from_utf8(bytes) {
-                        Ok(s) => s,
-                        Err(e) => format!("(binary, {} bytes)", e.as_bytes().len()),
-                    }
-                } else {
-                    body.to_string()
-                }
-            }
-            Err(_) if !sse_chunks.is_empty() => sse_chunks,
-            Err(_) if !done => {
-                return Err(format!(
-                    "request #{n} is still streaming ({size}B received so far); wait until it finishes before calling net get"
-                ));
-            }
-            Err(e) if e.contains("No data found") => {
-                return Err(format!(
-                    "Chrome did not retain the response body for #{n} (streaming response or buffer evicted); use `net action=fetch` to fetch the URL with tab cookies"
-                ));
-            }
-            Err(e) => return Err(e),
-        };
-        let clipped: String = text.chars().take(20_000).collect();
-        let more = if text.chars().count() > 20_000 { "\n(body clipped at 20000 chars)" } else { "" };
-        let shown = format!("#{n} {url}\n{clipped}{more}");
-        Ok((url, shown))
+    fn net_body(&self, handle: &str, n: u64) -> Result<(crate::web::cdp::NetEntry, String), String> {
+        self.captured_body(handle, n)
+    }
+
+    fn net_grep(&self, handle: &str, query: &str, tab: Option<&str>, cfg: &Config) -> Result<String, String> {
+        self.grep(handle, query, tab, cfg)
     }
 
     fn net_fetch(&self, handle: &str, url: &str, method: &str, headers: &str, body: &str) -> Result<(String, String), String> {
@@ -1186,7 +1209,7 @@ impl Driver for WebDriver {
         let body_val = if body.is_empty() || method == "GET" || method == "HEAD" { Value::Null } else { Value::from(body) };
         let init = json!({"method": method, "headers": hdrs, "credentials": "include", "redirect": "manual", "body": body_val});
         let expr = format!(
-            "(async () => {{ const r = await fetch({}, {}); if (r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400)) {{ const loc = r.headers.get('location') || ''; return {{err: 'fetch redirected' + (loc ? ' to ' + loc : '') + ' (redirect following is disabled to enforce net_allowlist)'}}; }} if (r.type === 'opaque' || !r.url) {{ return {{err: 'fetch returned an opaque or URL-less response'}}; }} const t = await r.text(); return {{status: r.status, url: r.url, type: r.headers.get('content-type') || '', body: t.slice(0, 20000), len: t.length}}; }})()",
+            "(async () => {{ const r = await fetch({}, {}); if (r.type === 'opaqueredirect' || (r.status >= 300 && r.status < 400)) {{ const loc = r.headers.get('location') || ''; return {{err: 'fetch redirected' + (loc ? ' to ' + loc : '') + ' (redirect following is disabled to enforce net_allowlist)'}}; }} if (r.type === 'opaque' || !r.url) {{ return {{err: 'fetch returned an opaque or URL-less response'}}; }} const t = await r.text(); return {{status: r.status, url: r.url, type: r.headers.get('content-type') || '', body: t.slice(0, t.codePointAt(19999) > 0xffff ? 19999 : 20000), len: t.length}}; }})()",
             js_str(url),
             init
         );
@@ -1194,10 +1217,318 @@ impl Driver for WebDriver {
         format_net_fetch_result(method, &v)
     }
 
+    fn net_block(&self, handle: &str, url: Option<&str>, filter: Option<&str>) -> Result<String, String> {
+        let (cdp, sid, ps) = self.attach(handle)?;
+        let clear = filter.is_some_and(|f| matches!(f.to_ascii_lowercase().as_str(), "clear" | "off" | "none"))
+            || url.is_some_and(|u| matches!(u.to_ascii_lowercase().as_str(), "clear" | "off" | "none"));
+        if clear {
+            ps.data.lock().unwrap_or_else(|e| e.into_inner()).fetch_blocks.clear();
+            self.sync_fetch_interception(&cdp, &sid, &ps)?;
+            let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(format!(
+                "block rules cleared (blocked {} requests so far; {} mock rules active)",
+                d.fetch_blocked_count,
+                d.fetch_mocks.len()
+            ));
+        }
+        if url.is_none() && filter.is_none() {
+            let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+            if d.fetch_blocks.is_empty() {
+                return Ok(format!("0 block rules active (blocked {} requests)", d.fetch_blocked_count));
+            }
+            let mut out = format!("{} block rules active (blocked {} requests):\n", d.fetch_blocks.len(), d.fetch_blocked_count);
+            for (i, b) in d.fetch_blocks.iter().enumerate() {
+                out.push_str(&format!(
+                    "#{} type={} url={}\n",
+                    i + 1,
+                    b.resource_type.as_deref().unwrap_or("*"),
+                    b.url_pattern.as_deref().unwrap_or("*")
+                ));
+            }
+            return Ok(out);
+        }
+        let mut added = 0usize;
+        {
+            let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+            let mut add_rule = |rule: cdp::BlockRule| {
+                if !d.fetch_blocks.contains(&rule) {
+                    d.fetch_blocks.push(rule);
+                    added += 1;
+                }
+            };
+            if let Some(f) = filter {
+                for tok in f.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if tok.contains('*') || tok.contains('/') || tok.contains('.') {
+                        add_rule(cdp::BlockRule { url_pattern: Some(tok.to_string()), resource_type: None });
+                    } else {
+                        add_rule(cdp::BlockRule {
+                            url_pattern: url.map(str::to_string),
+                            resource_type: Some(cdp::normalize_resource_type(tok)),
+                        });
+                    }
+                }
+            } else if let Some(u) = url {
+                add_rule(cdp::BlockRule { url_pattern: Some(u.to_string()), resource_type: None });
+            }
+        }
+        self.sync_fetch_interception(&cdp, &sid, &ps)?;
+        let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(format!(
+            "block rules updated (+{added}, {} active; blocked {} requests)",
+            d.fetch_blocks.len(),
+            d.fetch_blocked_count
+        ))
+    }
+
+    fn net_mock(&self, handle: &str, spec: &crate::engine::NetMockSpec<'_>) -> Result<String, String> {
+        use base64::Engine as _;
+        let (url, method, status, headers, body, filter) = (spec.url, spec.method, spec.status, spec.headers, spec.body, spec.filter);
+        let (cdp, sid, ps) = self.attach(handle)?;
+        let clear = filter.is_some_and(|f| matches!(f.to_ascii_lowercase().as_str(), "clear" | "off" | "none"))
+            || url.is_some_and(|u| matches!(u.to_ascii_lowercase().as_str(), "clear" | "off" | "none"));
+        if clear {
+            ps.data.lock().unwrap_or_else(|e| e.into_inner()).fetch_mocks.clear();
+            self.sync_fetch_interception(&cdp, &sid, &ps)?;
+            let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+            return Ok(format!(
+                "mock rules cleared (mocked {} requests so far; {} block rules active)",
+                d.fetch_mocked_count,
+                d.fetch_blocks.len()
+            ));
+        }
+        if url.is_none() || filter.is_some_and(|f| f.eq_ignore_ascii_case("list")) {
+            let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+            if d.fetch_mocks.is_empty() {
+                return Ok(format!("0 mock rules active (mocked {} requests)", d.fetch_mocked_count));
+            }
+            let mut out = format!("{} mock rules active (mocked {} requests):\n", d.fetch_mocks.len(), d.fetch_mocked_count);
+            for (i, m) in d.fetch_mocks.iter().enumerate() {
+                out.push_str(&format!(
+                    "#{} {} {} -> {} ({}B)\n",
+                    i + 1,
+                    m.method.as_deref().unwrap_or("*"),
+                    m.url_pattern,
+                    m.status,
+                    m.body_len
+                ));
+            }
+            return Ok(out);
+        }
+        let pattern = url.ok_or("net mock needs url pattern (or filter=\"clear\"/\"list\")")?.to_string();
+        let code = status.unwrap_or(200);
+        let raw_body = body.unwrap_or("");
+        let mut hdr_vec: Vec<(String, String)> = Vec::new();
+        if let Some(h) = headers {
+            let parsed = parse_fetch_headers(h)?;
+            if let Some(obj) = parsed.as_object() {
+                for (k, v) in obj {
+                    if let Some(s) = v.as_str() {
+                        hdr_vec.push((k.clone(), s.to_string()));
+                    }
+                }
+            }
+        }
+        if !hdr_vec.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-type")) {
+            let trimmed = raw_body.trim_start();
+            let ct = if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                "application/json; charset=utf-8"
+            } else {
+                "text/plain; charset=utf-8"
+            };
+            hdr_vec.push(("Content-Type".into(), ct.into()));
+        }
+        let body_b64 = base64::engine::general_purpose::STANDARD.encode(raw_body.as_bytes());
+        let rule = cdp::MockRule {
+            url_pattern: pattern.clone(),
+            method: method.map(str::to_ascii_uppercase),
+            status: code,
+            headers: hdr_vec,
+            body_b64,
+            body_len: raw_body.len(),
+        };
+        let total = {
+            let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+            d.fetch_mocks.retain(|m| !(m.url_pattern == rule.url_pattern && m.method == rule.method));
+            d.fetch_mocks.push(rule);
+            d.fetch_mocks.len()
+        };
+        self.sync_fetch_interception(&cdp, &sid, &ps)?;
+        Ok(format!(
+            "mock registered: {} {} -> {} ({}B; {} mock rules active)",
+            method.unwrap_or("*").to_ascii_uppercase(),
+            pattern,
+            code,
+            raw_body.len(),
+            total
+        ))
+    }
+
+    fn net_cookies(
+        &self,
+        handle: &str,
+        url: Option<&str>,
+        filter: Option<&str>,
+        headers: Option<&str>,
+        body: Option<&str>,
+        allow_browser_clear: bool,
+    ) -> Result<String, String> {
+        let (cdp, sid, ps) = self.attach(handle)?;
+        let tab_url = ps.data.lock().unwrap_or_else(|e| e.into_inner()).url.clone();
+        let target_url = url.filter(|u| *u != "*").unwrap_or(tab_url.as_str());
+        let op = filter.unwrap_or("list").trim().to_ascii_lowercase();
+        match op.as_str() {
+            "set" => {
+                let items: Vec<Value> = if let Some(b) = body {
+                    let v: Value = serde_json::from_str(b).map_err(|e| format!("cookies set body must be JSON: {e}"))?;
+                    match v {
+                        Value::Array(a) => a,
+                        Value::Object(_) => vec![v],
+                        _ => return Err("cookies set body must be a JSON cookie object or array".into()),
+                    }
+                } else if let Some(h) = headers {
+                    let v: Value = serde_json::from_str(h).map_err(|e| format!("cookies set headers must be JSON object: {e}"))?;
+                    let obj = v.as_object().ok_or("cookies set headers must be a JSON object of {name: value}")?;
+                    obj.iter()
+                        .map(|(k, v)| json!({"name": k, "value": v.as_str().unwrap_or(&v.to_string())}))
+                        .collect()
+                } else {
+                    return Err("cookies set needs body JSON ({name,value,...}) or headers JSON ({name:value})".into());
+                };
+                let mut set_ok = 0usize;
+                for mut item in items {
+                    let obj = item.as_object_mut().ok_or("each cookie entry must be a JSON object")?;
+                    if !obj.contains_key("name") || !obj.contains_key("value") {
+                        return Err("cookie entry needs name and value".into());
+                    }
+                    if !obj.contains_key("url") && !obj.contains_key("domain") {
+                        if target_url.is_empty() {
+                            return Err("cookie entry needs url or domain".into());
+                        }
+                        obj.insert("url".into(), Value::from(target_url));
+                    }
+                    let r = cdp.call(Some(&sid), "Network.setCookie", item, T_CALL)?;
+                    if r["success"].as_bool() == Some(true) {
+                        set_ok += 1;
+                    }
+                }
+                Ok(format!("set {set_ok} cookie(s)"))
+            }
+            "delete" | "del" | "remove" => {
+                let mut params = if let Some(b) = body {
+                    if b.starts_with('{') {
+                        serde_json::from_str::<Value>(b).map_err(|e| format!("cookies delete body JSON: {e}"))?
+                    } else {
+                        json!({"name": b})
+                    }
+                } else {
+                    return Err("cookies delete needs body (cookie name or JSON {name, url?, domain?, path?})".into());
+                };
+                let obj = params.as_object_mut().ok_or("cookies delete needs name")?;
+                if !obj.contains_key("name") {
+                    return Err("cookies delete needs cookie name".into());
+                }
+                if !obj.contains_key("url") && !obj.contains_key("domain") && !target_url.is_empty() {
+                    obj.insert("url".into(), Value::from(target_url));
+                }
+                cdp.call(Some(&sid), "Network.deleteCookies", params, T_CALL)?;
+                Ok("cookie deleted".into())
+            }
+            "clear" => {
+                if url == Some("*") && allow_browser_clear {
+                    cdp.call(Some(&sid), "Network.clearBrowserCookies", json!({}), T_CALL)?;
+                    return Ok("cleared all browser cookies (agent profile)".into());
+                }
+                if target_url.is_empty() {
+                    return Err("no active URL to clear cookies for".into());
+                }
+                let res = cdp.call(Some(&sid), "Network.getCookies", json!({"urls": [target_url]}), T_CALL)?;
+                let mut count = 0usize;
+                for c in res["cookies"].as_array().into_iter().flatten() {
+                    if let Some(name) = c["name"].as_str() {
+                        let mut del = json!({"name": name, "url": target_url});
+                        if let Some(dom) = c["domain"].as_str() {
+                            del["domain"] = Value::from(dom);
+                        }
+                        if let Some(path) = c["path"].as_str() {
+                            del["path"] = Value::from(path);
+                        }
+                        let _ = cdp.call(Some(&sid), "Network.deleteCookies", del, T_CALL);
+                        count += 1;
+                    }
+                }
+                Ok(format!("cleared {count} cookie(s) for {}", crate::model::clip(target_url, 100)))
+            }
+            _ => {
+                let query = if op == "list" || op == "*" { None } else { Some(op.as_str()) };
+                let params = if url == Some("*") || (filter == Some("*") && url.is_none()) || target_url.is_empty() {
+                    json!({})
+                } else {
+                    json!({"urls": [target_url]})
+                };
+                let res = cdp.call(Some(&sid), "Network.getCookies", params, T_CALL)?;
+                let all: Vec<&Value> = res["cookies"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| {
+                        query.is_none_or(|q| {
+                            let n = c["name"].as_str().unwrap_or("").to_ascii_lowercase();
+                            let d = c["domain"].as_str().unwrap_or("").to_ascii_lowercase();
+                            n.contains(q) || d.contains(q)
+                        })
+                    })
+                    .collect();
+                if all.is_empty() {
+                    return Ok("0 cookies".into());
+                }
+                let cap = 60;
+                let mut out = format!("{} cookies{}:\n", all.len(), if all.len() > cap { format!(" (showing first {cap})") } else { String::new() });
+                for c in all.iter().take(cap) {
+                    let name = c["name"].as_str().unwrap_or("");
+                    let val = crate::model::clip(c["value"].as_str().unwrap_or(""), 80);
+                    let dom = c["domain"].as_str().unwrap_or("");
+                    let path = c["path"].as_str().unwrap_or("/");
+                    let mut flags = Vec::new();
+                    if c["httpOnly"].as_bool() == Some(true) { flags.push("HttpOnly"); }
+                    if c["secure"].as_bool() == Some(true) { flags.push("Secure"); }
+                    if let Some(ss) = c["sameSite"].as_str() { flags.push(ss); }
+                    let fstr = if flags.is_empty() { String::new() } else { format!(" [{}]", flags.join(",")) };
+                    out.push_str(&format!("{name}={val}; domain={dom}; path={path}{fstr}\n"));
+                }
+                Ok(out)
+            }
+        }
+    }
+
     fn page_host(&self, handle: &str) -> Option<String> {
         let ps = self.page_state(handle).ok()?;
         let url = ps.data.lock().unwrap().url.clone();
         crate::net::host_of(&url)
+    }
+
+    fn parse(&self, handle: &str, query: &str) -> Result<crate::engine::ParseView, String> {
+        self.parse_frames(handle, query)
+    }
+
+    fn parse_scroll(&self, handle: &str, at: Option<&Pointer>, up: bool) -> Result<bool, String> {
+        self.scroll_parse_view(handle, at, up)
+    }
+
+    fn styles(&self, handle: &str, find: Option<&str>) -> Result<Option<String>, String> {
+        let (frame, query) = match find.and_then(|s| s.strip_prefix("key=")).and_then(parse_frame_key) {
+            Some((frame, key)) => (Some(frame), json!(format!("key={key}"))),
+            None => (None, json!(find)),
+        };
+        let expr = format!("__cua.styles({query})");
+        let v = match frame {
+            Some(fid) => self.eval_subframe(handle, fid, &expr, false, T_CALL)?,
+            None => self.eval(handle, &expr, false, T_CALL)?,
+        };
+        Ok(v.as_str().map(str::to_owned))
+    }
+
+    fn eval_page(&self, handle: &str, code: &str, host: Option<&str>, timeout: Duration) -> Result<String, String> {
+        self.run_page_script(handle, code, host, timeout)
     }
 
     fn layout(&self, handle: &str, id: &str) -> Result<Option<String>, String> {
@@ -1224,17 +1555,21 @@ impl Driver for WebDriver {
             return Ok(Some(format!("{id} console:\n{}", arch.format_console())));
         }
         let (cdp, sid, ps) = self.attach(handle)?;
-        let need_enable = {
+        let (need_enable, child_sids) = {
             let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+            let children: Vec<String> = d.subframes.values().filter(|sf| !sf.in_process).map(|sf| sf.session_id.clone()).collect();
             if d.runtime_enabled {
-                false
+                (false, Vec::new())
             } else {
                 d.runtime_enabled = true;
-                true
+                (true, children)
             }
         };
         if need_enable {
             let _ = cdp.call(Some(&sid), "Runtime.enable", json!({}), Duration::from_secs(2));
+            for csid in child_sids {
+                let _ = cdp.call(Some(&csid), "Runtime.enable", json!({}), Duration::from_secs(1));
+            }
         }
         let text = ps.data.lock().unwrap_or_else(|e| e.into_inner()).format_console();
         Ok(Some(format!("{id} console:\n{text}")))
@@ -1281,13 +1616,13 @@ impl Driver for WebDriver {
         bridge::parse_session_snapshot(&combined)
     }
 
-    fn render_session(&self, _source_id: &str, session: &SessionSnapshot) -> Result<Frame, String> {
+    fn render_session(&self, permit: crate::engine::MirrorPermit<'_>, session: &SessionSnapshot) -> Result<Frame, String> {
         if self.is_live() {
             return Err("render_session runs only on the hidden agent browser".into());
         }
         let target_host = crate::net::host_of(&session.url).ok_or("session url has no valid host")?;
-        if !self.cfg.session_sync_allowed(&target_host) {
-            return Err(format!("{target_host} is not in session_sync_allowlist"));
+        if !permit.allows(&session.url, &session.origin) {
+            return Err(format!("session mirror permission does not cover {target_host}"));
         }
         let cdp = self.cdp()?;
         // Ephemeral incognito BrowserContext: synced user cookies/storage never touch the
@@ -1306,8 +1641,8 @@ impl Driver for WebDriver {
             fn drop(&mut self) {
                 if let Some(tid) = self.tid.take() {
                     self.driver.mirrors.lock().unwrap().remove(&tid);
-                    self.driver.sessions.lock().unwrap().remove(&tid);
                     let _ = self.cdp.call(None, "Target.closeTarget", json!({"targetId": tid}), Duration::from_secs(5));
+                    self.driver.release_target(&tid, Some(&self.cdp));
                 }
                 let _ = self.cdp.call(None, "Target.disposeBrowserContext", json!({"browserContextId": self.ctx_id}), Duration::from_secs(5));
             }
@@ -1393,6 +1728,9 @@ impl Driver for WebDriver {
         }
         self.navigate(&tid, &session.url)?;
         self.settle(&tid, Duration::from_millis(1200));
+        if self.page_host(&tid).as_deref() != Some(&target_host) {
+            return Err("refused to capture a mirror redirected to another host".into());
+        }
         self.capture(&tid)
     }
 
@@ -1414,12 +1752,12 @@ impl Driver for WebDriver {
         WebDriver::resize(self, handle, spec)
     }
 
-    fn downloads_list(&self) -> Result<String, String> {
+    fn downloads_list(&self, _handle: &str) -> Result<String, String> {
         let cdp = self.cdp()?;
         Ok(cdp.format_downloads())
     }
 
-    fn downloads_since(&self, since: u64) -> (u64, Vec<String>) {
+    fn downloads_since(&self, _handle: &str, since: u64) -> (u64, Vec<String>) {
         self.browser
             .lock()
             .unwrap()
@@ -1440,46 +1778,33 @@ struct UserCdpState {
 
 struct UserBrowserDriver {
     cfg: Config,
-    bridge_cdp: Mutex<Option<Arc<WebDriver>>>,
+    bridge_cdp: Mutex<HashMap<u32, Arc<WebDriver>>>,
     state: Mutex<UserCdpState>,
     cv: Condvar,
 }
 
 impl UserBrowserDriver {
-    fn new(cfg: Config, initial_bridge: Option<Arc<WebDriver>>, initial_cdp: Option<Arc<WebDriver>>) -> Self {
+    fn new(cfg: Config) -> Self {
         Self {
             cfg,
-            bridge_cdp: Mutex::new(initial_bridge),
-            state: Mutex::new(UserCdpState { driver: initial_cdp, connecting: false, last_failed: None }),
+            bridge_cdp: Mutex::default(),
+            state: Mutex::new(UserCdpState { driver: None, connecting: false, last_failed: None }),
             cv: Condvar::new(),
         }
     }
 
-    fn is_bridge_handle(handle: &str) -> bool {
-        !handle.is_empty() && handle.bytes().all(|b| b.is_ascii_digit())
-    }
-
-    fn existing_bridge_cdp(&self) -> Option<Arc<WebDriver>> {
-        let mut g = self.bridge_cdp.lock().unwrap();
-        if let Some(d) = g.as_ref() {
-            if d.is_connected() {
-                return Some(d.clone());
-            }
-            g.take();
+    fn link_driver(&self, link: Arc<bridge::BridgeLink>) -> Result<Arc<dyn Driver>, String> {
+        if self.cfg.user_chrome_dir.is_some() || !link.alive() {
+            return Err("profile disconnected".into());
         }
-        None
-    }
-
-    fn bridge_cdp_driver(&self) -> Result<Arc<WebDriver>, String> {
-        let mut g = self.bridge_cdp.lock().unwrap();
-        if let Some(d) = g.as_ref() {
-            if d.is_connected() {
-                return Ok(d.clone());
-            }
-            *g = None;
+        if !link.supports_cdp() {
+            return Ok(Arc::new(bridge::BridgeDriver::with_link(link)));
         }
-        let d = WebDriver::user_bridge(self.cfg.clone())?;
-        *g = Some(d.clone());
+        let mut drivers = self.bridge_cdp.lock().unwrap();
+        drivers.retain(|id, _| bridge::is_registered(*id));
+        let d = drivers.entry(link.link_id).or_insert_with(|| WebDriver::with(self.cfg.clone(), WebMode::LiveBridge(link.link_id))).clone();
+        drop(drivers);
+        d.cdp()?;
         Ok(d)
     }
 
@@ -1537,107 +1862,141 @@ impl UserBrowserDriver {
         }
     }
 
-    fn preferred(&self) -> Result<Arc<dyn Driver>, String> {
+    fn preferred(&self, wake: bool) -> Result<Arc<dyn Driver>, String> {
         let allow_bridge = self.cfg.user_chrome_dir.is_none();
-        let bridge_installed = allow_bridge && crate::config::data_dir_path().join("native-host.json").exists();
-        if allow_bridge && bridge::connected() {
-            if bridge::supports_cdp() {
-                return Ok(self.bridge_cdp_driver()? as Arc<dyn Driver>);
-            }
-            return Ok(Arc::new(bridge::BridgeDriver::global()));
+        let installed = allow_bridge && crate::config::data_dir_path().join("native-host.json").exists();
+        if allow_bridge && let Some(l) = bridge::current() { return self.link_driver(l); }
+        if let Some(d) = self.existing_cdp() { return Ok(d); }
+        #[cfg(windows)]
+        if !chrome::user_browser_running(&self.cfg) {
+            if !wake { return Err("your Chrome browser is not running".into()); }
+            chrome::wake(&self.cfg, installed)?;
+            crate::workers::without_slot(|| bridge::wait_connected(Duration::from_secs(6)));
+            return self.link_driver(bridge::current().ok_or("Chrome started but the MV3 bridge did not connect within 6s")?);
         }
-        if let Some(d) = self.existing_cdp() {
-            return Ok(d as Arc<dyn Driver>);
-        }
-        if chrome::user_endpoint(&self.cfg).is_ok() {
+        #[cfg(not(windows))]
+        let _ = wake;
+        let err = if chrome::user_endpoint(&self.cfg).is_ok() {
             match self.connect_cdp() {
-                Ok(d) => return Ok(d as Arc<dyn Driver>),
-                Err(e) => {
-                    if bridge_installed && crate::workers::without_slot(|| bridge::wait_connected(Duration::from_millis(2500))) {
-                        if bridge::supports_cdp() {
-                            return Ok(self.bridge_cdp_driver()? as Arc<dyn Driver>);
-                        }
-                        return Ok(Arc::new(bridge::BridgeDriver::global()));
-                    }
-                    return Err(e);
-                }
+                Ok(d) => return Ok(d),
+                Err(e) => e,
             }
+        } else {
+            format!("your browser is not connected: install the MV3 bridge or {}", chrome::USER_HOWTO)
+        };
+        if installed && crate::workers::without_slot(|| bridge::wait_connected(Duration::from_millis(2500)))
+            && let Some(link) = bridge::current()
+        {
+            return self.link_driver(link);
         }
-        if bridge_installed && crate::workers::without_slot(|| bridge::wait_connected(Duration::from_millis(2500))) {
-            if bridge::supports_cdp() {
-                return Ok(self.bridge_cdp_driver()? as Arc<dyn Driver>);
-            }
-            return Ok(Arc::new(bridge::BridgeDriver::global()));
-        }
-        Err(format!(
-            "your browser is not connected: run `cua-mcp extension install` and load %LOCALAPPDATA%\\cua-mcp\\extension in chrome://extensions (0 Allow dialogs forever), or {}",
-            chrome::USER_HOWTO
-        ))
+        Err(err)
     }
 
     fn for_handle(&self, handle: &str) -> Result<Arc<dyn Driver>, String> {
-        if Self::is_bridge_handle(handle) {
-            if let Some(d) = self.existing_bridge_cdp() {
-                return Ok(d as Arc<dyn Driver>);
-            }
-            if bridge::supports_cdp() {
-                return Ok(self.bridge_cdp_driver()? as Arc<dyn Driver>);
-            }
-            return Ok(Arc::new(bridge::BridgeDriver::global()));
+        if let Some(id) = bridge_profile(handle) {
+            return self.link_driver(bridge::link_by_id(id).ok_or("profile disconnected")?);
         }
-        Ok(self.connect_cdp()? as Arc<dyn Driver>)
+        if !handle.is_empty() && handle.bytes().all(|b| b.is_ascii_digit()) {
+            return self.link_driver(bridge::current().ok_or("bridge disconnected")?);
+        }
+        Ok(self.connect_cdp()?)
     }
 }
 
+pub(crate) fn bridge_profile(handle: &str) -> Option<u32> {
+    handle.strip_prefix('b')?.split_once(':')?.0.parse().ok()
+}
+
+fn tab_handle(handle: &str) -> &str {
+    if bridge_profile(handle).is_some() { handle.split_once(':').unwrap().1 } else { handle }
+}
+
+fn scoped(mut tab: TargetInfo, link: &bridge::BridgeLink, label: bool) -> TargetInfo {
+    tab.handle = format!("b{}:{}", link.link_id, tab.handle);
+    if label {
+        tab.title = match link.profile() {
+            Some((dir, _)) => format!("[p{} {dir}] {}", link.link_id, tab.title),
+            None => format!("[p{}] {}", link.link_id, tab.title),
+        };
+    }
+    tab
+}
+
 impl Driver for UserBrowserDriver {
+    fn prepare_user(&self) -> Result<(), String> {
+        self.preferred(true).map(drop)
+    }
     fn list(&self, filter: Option<&str>) -> Result<Vec<TargetInfo>, String> {
-        self.preferred()?.list(filter)
+        let links = bridge::links();
+        if self.cfg.user_chrome_dir.is_some() || links.is_empty() {
+            return self.preferred(false)?.list(filter);
+        }
+        let mut tabs = Vec::new();
+        for link in &links {
+            let driver = self.link_driver(link.clone())?;
+            tabs.extend(driver.list(filter)?.into_iter().map(|tab| scoped(tab, link, links.len() > 1)));
+        }
+        Ok(tabs)
     }
     fn open_url(&self, url: &str) -> Result<TargetInfo, String> {
-        self.preferred()?.open_url(url)
+        self.open_url_profile(url, None, None)
     }
     fn open_url_in_group(&self, url: &str, group: Option<&str>) -> Result<TargetInfo, String> {
-        self.preferred()?.open_url_in_group(url, group)
+        self.open_url_profile(url, group, None)
+    }
+    fn open_url_profile(&self, url: &str, group: Option<&str>, profile: Option<u32>) -> Result<TargetInfo, String> {
+        if self.cfg.user_chrome_dir.is_none() {
+            if profile.is_none() && !bridge::connected() { self.prepare_user()?; }
+            let link = match profile {
+                Some(id) => Some(bridge::link_by_id(id).ok_or("selected profile disconnected; select another profile")?),
+                None => bridge::current(),
+            };
+            if let Some(link) = link {
+                let info = self.link_driver(link.clone())?.open_url_in_group(url, group)?;
+                return Ok(scoped(info, &link, false));
+            }
+        }
+        self.connect_cdp()?.open_url_in_group(url, group)
     }
     fn assign_tab_group(&self, handle: &str, group: &str, move_tab: bool) {
         if let Ok(d) = self.for_handle(handle) {
-            d.assign_tab_group(handle, group, move_tab);
+            d.assign_tab_group(tab_handle(handle), group, move_tab);
         }
     }
     fn close(&self, handle: &str) -> Result<(), String> {
-        self.for_handle(handle)?.close(handle)
+        self.for_handle(handle)?.close(tab_handle(handle))
     }
     fn snapshot(&self, handle: &str, all: bool) -> Result<RawSnapshot, String> {
-        self.for_handle(handle)?.snapshot(handle, all)
+        self.for_handle(handle)?.snapshot(tab_handle(handle), all)
     }
     fn text(&self, handle: &str) -> Result<String, String> {
-        self.for_handle(handle)?.text(handle)
+        self.for_handle(handle)?.text(tab_handle(handle))
     }
     fn text_at(&self, handle: &str, at: &Pointer) -> Result<String, String> {
-        self.for_handle(handle)?.text_at(handle, at)
+        self.for_handle(handle)?.text_at(tab_handle(handle), at)
     }
     fn perform(&self, handle: &str, action: &DAction) -> Result<(), String> {
-        self.for_handle(handle)?.perform(handle, action)
+        self.for_handle(handle)?.perform(tab_handle(handle), action)
     }
     fn take_action_note(&self, handle: &str) -> Option<String> {
-        self.for_handle(handle).ok()?.take_action_note(handle)
+        self.for_handle(handle).ok()?.take_action_note(tab_handle(handle))
     }
     fn wait(&self, handle: &str, cond: &DCond, timeout: Duration) -> Result<bool, String> {
-        self.for_handle(handle)?.wait(handle, cond, timeout)
+        self.for_handle(handle)?.wait(tab_handle(handle), cond, timeout)
     }
     fn settle(&self, handle: &str, timeout: Duration) {
         if let Ok(d) = self.for_handle(handle) {
-            d.settle(handle, timeout);
+            d.settle(tab_handle(handle), timeout);
         }
     }
     fn fingerprint(&self, handle: &str) -> Result<String, String> {
-        self.for_handle(handle)?.fingerprint(handle)
+        self.for_handle(handle)?.fingerprint(tab_handle(handle))
     }
     fn capture(&self, handle: &str) -> Result<Frame, String> {
-        self.for_handle(handle)?.capture(handle)
+        self.for_handle(handle)?.capture(tab_handle(handle))
     }
     fn capture_region(&self, handle: &str, region: crate::vision::Region) -> Result<(Frame, u32, u32), String> {
-        self.for_handle(handle)?.capture_region(handle, region)
+        self.for_handle(handle)?.capture_region(tab_handle(handle), region)
     }
     fn capture_crop_encoded(
         &self,
@@ -1645,106 +2004,128 @@ impl Driver for UserBrowserDriver {
         region: Option<crate::vision::Region>,
         max_side: u32,
     ) -> Option<Result<crate::engine::EncodedCrop, String>> {
-        self.for_handle(handle).ok()?.capture_crop_encoded(handle, region, max_side)
+        self.for_handle(handle).ok()?.capture_crop_encoded(tab_handle(handle), region, max_side)
     }
     fn net_list(&self, handle: &str, filter: Option<&str>) -> Result<String, String> {
-        self.for_handle(handle)?.net_list(handle, filter)
+        self.for_handle(handle)?.net_list(tab_handle(handle), filter)
     }
-    fn net_body(&self, handle: &str, n: u64) -> Result<(String, String), String> {
-        self.for_handle(handle)?.net_body(handle, n)
+    fn net_body(&self, handle: &str, n: u64) -> Result<(crate::web::cdp::NetEntry, String), String> {
+        self.for_handle(handle)?.net_body(tab_handle(handle), n)
+    }
+    fn net_grep(&self, handle: &str, query: &str, tab: Option<&str>, cfg: &Config) -> Result<String, String> {
+        self.for_handle(handle)?.net_grep(tab_handle(handle), query, tab, cfg)
     }
     fn net_fetch(&self, handle: &str, url: &str, method: &str, headers: &str, body: &str) -> Result<(String, String), String> {
-        self.for_handle(handle)?.net_fetch(handle, url, method, headers, body)
+        self.for_handle(handle)?.net_fetch(tab_handle(handle), url, method, headers, body)
+    }
+    fn net_block(&self, handle: &str, url: Option<&str>, filter: Option<&str>) -> Result<String, String> {
+        self.for_handle(handle)?.net_block(tab_handle(handle), url, filter)
+    }
+    fn net_mock(&self, handle: &str, spec: &crate::engine::NetMockSpec<'_>) -> Result<String, String> {
+        self.for_handle(handle)?.net_mock(tab_handle(handle), spec)
+    }
+    fn net_cookies(
+        &self,
+        handle: &str,
+        url: Option<&str>,
+        filter: Option<&str>,
+        headers: Option<&str>,
+        body: Option<&str>,
+        allow_browser_clear: bool,
+    ) -> Result<String, String> {
+        self.for_handle(handle)?.net_cookies(tab_handle(handle), url, filter, headers, body, allow_browser_clear)
     }
     fn page_host(&self, handle: &str) -> Option<String> {
-        self.for_handle(handle).ok()?.page_host(handle)
+        self.for_handle(handle).ok()?.page_host(tab_handle(handle))
     }
     fn locator(&self, handle: &str, key: &str) -> Option<String> {
-        self.for_handle(handle).ok()?.locator(handle, key)
+        self.for_handle(handle).ok()?.locator(tab_handle(handle), key)
     }
     fn find(&self, handle: &str, locator: &str) -> Result<Option<String>, String> {
-        self.for_handle(handle)?.find(handle, locator)
+        self.for_handle(handle)?.find(tab_handle(handle), locator)
     }
     fn mark(&self, handle: &str, action: &DAction) -> Option<crate::hud::Mark> {
-        self.for_handle(handle).ok()?.mark(handle, action)
+        self.for_handle(handle).ok()?.mark(tab_handle(handle), action)
     }
     fn alive(&self, handle: &str) -> bool {
-        if Self::is_bridge_handle(handle) {
-            if let Some(d) = self.existing_bridge_cdp() {
-                return d.alive(handle);
-            }
-            return bridge::connected() && bridge::BridgeDriver::global().alive(handle);
+        if bridge_profile(handle).is_some() || handle.bytes().all(|b| b.is_ascii_digit()) {
+            return self.for_handle(handle).is_ok_and(|d| d.alive(tab_handle(handle)));
         }
-        self.existing_cdp().is_some_and(|d| d.alive(handle))
+        self.existing_cdp().is_some_and(|d| d.alive(tab_handle(handle)))
     }
     fn forget(&self, handle: &str) {
-        if Self::is_bridge_handle(handle) {
-            if let Some(d) = self.existing_bridge_cdp() {
-                d.forget(handle);
-            } else {
-                bridge::BridgeDriver::global().forget(handle);
-            }
+        if let Some(id) = bridge_profile(handle) {
+            let driver = self.bridge_cdp.lock().unwrap().get(&id).cloned();
+            if let Some(d) = driver { d.forget(tab_handle(handle)); }
         } else if let Some(d) = self.existing_cdp() {
-            d.forget(handle);
+            d.forget(tab_handle(handle));
         }
     }
     fn layout(&self, handle: &str, id: &str) -> Result<Option<String>, String> {
-        self.for_handle(handle)?.layout(handle, id)
+        self.for_handle(handle)?.layout(tab_handle(handle), id)
+    }
+    fn parse(&self, handle: &str, query: &str) -> Result<crate::engine::ParseView, String> {
+        self.for_handle(handle)?.parse(tab_handle(handle), query)
+    }
+    fn parse_scroll(&self, handle: &str, at: Option<&Pointer>, up: bool) -> Result<bool, String> {
+        self.for_handle(handle)?.parse_scroll(tab_handle(handle), at, up)
+    }
+    fn styles(&self, handle: &str, find: Option<&str>) -> Result<Option<String>, String> {
+        self.for_handle(handle)?.styles(tab_handle(handle), find)
+    }
+    fn eval_page(&self, handle: &str, code: &str, host: Option<&str>, timeout: Duration) -> Result<String, String> {
+        self.for_handle(handle)?.eval_page(tab_handle(handle), code, host, timeout)
     }
     fn errors_since(&self, handle: &str, since: u64) -> (u64, Vec<String>) {
-        self.for_handle(handle).map(|d| d.errors_since(handle, since)).unwrap_or((since, Vec::new()))
+        self.for_handle(handle).map(|d| d.errors_since(tab_handle(handle), since)).unwrap_or((since, Vec::new()))
     }
     fn console(&self, handle: &str, id: &str) -> Result<Option<String>, String> {
-        self.for_handle(handle)?.console(handle, id)
+        self.for_handle(handle)?.console(tab_handle(handle), id)
     }
     fn input_kind(&self, handle: &str, key: Option<&str>) -> crate::engine::InputKind {
-        self.for_handle(handle).map_or(crate::engine::InputKind::Normal, |d| d.input_kind(handle, key))
+        self.for_handle(handle).map_or(crate::engine::InputKind::Normal, |d| d.input_kind(tab_handle(handle), key))
     }
     fn is_captcha_target(&self, handle: &str, at: &Pointer) -> bool {
-        self.for_handle(handle).is_ok_and(|d| d.is_captcha_target(handle, at))
+        self.for_handle(handle).is_ok_and(|d| d.is_captcha_target(tab_handle(handle), at))
     }
     fn settle_captcha(&self, handle: &str, timeout: Duration) {
         if let Ok(d) = self.for_handle(handle) {
-            d.settle_captcha(handle, timeout);
+            d.settle_captcha(tab_handle(handle), timeout);
         }
     }
     fn captcha_challenge_region(&self, handle: &str, had_captcha_action: bool) -> Option<crate::vision::Region> {
-        self.for_handle(handle).ok()?.captcha_challenge_region(handle, had_captcha_action)
+        self.for_handle(handle).ok()?.captcha_challenge_region(tab_handle(handle), had_captcha_action)
     }
     fn has_file_chooser(&self, handle: &str) -> bool {
-        self.for_handle(handle).is_ok_and(|d| d.has_file_chooser(handle))
+        self.for_handle(handle).is_ok_and(|d| d.has_file_chooser(tab_handle(handle)))
     }
     fn has_live_user_cdp(&self) -> bool {
         self.existing_cdp().is_some()
     }
     fn shutdown(&self) {
-        if let Some(d) = self.bridge_cdp.lock().unwrap().clone() {
+        let drivers: Vec<_> = self.bridge_cdp.lock().unwrap().values().cloned().collect();
+        for d in drivers {
             d.shutdown();
         }
-        if let Some(d) = self.state.lock().unwrap().driver.clone() {
+        let driver = self.state.lock().unwrap().driver.clone();
+        if let Some(d) = driver {
             d.shutdown();
         }
     }
     fn export_session(&self, handle: &str) -> Result<SessionSnapshot, String> {
-        self.for_handle(handle)?.export_session(handle)
+        self.for_handle(handle)?.export_session(tab_handle(handle))
     }
     fn selection_text(&self, handle: &str) -> Result<String, String> {
-        self.for_handle(handle)?.selection_text(handle)
+        self.for_handle(handle)?.selection_text(tab_handle(handle))
     }
     fn resize(&self, handle: &str, spec: &crate::engine::ResizeSpec) -> Result<(), String> {
-        self.for_handle(handle)?.resize(handle, spec)
+        self.for_handle(handle)?.resize(tab_handle(handle), spec)
     }
-    fn downloads_list(&self) -> Result<String, String> {
-        self.preferred()?.downloads_list()
+    fn downloads_list(&self, handle: &str) -> Result<String, String> {
+        self.for_handle(handle)?.downloads_list(tab_handle(handle))
     }
-    fn downloads_since(&self, since: u64) -> (u64, Vec<String>) {
-        if let Some(d) = self.existing_bridge_cdp() {
-            return d.downloads_since(since);
-        }
-        if let Some(d) = self.existing_cdp() {
-            return d.downloads_since(since);
-        }
-        (since, Vec::new())
+    fn downloads_since(&self, handle: &str, since: u64) -> (u64, Vec<String>) {
+        self.for_handle(handle).map(|d| d.downloads_since(tab_handle(handle), since)).unwrap_or_default()
     }
 }
 
@@ -1786,6 +2167,250 @@ mod tests {
         assert!(validate_nav_url("https://example.com/\r\nx").is_err());
         assert!(validate_nav_url("java\tscript:alert(1)").is_err());
         assert!(validate_nav_url("").is_err());
+    }
+
+    #[test]
+    fn evaluated_objects_keep_their_storage_and_undefined_remains_null() {
+        let reply = json!({"result": {"value": {"els": [["k", "btn", "Купить"]]}}});
+        let rows = reply["result"]["value"]["els"].as_array().unwrap().as_ptr();
+        let value = eval_value(reply);
+        assert_eq!(rows, value["els"].as_array().unwrap().as_ptr());
+        assert_eq!(eval_value(json!({"result": {"value": false}})), json!(false));
+        for reply in [json!({"result": {"type": "undefined"}}), json!({"result": []}), json!(null)] {
+            assert_eq!(eval_value(reply), Value::Null);
+        }
+    }
+
+    #[test]
+    fn navigation_during_agent_install_discards_the_old_context() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done, hold) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap().0;
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            for (frame, ctx) in [("old", 1), ("new", 2)] {
+                let read = |msg: tungstenite::Message| serde_json::from_str::<Value>(msg.to_text().unwrap()).unwrap();
+                let create = read(ws.read().unwrap());
+                assert_eq!(create["params"]["frameId"], frame);
+                let world = json!({"id": create["id"], "result": {"executionContextId": ctx}});
+                ws.send(tungstenite::Message::text(world.to_string())).unwrap();
+                let install = read(ws.read().unwrap());
+                assert_eq!(install["params"]["contextId"], ctx);
+                if ctx == 1 {
+                    let event = json!({"sessionId": "s", "method": "Page.frameNavigated", "params": {"frame": {"id": "new"}}});
+                    ws.send(tungstenite::Message::text(event.to_string())).unwrap();
+                }
+                let reply = json!({"id": install["id"], "result": {}});
+                ws.send(tungstenite::Message::text(reply.to_string())).unwrap();
+            }
+            let _ = hold.recv_timeout(Duration::from_secs(5));
+        });
+        let d = WebDriver::app_cdp(Config::default(), port, "/test".into()).unwrap();
+        let cdp = d.cdp().unwrap();
+        let ps = cdp.add_page("s", "7");
+        ps.data.lock().unwrap().main_frame = "old".into();
+        assert_eq!(d.context(&cdp, "s", &ps).unwrap(), 2);
+        assert_eq!(ps.data.lock().unwrap().context, Some(2));
+        done.send(()).unwrap();
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn iframe_reload_during_agent_install_discards_the_old_world() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done, hold) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap().0;
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut world = 0;
+            loop {
+                let msg = ws.read().unwrap();
+                let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                let frame = json!({"id": "child", "parentId": "main", "url": "https://b.test/"});
+                let result = match req["method"].as_str().unwrap() {
+                    "Page.getFrameTree" => json!({"frameTree": {
+                        "frame": {"url": "https://a.test/"}, "childFrames": [{"frame": frame}]
+                    }}),
+                    "Page.createIsolatedWorld" => {
+                        world += 1;
+                        json!({"executionContextId": world})
+                    }
+                    "Runtime.evaluate" => {
+                        if world == 1 {
+                            let event = json!({"sessionId": "s", "method": "Page.frameNavigated", "params": {"frame": frame}});
+                            ws.send(tungstenite::Message::text(event.to_string())).unwrap();
+                        }
+                        json!({})
+                    }
+                    other => panic!("unexpected {other}"),
+                };
+                let reply = json!({"id": req["id"], "result": result});
+                ws.send(tungstenite::Message::text(reply.to_string())).unwrap();
+                if world == 2 && req["method"] == "Runtime.evaluate" { break; }
+            }
+            let _ = hold.recv_timeout(Duration::from_secs(5));
+        });
+        let d = WebDriver::app_cdp(Config::default(), port, "/test".into()).unwrap();
+        let cdp = d.cdp().unwrap();
+        let ps = cdp.add_page("s", "7");
+        d.sync_inproc_subframes(&cdp, "s", &ps);
+        assert_eq!(d.subframe_context(&cdp, &ps, "child").unwrap(), ("s".into(), 2));
+        assert_eq!(ps.data.lock().unwrap().subframes["child"].context, Some(2));
+        done.send(()).unwrap();
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn detach_during_frame_sync_cannot_restore_an_obsolete_iframe() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap().0;
+            stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            for attempt in 0..2 {
+                let msg = ws.read().unwrap();
+                let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                assert_eq!(req["method"], "Page.getFrameTree");
+                let mut tree = json!({"frame": {"url": "https://a.test/"}});
+                if attempt == 0 {
+                    tree["childFrames"] = json!([{"frame": {"id": "gone", "url": "https://b.test/"}}]);
+                    let event = json!({"sessionId": "s", "method": "Page.frameDetached", "params": {"frameId": "gone"}});
+                    ws.send(tungstenite::Message::text(event.to_string())).unwrap();
+                }
+                let reply = json!({"id": req["id"], "result": {"frameTree": tree}});
+                ws.send(tungstenite::Message::text(reply.to_string())).unwrap();
+            }
+        });
+        let d = WebDriver::app_cdp(Config::default(), port, "/test".into()).unwrap();
+        let cdp = d.cdp().unwrap();
+        let ps = cdp.add_page("s", "7");
+        d.sync_inproc_subframes(&cdp, "s", &ps);
+        assert!(ps.data.lock().unwrap().frames_dirty);
+        assert!(!ps.data.lock().unwrap().subframes.contains_key("gone"));
+        d.sync_inproc_subframes(&cdp, "s", &ps);
+        assert!(!ps.data.lock().unwrap().frames_dirty);
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn failed_page_setup_detaches_and_preserves_history_for_retry() {
+        for failure in ["Page.enable", "Page.getFrameTree"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let peer = std::thread::spawn(move || {
+                let stream = listener.accept().unwrap().0;
+                stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut ws = tungstenite::accept(stream).unwrap();
+                loop {
+                    let msg = ws.read().unwrap();
+                    let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                    let method = req["method"].as_str().unwrap();
+                    let mut reply = json!({"id": req["id"]});
+                    match method {
+                        "Target.attachToTarget" => reply["result"] = json!({"sessionId": "s"}),
+                        "Target.detachFromTarget" => {
+                            assert_eq!(req["params"]["sessionId"], "s");
+                            return;
+                        }
+                        m if m == failure => reply["error"] = json!({"message": "setup failed"}),
+                        _ => reply["result"] = json!({}),
+                    }
+                    ws.send(tungstenite::Message::text(reply.to_string())).unwrap();
+                }
+            });
+            let d = WebDriver::app_cdp(Config::default(), port, "/test".into()).unwrap();
+            let cdp = d.cdp().unwrap();
+            d.archived.lock().unwrap().insert("7".into(), cdp::ArchivedPage { net_seq: 42, ..Default::default() });
+            assert!(d.attach("7").err().unwrap().contains("setup failed"));
+            assert!(cdp.page("s").is_none());
+            assert!(!d.last_use.lock().unwrap().contains_key("7"));
+            assert_eq!(d.archived.lock().unwrap()["7"].net_seq, 42);
+            peer.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn forgetting_a_busy_tab_does_not_lock_other_profiles() {
+        let user = Arc::new(UserBrowserDriver::new(Config::default()));
+        let driver = WebDriver::new(Config::default());
+        let target = driver.target_lock("7");
+        let busy = target.lock().unwrap();
+        user.bridge_cdp.lock().unwrap().insert(3, driver);
+        let other = user.clone();
+        let cleanup = std::thread::spawn(move || other.forget("b3:7"));
+        let start = Instant::now();
+        while Arc::strong_count(&target) < 3 && start.elapsed() < Duration::from_secs(3) {
+            std::thread::yield_now();
+        }
+        let waiting = Arc::strong_count(&target) == 3;
+        let available = user.bridge_cdp.try_lock().is_ok();
+        drop(busy);
+        cleanup.join().unwrap();
+        assert!(waiting, "cleanup never reached the busy tab");
+        assert!(available, "waiting for one tab blocked the profile registry");
+    }
+
+    #[test]
+    fn confirmed_close_releases_the_page_without_a_detach_event() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done, hold) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap().0;
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            for success in [false, true] {
+                let msg = ws.read().unwrap();
+                let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                assert_eq!(req["method"], "Target.closeTarget");
+                let reply = json!({"id": req["id"], "result": {"success": success}});
+                ws.send(tungstenite::Message::text(reply.to_string())).unwrap();
+            }
+            let _ = hold.recv_timeout(Duration::from_secs(5));
+        });
+        let d = WebDriver::app_cdp(Config::default(), port, "/test".into()).unwrap();
+        let cdp = d.cdp().unwrap();
+        let ps = cdp.add_page("s", "7");
+        d.opened.lock().unwrap().insert("7".into());
+        d.sessions.lock().unwrap().insert("7".into(), "s".into());
+        d.last_use.lock().unwrap().insert("7".into(), Instant::now());
+        assert!(d.close("7").is_err());
+        assert!(cdp.page("s").is_some());
+        assert!(d.opened.lock().unwrap().contains("7"));
+        d.close("7").unwrap();
+        assert!(cdp.page("s").is_none());
+        assert!(ps.data.lock().unwrap().closed);
+        assert!(d.sessions.lock().unwrap().is_empty());
+        assert!(d.last_use.lock().unwrap().is_empty());
+        assert!(d.target_locks.lock().unwrap().is_empty());
+        done.send(()).unwrap();
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn forgetting_a_closed_tab_reclaims_state_even_after_session_removal() {
+        let d = WebDriver::new(Config::default());
+        let other = d.target_lock("other");
+        for tab in ["closed", "other"] {
+            d.last_use.lock().unwrap().insert(tab.into(), Instant::now());
+            d.action_notes.lock().unwrap().insert(tab.into(), "scroll".into());
+            d.archived.lock().unwrap().insert(tab.into(), Default::default());
+        }
+        d.forget("closed");
+        assert_eq!(d.last_use.lock().unwrap().len(), 1);
+        assert_eq!(d.action_notes.lock().unwrap().len(), 1);
+        assert_eq!(d.archived.lock().unwrap().len(), 1);
+        assert!(!d.target_locks.lock().unwrap().contains_key("closed"));
+        d.forget("other");
+        assert!(Arc::ptr_eq(&other, &d.target_lock("other")), "a concurrent caller still holds this lock");
+        drop(other);
+        d.forget("other");
+        assert!(d.target_locks.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -1902,6 +2527,30 @@ mod tests {
         let cplan = WebDriver::drag_trajectory((100.0, 150.0), (395.0, 150.0), None, true, Some((400.0, 300.0)), 99);
         assert!(cplan.moves.iter().all(|((x, y), _)| (1.0..=399.0).contains(x) && (1.0..=299.0).contains(y)));
         assert!((1.0..=399.0).contains(&cplan.end_pos.0));
+    }
+
+    #[test]
+    fn upload_store_checks_distinguish_project_folders_from_credentials() {
+        let root = std::env::temp_dir().join(format!("cua-upload-stores-{}", std::process::id()));
+        let fixture = |rel: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, b"x").unwrap();
+            parse_upload_paths(&path.to_string_lossy())
+        };
+        for rel in ["notes/vault/diagram.png", "project/protect/test.txt", "docs/credentials/guide.md"] {
+            assert_eq!(fixture(rel).unwrap().len(), 1, "{rel}");
+        }
+        for rel in [
+            "Microsoft/Vault/data", "Microsoft/Protect/SID/key", "MICROSOFT/Credentials/entry",
+            ".aws/credentials", ".azure/msal_token_cache.json", ".config/gcloud/credentials.db",
+            "AppData/Roaming/gcloud/application_default_credentials.json", ".local/share/keyrings/login.keyring",
+            "Library/Keychains/login.keychain-db", "notes/vault/.env", "project/protect/.env.local",
+            "docs/credentials/passwords.json",
+        ] {
+            assert!(fixture(rel).is_err(), "{rel}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

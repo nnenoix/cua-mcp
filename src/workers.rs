@@ -322,6 +322,21 @@ pub fn is_cancelled() -> bool {
     CANCEL.with(|c| c.borrow().as_ref().is_some_and(|f| f.load(Ordering::Acquire)))
 }
 
+pub(crate) fn wait_reply<T>(
+    rx: &std::sync::mpsc::Receiver<T>, timeout: std::time::Duration, cancellable: bool,
+) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+    use std::sync::mpsc::RecvTimeoutError;
+    if !cancellable { return rx.recv_timeout(timeout); }
+    let start = std::time::Instant::now();
+    loop {
+        let left = timeout.saturating_sub(start.elapsed());
+        match rx.recv_timeout(left.min(std::time::Duration::from_millis(50))) {
+            Err(RecvTimeoutError::Timeout) if !is_cancelled() && start.elapsed() < timeout => {}
+            r => return r,
+        }
+    }
+}
+
 /// JSON-RPC id key of the tool call running on this thread (used to target HTTP SSE streams).
 pub fn current_req_key() -> Option<String> {
     REQ_KEY.with(|r| r.borrow().clone())
@@ -402,6 +417,27 @@ mod tests {
         assert_eq!(settled(p), Stats { active: 0, peak: 2, limit: 2, queued: 0 });
         p.reset_peak();
         assert_eq!(p.stats().peak, 0);
+    }
+
+    #[test]
+    fn a_ready_reply_accepts_even_an_unrepresentable_deadline() {
+        let (tx, rx) = mpsc::channel();
+        tx.send(7).unwrap();
+        assert_eq!(wait_reply(&rx, Duration::MAX, true), Ok(7));
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_ten_minute_wait() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _ctx = install_call_context(cancel.clone(), "long".into());
+        let (_tx, rx) = std::sync::mpsc::channel::<()>();
+        let start = std::time::Instant::now();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            cancel.store(true, Ordering::Release);
+        });
+        assert!(wait_reply(&rx, Duration::from_secs(600), true).is_err());
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 
     #[test]

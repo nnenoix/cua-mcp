@@ -15,36 +15,36 @@ pub fn list() -> Value {
         json!(["boxes", "ocr", "crop"])
     };
     let vision_mode_desc = if has_detect {
-        "crop <=1280px; detect=YOLO"
+        "crop default 1280; detect=YOLO"
     } else {
-        "crop <=1280px"
+        "crop default 1280"
     };
     let step_props = json!({
         "op": {"type": "string", "enum": Op::ALL},
         "target_id": {"type": "string"},
         "id": {"type": "integer"},
         "name": {"type": "string", "description": "Label (waits 2s)"},
-        "x": {"type": "number", "description": "Px X/dx"},
-        "y": {"type": "number", "description": "Px Y/dy"},
+        "x": {"type": "number"},
+        "y": {"type": "number"},
         "to_id": {"type": "integer"},
         "to_name": {"type": "string"},
         "to_x": {"type": "number", "description": "Dest X/dx (key:rel)"},
         "to_y": {"type": "number", "description": "Dest Y/dy"},
         "path": {"type": "array", "description": "[[x,y],...]", "items": {"type": "array", "items": {"type": "number"}}},
-        "text": {"type": "string", "description": "Text/option/path/URL|back|forward|reload/var"},
+        "text": {"type": "string", "description": "Text/path/URL/var/JS; parse query"},
         "key": {"type": "string", "description": "Chords/Down*5; type: clear|keys|gen_password|saved_password|paste_file|drop_file|Enter; click: mods|triple|back|forward|warp; drag: rel; clipboard: paste"},
-        "timeout_ms": {"type": "integer", "description": "Ms (0=no settle)"},
+        "timeout_ms": {"type": "integer"},
         "expect": {"type": "string", "description": "text:|notext:|url:|title:|exists:id|gone:id|value:id=|changed|pixel_changed|pixel:x,y,w,h"},
-        "if_text": {"type": "string", "description": "Run if text"},
-        "if_not_text": {"type": "string", "description": "Skip if text"},
-        "optional": {"type": "boolean", "description": "Ignore fail"},
+        "if_text": {"type": "string"},
+        "if_not_text": {"type": "string"},
+        "optional": {"type": "boolean"},
         "repeat": {"type": "integer", "description": "1..25"},
         "until": {"type": "string", "description": "Stop expect"}
     });
     json!([
         {
             "name": "target",
-            "description": "Manage t* tabs, u* user tabs, c* CDP, w* windows, s* isolated.",
+            "description": "t* tabs, u* Chrome, c* CDP, w* windows, s* isolated",
             "annotations": {"readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": true},
             "inputSchema": {
                 "type": "object",
@@ -54,9 +54,9 @@ pub fn list() -> Value {
                     "target_ids": {"type": "array", "items": {"type": "string"}},
                     "url": {"type": "string", "description": "URL or 127.0.0.1:port"},
                     "urls": {"type": "array", "items": {"type": "string"}, "description": "<=12"},
-                    "read": {"type": "boolean", "description": "Initial read"},
+                    "read": {"type": "boolean"},
                     "browser": {"type": "string", "enum": ["agent", "user"], "description": "user=live Chrome"},
-                    "group": {"type": "string", "description": "Tab group"},
+                    "group": {"type": "string"},
                     "app": {"type": "string", "description": "exe/name/AppID"},
                     "apps": {"type": "array", "items": {"type": "string"}, "description": "<=8"},
                     "args": {"type": "string"},
@@ -69,22 +69,22 @@ pub fn list() -> Value {
         },
         {
             "name": "observe",
-            "description": "UI tree [id] role \"name\" =val (rev N); delta+errors on repeat.",
+            "description": "UI [id] role/name/value, delta or parse JSON",
             "annotations": {"readOnlyHint": true, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false},
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_id": {"type": "string"},
                     "target_ids": {"type": "array", "items": {"type": "string"}, "description": "<=12"},
-                    "mode": {"type": "string", "enum": ["auto", "full", "all", "text", "layout", "console"]},
-                    "find": {"type": "string", "description": "Filter or text scope"}
+                    "mode": {"type": "string", "enum": ["auto", "full", "all", "text", "layout", "console", "styles", "parse"]},
+                    "find": {"type": "string", "description": "Filter/scope; parse: auto, links[:filter], tables[:CSS], meta, json, media[:filter], items, CSS or row | field=sel@attr,..."}
                 },
                 "required": []
             }
         },
         {
             "name": "act",
-            "description": "Run steps without focus steal; returns delta, text, errors.",
+            "description": "Background steps. parse: text=find query (items), repeat pages, key up/down, timeout_ms settle.",
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true},
             "inputSchema": {
                 "type": "object",
@@ -114,6 +114,7 @@ pub fn list() -> Value {
                 "properties": {
                     "target_id": {"type": "string"},
                     "mode": {"type": "string", "enum": vision_modes, "description": vision_mode_desc},
+                    "max_side": {"type": "integer", "description": "256..1920"},
                     "region": {"type": "string", "description": "x,y,w,h"}
                 },
                 "required": ["target_id", "mode"]
@@ -121,14 +122,14 @@ pub fn list() -> Value {
         },
         {
             "name": "net",
-            "description": "Tab network/downloads & cookie fetch (allowlisted).",
+            "description": "Network. get filter: term|json; block/mock/cookies",
             "annotations": {"readOnlyHint": false, "destructiveHint": true, "idempotentHint": false, "openWorldHint": true},
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "target_id": {"type": "string"},
-                    "action": {"type": "string", "enum": ["list", "get", "fetch", "downloads"]},
-                    "n": {"type": "integer", "description": "Index"},
+                    "action": {"type": "string", "enum": ["list", "get", "fetch", "downloads", "block", "mock", "cookies"]},
+                    "n": {"type": "integer", "description": "Index/status"},
                     "url": {"type": "string"},
                     "method": {"type": "string"},
                     "body": {"type": "string"},
@@ -206,10 +207,22 @@ mod tests {
     }
 
     #[test]
+    fn parse_is_read_only_on_observe_and_advertised_on_act() {
+        let tools = list();
+        assert_eq!(tools[1]["annotations"]["readOnlyHint"], true);
+        let observe = &tools[1]["inputSchema"]["properties"];
+        let step = &tools[2]["inputSchema"]["properties"]["steps"]["items"]["properties"];
+        for values in [&observe["mode"]["enum"], &step["op"]["enum"]] {
+            assert!(values.as_array().unwrap().iter().any(|v| v == "parse"));
+        }
+    }
+
+    #[test]
     fn schemas_fit_the_token_budget() {
         // Conservative estimate: 1 token per 3 bytes of compact JSON.
         let bytes = serde_json::to_string(&list()).unwrap().len();
-        assert!(bytes / 3 <= 1800, "schemas ~{} tokens ({bytes} bytes)", bytes / 3);
+        eprintln!("MCP schemas: {bytes} bytes, ~{} tokens", bytes / 3);
+        assert!(bytes <= 5400, "schemas ~{} tokens ({bytes} bytes)", bytes / 3);
     }
 
     #[test]

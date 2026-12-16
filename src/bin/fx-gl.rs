@@ -1,6 +1,7 @@
 //! Test fixture: an OpenGL window (WGL, legacy immediate mode) with no child controls and no
 //! accessibility; its text is drawn with font display lists, so only pixels show what is on it.
 //! Clicks are handled by coordinates, in physical pixels (per-monitor DPI aware).
+#![cfg(windows)]
 #![windows_subsystem = "windows"]
 
 use std::sync::Mutex;

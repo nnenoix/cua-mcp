@@ -497,9 +497,13 @@ impl Driver for AppCdpDriver {
         self.drv_for(port)?.net_list(tid, filter)
     }
 
-    fn net_body(&self, handle: &str, n: u64) -> Result<(String, String), String> {
+    fn net_body(&self, handle: &str, n: u64) -> Result<(crate::web::cdp::NetEntry, String), String> {
         let (port, tid) = Self::split(handle)?;
         self.drv_for(port)?.net_body(tid, n)
+    }
+    fn net_grep(&self, handle: &str, query: &str, tab: Option<&str>, cfg: &crate::config::Config) -> Result<String, String> {
+        let (port, tid) = Self::split(handle)?;
+        self.drv_for(port)?.net_grep(tid, query, tab, cfg)
     }
 
     fn net_fetch(&self, handle: &str, url: &str, method: &str, headers: &str, body: &str) -> Result<(String, String), String> {
@@ -538,6 +542,26 @@ impl Driver for AppCdpDriver {
     fn layout(&self, handle: &str, id: &str) -> Result<Option<String>, String> {
         let (port, tid) = Self::split(handle)?;
         self.drv_for(port)?.layout(tid, id)
+    }
+
+    fn parse(&self, handle: &str, query: &str) -> Result<crate::engine::ParseView, String> {
+        let (port, tid) = Self::split(handle)?;
+        self.drv_for(port)?.parse(tid, query)
+    }
+
+    fn parse_scroll(&self, handle: &str, at: Option<&crate::engine::Pointer>, up: bool) -> Result<bool, String> {
+        let (port, tid) = Self::split(handle)?;
+        self.drv_for(port)?.parse_scroll(tid, at, up)
+    }
+
+    fn styles(&self, handle: &str, find: Option<&str>) -> Result<Option<String>, String> {
+        let (port, tid) = Self::split(handle)?;
+        self.drv_for(port)?.styles(tid, find)
+    }
+
+    fn eval_page(&self, handle: &str, code: &str, host: Option<&str>, timeout: Duration) -> Result<String, String> {
+        let (port, tid) = Self::split(handle)?;
+        self.drv_for(port)?.eval_page(tid, code, host, timeout)
     }
 
     fn errors_since(&self, handle: &str, since: u64) -> (u64, Vec<String>) {

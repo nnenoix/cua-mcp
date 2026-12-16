@@ -23,12 +23,14 @@ pub enum Op {
     Assert,
     Read,
     Clipboard,
+    Eval,
+    Parse,
 }
 
 impl Op {
-    pub const ALL: [&'static str; 19] = [
+    pub const ALL: [&'static str; 21] = [
         "click", "dblclick", "rclick", "mclick", "hover", "drag", "mouse_down", "mouse_up", "type", "key", "key_down",
-        "key_up", "scroll", "select", "navigate", "wait_for", "assert", "read", "clipboard",
+        "key_up", "scroll", "select", "navigate", "wait_for", "assert", "read", "clipboard", "eval", "parse",
     ];
 
     fn parse(s: &str) -> Option<Op> {
@@ -52,6 +54,8 @@ impl Op {
             "assert" => Op::Assert,
             "read" => Op::Read,
             "clipboard" => Op::Clipboard,
+            "eval" => Op::Eval,
+            "parse" => Op::Parse,
             _ => return None,
         })
     }
@@ -402,8 +406,11 @@ pub enum Action {
     /// Bounded settle / pause when `wait_for` is called with only `timeout_ms`.
     WaitSettle { ms: u64 },
     Assert { cond: Expect },
+    Eval { code: String, key: Option<String> },
     /// Capture compact visible text of the current view (or a scoped container) mid-batch.
     Read { label: Option<String>, at: Option<Point> },
+    /// Capture structured data before each optional page scroll.
+    Parse { query: String, at: Option<Point>, up: bool },
     /// Read (`text: None`) or write (`text: Some(...)`) the isolated session clipboard (with optional `paste`).
     Clipboard { text: Option<String>, paste: bool },
 }
@@ -449,6 +456,7 @@ impl Step {
             | Action::MouseDown { at: Point::Element(id), .. }
             | Action::MouseUp { at: Point::Element(id), .. }
             | Action::Wheel { at: Some(Point::Element(id)), .. }
+            | Action::Parse { at: Some(Point::Element(id)), .. }
             | Action::Read { at: Some(Point::Element(id)), .. } => v.push(*id),
             Action::Drag { from, to, .. } => {
                 if let Point::Element(id) = from {
@@ -494,6 +502,7 @@ impl Step {
             | Action::MouseDown { at: Point::Named(n), .. }
             | Action::MouseUp { at: Point::Named(n), .. }
             | Action::Wheel { at: Some(Point::Named(n)), .. }
+            | Action::Parse { at: Some(Point::Named(n)), .. }
             | Action::Read { at: Some(Point::Named(n)), .. } => Some(n),
             Action::Type { into: Some(ElemRef::Name(n)), .. }
             | Action::ScrollTo { at: ElemRef::Name(n) }
@@ -527,7 +536,7 @@ impl Step {
                     *at = Point::Element(id);
                 }
             }
-            Action::Wheel { at: Some(at), .. } | Action::Read { at: Some(at), .. } => {
+            Action::Wheel { at: Some(at), .. } | Action::Parse { at: Some(at), .. } | Action::Read { at: Some(at), .. } => {
                 if matches!(at, Point::Named(_)) {
                     *at = Point::Element(id);
                 }
@@ -556,7 +565,7 @@ impl Step {
                     *at = Point::Pixel(x, y);
                 }
             }
-            Action::Wheel { at: Some(at), .. } | Action::Read { at: Some(at), .. } => {
+            Action::Wheel { at: Some(at), .. } | Action::Parse { at: Some(at), .. } | Action::Read { at: Some(at), .. } => {
                 if matches!(at, Point::Named(_)) {
                     *at = Point::Pixel(x, y);
                 }
@@ -608,6 +617,7 @@ impl Step {
 }
 
 pub const MAX_STEPS: usize = 64;
+pub const MAX_WAIT_FOR_TIMEOUT_MS: u64 = 600_000;
 pub const MAX_TIMEOUT_MS: u64 = 120_000;
 
 fn get_str(v: &Value, k: &str) -> Option<String> {
@@ -871,7 +881,7 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
     let text = get_str(v, "text");
     let key = get_str(v, "key");
     let target_id = get_str(v, "target_id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-    let timeout_ms = v.get("timeout_ms").and_then(Value::as_u64).map(|t| t.min(MAX_TIMEOUT_MS));
+    let timeout_ms = v.get("timeout_ms").and_then(Value::as_u64).map(|t| t.min(if op == Op::WaitFor { MAX_WAIT_FOR_TIMEOUT_MS } else { MAX_TIMEOUT_MS }));
     let expect = match get_str(v, "expect") {
         Some(e) if !e.trim().is_empty() => Some(Expect::parse(&e)?),
         _ => None,
@@ -1038,7 +1048,7 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
             } else if let Some(n) = get_str(v, "name").filter(|s| !s.trim().is_empty()) {
                 Expect::Text(n)
             } else if let Some(ms) = timeout_ms {
-                return Ok(mk_step(Action::WaitSettle { ms: ms.min(10_000) }, None));
+                return Ok(mk_step(Action::WaitSettle { ms }, None));
             } else {
                 return Err("wait_for needs text, name, id, expect or timeout_ms".into());
             };
@@ -1047,6 +1057,22 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
         Op::Assert => {
             let cond = expect.clone().ok_or("assert needs expect")?;
             return Ok(mk_step(Action::Assert { cond }, None));
+        }
+        Op::Eval => Action::Eval {
+            code: text.filter(|v| !v.trim().is_empty()).ok_or("eval needs JavaScript in text")?,
+            key: key.filter(|v| !v.trim().is_empty()),
+        },
+        Op::Parse => {
+            let at = if ["id", "name", "x", "y"].iter().any(|k| !v[k].is_null()) {
+                Some(point(v, &op_s)?)
+            } else { None };
+            let up = match key.as_deref().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+                "" | "down" | "pagedown" | "pgdn" | "arrowdown" => false,
+                "up" | "pageup" | "pgup" | "arrowup" => true,
+                _ => return Err("parse key must be down, up, PageDown or PageUp".into()),
+            };
+            let query = text.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "items".into());
+            Action::Parse { query, at, up }
         }
         Op::Read => {
             let at = if let Some(r) = elem(v)? {
@@ -1321,7 +1347,11 @@ mod tests {
     fn wait_for_picks_condition() {
         let s = parse_step(&json!({"op":"wait_for","text":"Done","timeout_ms":999999})).unwrap();
         assert_eq!(s.action, Action::WaitFor { cond: Expect::Text("Done".into()) });
-        assert_eq!(s.timeout_ms, Some(MAX_TIMEOUT_MS));
+        assert_eq!(s.timeout_ms, Some(MAX_WAIT_FOR_TIMEOUT_MS));
+        for (op, ms) in [("wait_for", 240_000), ("read", 120_000)] {
+            let step = parse_step(&json!({"op":op,"text":"done","timeout_ms":240000})).unwrap();
+            assert_eq!(step.timeout_ms, Some(ms));
+        }
         let s = parse_step(&json!({"op":"wait_for","id":4})).unwrap();
         assert_eq!(s.action, Action::WaitFor { cond: Expect::Exists(4) });
         let s = parse_step(&json!({"op":"wait_for","name":"Get cookies"})).unwrap();

@@ -1,11 +1,9 @@
 //! HUD checks: marks follow the agent's actions, the overlay never takes focus or clicks, it hides
-//! for games, and what it costs per step. `hudshots` renders the color variants for the user.
+//! for games, and what it costs per step.
 
 use std::time::{Duration, Instant};
 
 use cua_mcp::client::{Client, Elicit};
-use cua_mcp::engine::Frame;
-use cua_mcp::hud::paint;
 use serde_json::{Value, json};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -13,7 +11,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WindowFromPoint,
 };
 
-use super::{Report, TestInstance, kill_pid, save_frame, stats, status, watchdog};
+use super::{Report, TestInstance, kill_pid, stats, status, watchdog};
 
 fn hud_of(c: &Client) -> Value {
     status(c)["hud"].clone()
@@ -224,91 +222,4 @@ pub fn hud() -> i32 {
         if v.is_empty() { format!("{} fg changes, all user-caused", w.fg.len()) } else { v.join("; ") },
     );
     r.finish()
-}
-
-/// Opaque background + premultiplied HUD layer.
-fn composite(bg: &Frame, hud: &paint::Canvas) -> Frame {
-    let mut out = bg.clone();
-    for (o, h) in out.bgra.chunks_exact_mut(4).zip(hud.px.chunks_exact(4)) {
-        let inv = 255 - h[3] as u32;
-        for i in 0..3 {
-            o[i] = (h[i] as u32 + o[i] as u32 * inv / 255).min(255) as u8;
-        }
-        o[3] = 255;
-    }
-    out
-}
-
-fn crop(f: &Frame, x: i32, y: i32, w: i32, h: i32) -> Frame {
-    let mut bgra = vec![255u8; (w * h * 4) as usize];
-    for row in 0..h {
-        for col in 0..w {
-            let (sx, sy) = (x + col, y + row);
-            if sx >= 0 && sy >= 0 && (sx as u32) < f.width && (sy as u32) < f.height {
-                let s = ((sy as u32 * f.width + sx as u32) * 4) as usize;
-                let d = ((row * w + col) * 4) as usize;
-                bgra[d..d + 4].copy_from_slice(&f.bgra[s..s + 4]);
-            }
-        }
-    }
-    Frame { width: w as u32, height: h as u32, bgra }
-}
-
-fn side_by_side(parts: &[Frame], gap: u32) -> Frame {
-    let h = parts.iter().map(|p| p.height).max().unwrap_or(0);
-    let w = parts.iter().map(|p| p.width).sum::<u32>() + gap * parts.len().saturating_sub(1) as u32;
-    let mut bgra = vec![255u8; (w * h * 4) as usize];
-    let mut x0 = 0;
-    for p in parts {
-        for y in 0..p.height {
-            let s = (y * p.width * 4) as usize;
-            let d = ((y * w + x0) * 4) as usize;
-            bgra[d..d + (p.width * 4) as usize].copy_from_slice(&p.bgra[s..s + (p.width * 4) as usize]);
-        }
-        x0 += p.width + gap;
-    }
-    Frame { width: w, height: h, bgra }
-}
-
-/// Render every HUD color variant over the real fx-win32 window at a real mark.
-pub fn hudshots(dir: &str) -> i32 {
-    let _ = std::fs::create_dir_all(dir);
-    let ti = TestInstance::new("hudshot");
-    let c = ti.client(Elicit::Accept).expect("client");
-    let Some(wid) = launch(&c) else { return 1 };
-    let _ = click_add(&c, &wid);
-    let (_, h, _) = wait_hud(&c, 500, |h| h["marks"] == 1);
-    let Some(fx) = fixture_window() else { return 1 };
-    let bg = match cua_mcp::vision::capture_window(fx) {
-        Ok(f) => f,
-        Err(e) => {
-            eprintln!("capture: {e}");
-            return 1;
-        }
-    };
-    let (cx, cy, _, _) = cua_mcp::win::client_rect_screen(fx).unwrap_or_default();
-    let (px, py) = point_of(&h);
-    let rc = &h["last"]["rect"];
-    let n = |i: usize| rc[i].as_f64().unwrap_or(0.0) as f32;
-    let (rx, ry) = (n(0) - cx as f32, n(1) - cy as f32);
-    let scale = cua_mcp::hud::monitor_scale(px, py);
-    let mut crops = Vec::new();
-    for (name, st) in paint::STYLES {
-        // Mid-click: box, ghost cursor and the ripple.
-        let scene = paint::Scene {
-            rect: Some([rx, ry, rx + n(2), ry + n(3)]),
-            cursor: Some(((px - cx) as f32, (py - cy) as f32)),
-            ripple: Some(0.4),
-            scale,
-        };
-        let out = composite(&bg, &paint::render(&scene, bg.width as i32, bg.height as i32, &st));
-        save_frame(&out, &format!("{dir}/hud-{name}.png"));
-        let (w, ht) = ((300.0 * scale) as i32, (150.0 * scale) as i32);
-        let x0 = ((px - cx) - w / 3).clamp(0, (bg.width as i32 - w).max(0));
-        let y0 = ((py - cy) - ht / 2).clamp(0, (bg.height as i32 - ht).max(0));
-        crops.push(crop(&out, x0, y0, w, ht));
-    }
-    save_frame(&side_by_side(&crops, 12), &format!("{dir}/hud-variants.png"));
-    finish_instance(c, &wid);
-    0
 }

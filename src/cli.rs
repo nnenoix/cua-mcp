@@ -6,7 +6,7 @@ use crate::config::Config;
 use crate::engine::{Drivers, Engine};
 use crate::master::Instance;
 
-pub const USAGE: &str = "usage: cua-mcp [stdio | serve-stdio | master | restart | doctor | logs | child ... | extension install | browser login [url] | session-agent | token | --version]
+pub const USAGE: &str = "usage: cua-mcp [stdio | serve-stdio | master | restart | doctor | logs | trace | child ... | extension install | browser login [url] | session-agent | token | --version]
   (no args) / stdio   MCP over stdio, proxied to the shared detached master (started on demand)
   serve-stdio         MCP over stdio served in this process (no master, no child session)
   master              the shared master: named pipe + Streamable HTTP on 127.0.0.1
@@ -14,6 +14,8 @@ pub const USAGE: &str = "usage: cua-mcp [stdio | serve-stdio | master | restart 
   doctor              diagnose Windows 11 environment, Chrome/Edge, MV3 bridge, master, child session and logs
   logs [--tail N] [--errors] [--slow MS]
                       inspect recent tool call traces from logs/tools.jsonl with latency stats
+  trace [--last N] [--out trace.html]
+                      render a self-contained HTML Flight Recorder timeline from logs/tools.jsonl
   extension install   write the silent MV3 Chrome/Edge bridge (no debugger banner) and register
                       its Native Messaging host (--id <ext_id> adds an extra extension id)
   browser login [url] open the persistent agent Chrome profile visibly once so you can sign in to
@@ -39,6 +41,8 @@ pub const USAGE: &str = "usage: cua-mcp [stdio | serve-stdio | master | restart 
   net allow <host>    allow non-GET net fetch on <host> without elicitation (config.json)
   net remove <host>   remove <host> from net_write_allowlist
   net list            show net_write_allowlist
+  eval allow|deny <host>  manage page JavaScript permissions
+  eval list           show eval_allowlist
   captcha allow [id]  allow CAPTCHA interaction for the whole lifetime of live session(s)
   captcha revoke [id] revoke CAPTCHA permission from live session(s)
   captcha list        show live sessions and their CAPTCHA permission state
@@ -569,50 +573,31 @@ pub fn run(args: Vec<String>) -> i32 {
                 }
             }
         }
-        Some("net") => {
+        Some(cmd @ ("net" | "eval")) => {
             let dir = crate::config::data_dir();
-            match args.get(1).map(String::as_str) {
-                Some("allow") => match args.get(2) {
-                    Some(host) => match crate::config::update_host_allowlist(&dir, "net_write_allowlist", host, true) {
-                        Ok(list) => {
-                            println!("net_write_allowlist: {}", list.join(", "));
-                            println!("config: {}", dir.join("config.json").display());
-                            0
-                        }
-                        Err(e) => {
-                            eprintln!("{e}");
-                            1
-                        }
-                    },
-                    None => {
-                        eprintln!("usage: cua-mcp net allow <domain>");
-                        2
-                    }
-                },
-                Some("remove") => match args.get(2) {
-                    Some(host) => match crate::config::update_host_allowlist(&dir, "net_write_allowlist", host, false) {
-                        Ok(list) => {
-                            println!("net_write_allowlist: {}", if list.is_empty() { "(empty)".into() } else { list.join(", ") });
-                            0
-                        }
-                        Err(e) => {
-                            eprintln!("{e}");
-                            1
-                        }
-                    },
-                    None => {
-                        eprintln!("usage: cua-mcp net remove <domain>");
-                        2
-                    }
-                },
-                Some("list") | None => {
-                    let list = crate::config::read_string_list(&dir, "net_write_allowlist");
-                    println!("net_write_allowlist: {}", if list.is_empty() { "(empty)".into() } else { list.join(", ") });
+            let key = if cmd == "eval" { "eval_allowlist" } else { "net_write_allowlist" };
+            let result = match args.get(1).map(String::as_str) {
+                Some(op @ ("allow" | "deny" | "remove")) => {
+                    let Some(host) = args.get(2) else {
+                        eprintln!("usage: cua-mcp {cmd} {op} <domain>");
+                        return 2;
+                    };
+                    crate::config::update_host_allowlist(&dir, key, host, op == "allow")
+                }
+                Some("list") | None => Ok(crate::config::read_string_list(&dir, key)),
+                Some(other) => {
+                    eprintln!("unknown {cmd} command '{other}' (use allow, deny, list)");
+                    return 2;
+                }
+            };
+            match result {
+                Ok(list) => {
+                    println!("{key}: {}", if list.is_empty() { "(empty)".into() } else { list.join(", ") });
                     0
                 }
-                Some(other) => {
-                    eprintln!("unknown net command '{other}' (use allow, remove, list)");
-                    2
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
                 }
             }
         }
@@ -800,6 +785,7 @@ pub fn run(args: Vec<String>) -> i32 {
         Some("onnx-detect") => crate::vision::detect::serve(&args[1..]),
         Some("doctor") => run_doctor(&inst),
         Some("logs") => show_logs(&args[1..]),
+        Some("trace") => export_trace(&args[1..]),
         Some("token") => match crate::transport::http::token() {
             Ok(t) => {
                 let cfg = Config::load();
@@ -895,6 +881,225 @@ fn show_logs(args: &[String]) -> i32 {
         path.display()
     );
     0
+}
+
+fn export_trace(args: &[String]) -> i32 {
+    use serde_json::Value;
+
+    let last = flag(args, "--last").and_then(|s| s.parse::<usize>().ok()).unwrap_or(200);
+    let out_path = flag(args, "--out")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("trace.html"));
+    let src = crate::log::trace_path();
+    let text = match std::fs::read_to_string(&src) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("no tool trace yet at {}", src.display());
+            return 1;
+        }
+        Err(e) => {
+            eprintln!("read {}: {e}", src.display());
+            return 1;
+        }
+    };
+    let mut rows: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect();
+    if rows.is_empty() {
+        eprintln!("no valid JSONL entries in {}", src.display());
+        return 1;
+    }
+    let start = rows.len().saturating_sub(last.max(1));
+    let slice = &rows.drain(start..).collect::<Vec<_>>();
+    let html = render_trace_html(slice, &src.display().to_string());
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    match std::fs::write(&out_path, html) {
+        Ok(()) => {
+            println!("wrote {} trace events -> {}", slice.len(), out_path.display());
+            0
+        }
+        Err(e) => {
+            eprintln!("write {}: {e}", out_path.display());
+            1
+        }
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+pub(crate) fn render_trace_html(rows: &[serde_json::Value], source: &str) -> String {
+    let total = rows.len();
+    let errs = rows.iter().filter(|v| !v["ok"].as_bool().unwrap_or(true)).count();
+    let mut ms_vals: Vec<u64> = rows.iter().map(|v| v["ms"].as_u64().unwrap_or(0)).collect();
+    ms_vals.sort_unstable();
+    let p50 = ms_vals.get(ms_vals.len() / 2).copied().unwrap_or(0);
+    let p95 = if ms_vals.is_empty() { 0 } else { ms_vals[((ms_vals.len() * 95) / 100).min(ms_vals.len() - 1)] };
+    let max_ms = ms_vals.last().copied().unwrap_or(1).max(1);
+    let sum_ms: u64 = rows.iter().map(|v| v["ms"].as_u64().unwrap_or(0)).sum();
+    let sum_wait: u64 = rows.iter().map(|v| v["app_wait_ms"].as_u64().unwrap_or(0)).sum();
+
+    let mut items_html = String::new();
+    for (idx, v) in rows.iter().enumerate() {
+        let ts_ms = v["ts_ms"].as_u64().unwrap_or(0);
+        let ts_s = ts_ms / 1000;
+        let ts_str = format!("{:02}:{:02}:{:02}.{:03}Z", (ts_s / 3600) % 24, (ts_s / 60) % 60, ts_s % 60, ts_ms % 1000);
+        let sess = v["session"].as_u64().unwrap_or(0);
+        let key = v["key"].as_str().unwrap_or("?");
+        let tool = key.split('.').next().unwrap_or(key);
+        let target = v["args"]["target_id"].as_str().unwrap_or("-");
+        let ms = v["ms"].as_u64().unwrap_or(0);
+        let wait = v["app_wait_ms"].as_u64().unwrap_or(0).min(ms);
+        let eng = ms.saturating_sub(wait);
+        let ok = v["ok"].as_bool().unwrap_or(true);
+        let detail = if !ok {
+            v["error"].as_str().or_else(|| v["summary"].as_str()).unwrap_or("")
+        } else if let Some(cap) = v["captcha"].as_str() {
+            cap
+        } else {
+            v["summary"].as_str().unwrap_or("")
+        };
+        let imgs = v["images"].as_array().map(|a| a.len()).unwrap_or(0);
+        let eng_pct = ((eng as f64 / max_ms as f64) * 100.0).min(100.0);
+        let wait_pct = ((wait as f64 / max_ms as f64) * 100.0).min(100.0 - eng_pct);
+        let args_pretty = serde_json::to_string_pretty(&v["args"]).unwrap_or_else(|_| "{}".into());
+        let status_cls = if ok { "ok" } else { "err" };
+        let status_lbl = if ok { "OK" } else { "ERR" };
+        let img_badge = if imgs > 0 { format!("<span class=\"badge img\">{imgs} img</span>") } else { String::new() };
+        items_html.push_str(&format!(
+            "<details class=\"row {status_cls}\" data-tool=\"{tool_e}\" data-ok=\"{ok}\" data-search=\"{search_e}\">\
+             <summary>\
+               <span class=\"seq\">#{seq}</span>\
+               <span class=\"ts\">{ts_str}</span>\
+               <span class=\"st {status_cls}\">{status_lbl}</span>\
+               <span class=\"key\">{key_e}</span>\
+               <span class=\"tgt\">{tgt_e}</span>\
+               <span class=\"bar\" title=\"engine {eng}ms + app wait {wait}ms = {ms}ms\">\
+                 <span class=\"b-eng\" style=\"width:{eng_pct:.1}%\"></span>\
+                 <span class=\"b-wait\" style=\"width:{wait_pct:.1}%\"></span>\
+               </span>\
+               <span class=\"ms\">{ms}ms</span>\
+               {img_badge}\
+               <span class=\"det\">{det_e}</span>\
+             </summary>\
+             <div class=\"body\">\
+               <div class=\"meta\">session s{sess} · engine {eng}ms · app_wait {wait}ms · total {ms}ms</div>\
+               <pre>{args_e}</pre>\
+             </div>\
+             </details>\n",
+            seq = idx + 1,
+            tool_e = escape_html(tool),
+            key_e = escape_html(key),
+            tgt_e = escape_html(target),
+            det_e = escape_html(detail),
+            args_e = escape_html(&args_pretty),
+            search_e = escape_html(&format!("{key} {target} {detail}").to_ascii_lowercase()),
+        ));
+    }
+
+    format!(
+        r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>cua-mcp Flight Recorder ({total} calls)</title>
+<style>
+:root{{--bg:#0f1115;--s1:#161922;--s2:#1d222e;--bd:#2a3142;--fg:#e6ebf4;--muted:#9aa5b8;--ok:#34d399;--err:#f87171;--eng:#60a5fa;--wait:#a78bfa}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}}
+header{{padding:18px 24px;border-bottom:1px solid var(--bd);background:var(--s1);display:flex;flex-wrap:wrap;gap:14px;align-items:baseline;justify-content:space-between}}
+h1{{margin:0;font-size:17px;font-weight:600}}
+.src{{color:var(--muted);font:12px/1.2 ui-monospace,SFMono-Regular,Consolas,monospace}}
+.kpis{{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;padding:14px 24px}}
+.kpi{{background:var(--s1);border:1px solid var(--bd);border-radius:8px;padding:10px 12px}}
+.kpi .l{{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.04em}}
+.kpi .v{{font-size:20px;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}}
+.kpi.err .v{{color:var(--err)}}
+.bar-ctrl{{padding:0 24px 12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}}
+input[type=search],select{{background:var(--s1);color:var(--fg);border:1px solid var(--bd);border-radius:6px;padding:6px 10px;font:13px inherit}}
+input[type=search]{{min-width:240px;flex:1;max-width:420px}}
+label.chk{{color:var(--muted);font-size:13px;display:flex;align-items:center;gap:6px;cursor:pointer}}
+.legend{{margin-left:auto;font-size:12px;color:var(--muted);display:flex;gap:12px;align-items:center}}
+.dot{{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:middle}}
+main{{padding:0 24px 32px;display:flex;flex-direction:column;gap:4px}}
+details.row{{background:var(--s1);border:1px solid var(--bd);border-radius:6px;overflow:hidden}}
+details.row.err{{border-color:rgba(248,113,113,.45)}}
+details.row>summary{{list-style:none;cursor:pointer;display:grid;grid-template-columns:44px 96px 40px 150px 52px 120px 64px auto 1fr;gap:8px;align-items:center;padding:7px 12px;font:12.5px/1.3 ui-monospace,SFMono-Regular,Consolas,monospace}}
+details.row>summary::-webkit-details-marker{{display:none}}
+details.row:hover>summary{{background:var(--s2)}}
+.seq,.ts,.tgt{{color:var(--muted)}}
+.st{{font-weight:700;text-align:center;border-radius:4px;padding:1px 4px;font-size:11px}}
+.st.ok{{color:var(--ok);background:rgba(52,211,153,.12)}}
+.st.err{{color:var(--err);background:rgba(248,113,113,.15)}}
+.key{{color:var(--fg);font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}}
+.bar{{height:8px;background:var(--s2);border-radius:4px;overflow:hidden;display:flex}}
+.b-eng{{background:var(--eng);height:100%}}
+.b-wait{{background:var(--wait);height:100%}}
+.ms{{text-align:right;font-variant-numeric:tabular-nums}}
+.det{{color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}}
+.badge.img{{background:rgba(96,165,250,.15);color:var(--eng);border-radius:4px;padding:1px 5px;font-size:11px}}
+.body{{border-top:1px solid var(--bd);padding:10px 14px;background:#11141c}}
+.meta{{color:var(--muted);font-size:12px;margin-bottom:6px}}
+pre{{margin:0;white-space:pre-wrap;word-break:break-word;font:12px/1.45 ui-monospace,SFMono-Regular,Consolas,monospace;color:#cfd7e6}}
+.hidden{{display:none!important}}
+@media(max-width:900px){{details.row>summary{{grid-template-columns:38px 40px 1fr 60px}}.ts,.tgt,.bar,.det{{display:none}}}}
+</style>
+</head>
+<body>
+<header>
+  <h1>cua-mcp Flight Recorder</h1>
+  <div class="src">{src_e}</div>
+</header>
+<section class="kpis">
+  <div class="kpi"><div class="l">Calls</div><div class="v">{total}</div></div>
+  <div class="kpi {err_cls}"><div class="l">Errors</div><div class="v">{errs}</div></div>
+  <div class="kpi"><div class="l">p50 Latency</div><div class="v">{p50} ms</div></div>
+  <div class="kpi"><div class="l">p95 Latency</div><div class="v">{p95} ms</div></div>
+  <div class="kpi"><div class="l">Engine Time</div><div class="v">{eng_total} ms</div></div>
+  <div class="kpi"><div class="l">App Wait</div><div class="v">{sum_wait} ms</div></div>
+</section>
+<section class="bar-ctrl">
+  <input id="q" type="search" placeholder="Filter by tool, target, summary or error...">
+  <select id="tool"><option value="">All tools</option><option>target</option><option>observe</option><option>act</option><option>vision</option><option>net</option><option>skill</option></select>
+  <label class="chk"><input id="eo" type="checkbox"> Errors only</label>
+  <div class="legend"><span><span class="dot" style="background:var(--eng)"></span>Engine</span><span><span class="dot" style="background:var(--wait)"></span>App wait</span></div>
+</section>
+<main id="list">
+{items_html}</main>
+<script>
+const q=document.getElementById('q'),t=document.getElementById('tool'),eo=document.getElementById('eo');
+const rows=Array.from(document.querySelectorAll('details.row'));
+function apply(){{
+  const needle=q.value.trim().toLowerCase(),tv=t.value,onlyErr=eo.checked;
+  for(const r of rows){{
+    const show=(!onlyErr||r.dataset.ok==='false')&&(!tv||r.dataset.tool===tv)&&(!needle||r.dataset.search.includes(needle));
+    r.classList.toggle('hidden',!show);
+  }}
+}}
+q.addEventListener('input',apply);t.addEventListener('change',apply);eo.addEventListener('change',apply);
+</script>
+</body>
+</html>
+"##,
+        src_e = escape_html(source),
+        err_cls = if errs > 0 { "err" } else { "" },
+        eng_total = sum_ms.saturating_sub(sum_wait),
+    )
 }
 
 fn run_doctor(inst: &Instance) -> i32 {
@@ -1033,4 +1238,42 @@ fn run_doctor(inst: &Instance) -> i32 {
         if trace.exists() { "active" } else { "none yet" }
     );
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn render_trace_html_escapes_untrusted_text_and_computes_kpis() {
+        let rows = vec![
+            json!({
+                "ts_ms": 3_661_250,
+                "session": 1,
+                "key": "target.open_url",
+                "args": {"target_id": "t1", "url": "https://example.com/<script>alert(1)</script>"},
+                "ms": 120,
+                "app_wait_ms": 80,
+                "ok": true,
+                "summary": "t1 rev 1 \"<b>Title</b>\""
+            }),
+            json!({
+                "ts_ms": 3_662_000,
+                "session": 1,
+                "key": "act",
+                "args": {"target_id": "t1"},
+                "ms": 40,
+                "app_wait_ms": 10,
+                "ok": false,
+                "error": "step 1 failed: </script><img onerror=x>"
+            }),
+        ];
+        let html = render_trace_html(&rows, "C:\\logs\\tools.jsonl");
+        assert!(html.contains("cua-mcp Flight Recorder (2 calls)"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("&lt;/script&gt;&lt;img onerror=x&gt;"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("engine 40ms + app wait 80ms = 120ms"));
+    }
 }

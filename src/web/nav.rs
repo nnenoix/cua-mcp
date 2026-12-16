@@ -46,7 +46,64 @@ pub(super) fn validate_nav_url(u: &str) -> Result<String, String> {
     }
 }
 
+pub(crate) fn local_file(kind: Kind, raw: &str) -> Result<Option<(String, String)>, String> {
+    let url = raw.trim();
+    if !url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("file:")) {
+        return Ok(None);
+    }
+    if kind != Kind::Tab {
+        return Err("blocked URL: file:// is only available in isolated agent tabs (t*)".into());
+    }
+    let encoded = url[5..].strip_prefix("//").filter(|p| p.starts_with('/')).ok_or("blocked non-local file authority")?;
+    let mut bytes = encoded.bytes();
+    let mut decoded = Vec::new();
+    while let Some(b) = bytes.next() {
+        decoded.push(if b == b'%' {
+            let mut hex = || bytes.next().and_then(|b| (b as char).to_digit(16)).ok_or("bad file URL escape");
+            (hex()? * 16 + hex()?) as u8
+        } else { b });
+    }
+    let path = String::from_utf8(decoded).map_err(|_| "invalid UTF-8 file URL")?;
+    if raw.chars().any(char::is_control) || path.chars().any(char::is_control)
+        || path.starts_with("//") || path.contains('\\') || path.split('/').any(|v| v == "..")
+    {
+        return Err("blocked UNC, traversal or control character in file URL".into());
+    }
+    #[cfg(windows)]
+    let path = {
+        let p = &path[1..];
+        if !p.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            || p.get(1..3) != Some(":/") || p[3..].contains(':')
+        {
+            return Err("expected file:///C:/... on a local drive".into());
+        }
+        p.to_owned()
+    };
+    if !std::path::Path::new(&path).is_file() || path.trim_end() != path {
+        return Err("file URL must point to a regular local file".into());
+    }
+    let canonical = super::parse_upload_paths(&path)?.remove(0);
+    let mut clean = String::from(if cfg!(windows) { "file:///" } else { "file://" });
+    for b in canonical.replace('\\', "/").bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~/:".contains(&b) {
+            clean.push(b as char);
+        } else {
+            use std::fmt::Write;
+            let _ = write!(clean, "%{b:02X}");
+        }
+    }
+    Ok(Some((canonical, clean)))
+}
+
 impl WebDriver {
+    fn checked_url(&self, url: &str) -> Result<String, String> {
+        match local_file(self.kind(), url)? {
+            Some((_, clean)) if clean == url => Ok(clean),
+            Some(_) => Err("file path changed during authorization".into()),
+            None => validate_nav_url(url),
+        }
+    }
+
     /// One awaited `__cua.waitQuiet` (resolved by the page's own mutations) in place of polling the
     /// fingerprint; false when the page could not run it and the caller should poll.
     fn wait_quiet(&self, handle: &str, deadline: Instant) -> bool {
@@ -103,7 +160,7 @@ impl WebDriver {
             wait_nav(loads, dom_loads, true);
             return Ok(());
         }
-        let target_url = validate_nav_url(url)?;
+        let target_url = self.checked_url(url)?;
         let r = cdp.call(Some(&sid), "Page.navigate", json!({"url": target_url}), NAV_TIMEOUT)?;
         if let Some(e) = r["errorText"].as_str().filter(|e| !e.is_empty()) {
             return Err(format!("navigation failed: {e}"));
@@ -157,7 +214,7 @@ impl WebDriver {
     }
 
     pub(super) fn open_url_in_group(&self, url: &str, group: Option<&str>) -> Result<TargetInfo, String> {
-        let validated_url = validate_nav_url(url)?;
+        let validated_url = self.checked_url(url)?;
         let cdp = self.cdp()?;
         struct TargetGuard<'a> {
             driver: &'a WebDriver,
@@ -167,9 +224,8 @@ impl WebDriver {
         impl Drop for TargetGuard<'_> {
             fn drop(&mut self) {
                 if let Some(tid) = self.tid.take() {
-                    self.driver.opened.lock().unwrap().remove(&tid);
-                    self.driver.sessions.lock().unwrap().remove(&tid);
                     let _ = self.cdp.call(None, "Target.closeTarget", json!({"targetId": tid}), Duration::from_secs(2));
+                    self.driver.release_target(&tid, Some(self.cdp));
                 }
             }
         }
@@ -178,7 +234,7 @@ impl WebDriver {
             // window, no focus steal). `Page.captureScreenshot` with `fromSurface: true` renders
             // inactive tabs directly while the browser window is not minimized.
             let mut params = json!({"url": "about:blank", "background": true});
-            if matches!(self.mode, WebMode::LiveBridge)
+            if matches!(self.mode, WebMode::LiveBridge(_))
                 && let Some(g) = group
             {
                 params["cuaGroup"] = Value::from(g);
@@ -218,7 +274,7 @@ impl WebDriver {
     }
 
     pub(super) fn assign_tab_group(&self, handle: &str, group: &str, move_tab: bool) {
-        if !matches!(self.mode, WebMode::LiveBridge) {
+        if !matches!(self.mode, WebMode::LiveBridge(_)) {
             return;
         }
         if let Ok(cdp) = self.cdp() {
@@ -235,9 +291,11 @@ impl WebDriver {
             return Err("this is one of your own tabs; cua-mcp closes only the tabs it opened".into());
         }
         let cdp = self.cdp()?;
-        cdp.call(None, "Target.closeTarget", json!({"targetId": handle}), T_CALL)?;
-        self.sessions.lock().unwrap().remove(handle);
-        self.opened.lock().unwrap().remove(handle);
+        let reply = cdp.call(None, "Target.closeTarget", json!({"targetId": handle}), T_CALL)?;
+        if reply["success"].as_bool() == Some(false) {
+            return Err("browser did not close the tab".into());
+        }
+        self.release_target(handle, Some(&cdp));
         Ok(())
     }
 
@@ -264,7 +322,8 @@ impl WebDriver {
         };
         if let Some((fid, sc)) = subframe_cond {
             loop {
-                let left = deadline.saturating_duration_since(Instant::now());
+                if crate::workers::is_cancelled() { return Err("request cancelled".into()); }
+                let left = deadline.saturating_duration_since(Instant::now()).min(Duration::from_millis(250));
                 let expr = if left.is_zero() { format!("__cua.check({sc})") } else { format!("__cua.wait({sc}, {})", left.as_millis()) };
                 match self.eval_subframe(handle, &fid, &expr, !left.is_zero(), left + Duration::from_secs(1)) {
                     Ok(v) if v.as_bool() == Some(true) => return Ok(true),
@@ -303,8 +362,7 @@ impl WebDriver {
                 DCond::Text(_) => left.min(Duration::from_millis(250)),
                 DCond::Changed(fp) if has_subframes || fp.contains('|') => left.min(Duration::from_millis(250)),
                 DCond::NoText(_) if has_subframes => left.min(Duration::from_millis(250)),
-                // Cap single JS wait slice at 500 ms so notifications/cancelled aborts promptly.
-                _ => left.min(Duration::from_millis(500)),
+                _ => left.min(Duration::from_millis(250)),
             };
             let expr = if slice.is_zero() { format!("__cua.check({c})") } else { format!("__cua.wait({c}, {})", slice.as_millis()) };
             match self.eval(handle, &expr, !slice.is_zero(), slice + Duration::from_secs(1)) {

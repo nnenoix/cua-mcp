@@ -11,11 +11,41 @@ use super::{T_CALL, View, WebDriver, WebMode, js_str};
 use crate::engine::Frame;
 use crate::model::{Flags, RawElement, RawSnapshot, Rect, Role};
 
+fn capture_timeout(live: bool) -> Duration {
+    if live { Duration::from_millis(1500) } else { Duration::from_secs(20) }
+}
+
+pub(super) fn cdp_clip_scale(cw: f64, ch: f64, dpr: f64, max_side: u32) -> f64 {
+    let dpr = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
+    1.0_f64.min(max_side.max(1) as f64 / (cw.max(ch).max(1.0) * dpr))
+}
+
+fn element_rows(snapshot: &Value) -> impl Iterator<Item = &Vec<Value>> {
+    snapshot["els"].as_array().into_iter().flatten().filter_map(Value::as_array).filter(|row| row.len() >= 9)
+}
+
+pub(super) fn snapshot_elements(snapshot: &Value, dpr: f64) -> Vec<RawElement> {
+    let mut elements = Vec::with_capacity(snapshot["els"].as_array().map_or(0, Vec::len));
+    for a in element_rows(snapshot) {
+        let num = |i: usize| a[i].as_f64().unwrap_or(0.0) * dpr;
+        elements.push(RawElement {
+            key: a[0].as_str().unwrap_or("").to_string(),
+            role: Role::from_code(a[1].as_str().unwrap_or("")),
+            name: a[2].as_str().unwrap_or("").to_string(),
+            value: a[3].as_str().map(str::to_string),
+            flags: Flags::from_names(a[4].as_array().into_iter().flatten().filter_map(Value::as_str)),
+            rect: Rect { x: num(5), y: num(6), w: num(7), h: num(8) },
+            locator: None,
+        });
+    }
+    elements
+}
+
 impl WebDriver {
     /// Discover closed Shadow DOM roots via CDP `DOM.getDocument(pierce: true)` once per page load
     /// epoch and register them into `window.__cua` so `snap`/`text`/`point`/`click`/`type` pierce
     /// closed shadow trees transparently without hurting incremental `observe` latency.
-    fn sync_closed_shadows(&self, target: &str, force: bool) {
+    pub(super) fn sync_closed_shadows(&self, target: &str, force: bool) {
         let Ok((cdp, sid, ps)) = self.attach(target) else { return };
         let epoch = {
             let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -30,7 +60,7 @@ impl WebDriver {
         let Ok(ctx) = self.context(&cdp, &sid, &ps) else { return };
         // On LiveBridge (Native Messaging 1 MB limit + multi-hop IPC), keep the DOM walk budget tight
         // and record the epoch even on timeout so giant SPAs never stall every snapshot.
-        let doc_timeout = if matches!(self.mode, WebMode::LiveBridge) {
+        let doc_timeout = if matches!(self.mode, WebMode::LiveBridge(_)) {
             Duration::from_millis(600)
         } else {
             Duration::from_secs(2)
@@ -111,23 +141,7 @@ impl WebDriver {
         let v = self.eval(handle, &format!("__cua.snap({all})"), false, T_CALL)?;
         let view = View::from_page(&v);
         let dpr = view.map_or(1.0, |w| w.dpr);
-        let mut elements = Vec::new();
-        for e in v["els"].as_array().cloned().unwrap_or_default() {
-            let a = e.as_array().cloned().unwrap_or_default();
-            if a.len() < 9 {
-                continue;
-            }
-            let num = |i: usize| a[i].as_f64().unwrap_or(0.0) * dpr;
-            elements.push(RawElement {
-                key: a[0].as_str().unwrap_or("").to_string(),
-                role: Role::from_code(a[1].as_str().unwrap_or("")),
-                name: a[2].as_str().unwrap_or("").to_string(),
-                value: a[3].as_str().map(str::to_string),
-                flags: Flags::from_names(a[4].as_array().map(|f| f.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default()),
-                rect: Rect { x: num(5), y: num(6), w: num(7), h: num(8) },
-                locator: None,
-            });
-        }
+        let mut elements = snapshot_elements(&v, dpr);
         let title = v["t"].as_str().unwrap_or("").to_string();
         let url = v["u"].as_str().unwrap_or("").to_string();
         let mut offscreen = v["off"].as_u64().unwrap_or(0) as u32;
@@ -137,50 +151,40 @@ impl WebDriver {
             self.sync_inproc_subframes(&cdp, &parent_sid, &ps);
         }
         let now = Instant::now();
-        let mut subframes: Vec<(String, String)> = {
+        let mut subframes: Vec<_> = {
             let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
             d.title = title.clone();
             d.url = url.clone();
             d.subframes
                 .iter()
                 .filter(|(_, sf)| all || sf.skip_until.is_none_or(|until| now >= until))
-                .map(|(fid, sf)| (fid.clone(), sf.url.clone()))
+                .map(|(fid, sf)| (fid.clone(), sf.url.clone(), sf.context_epoch))
                 .collect()
         };
         subframes.sort_by(|a, b| a.0.cmp(&b.0));
-        for (frame_id, frame_url) in subframes {
+        for (frame_id, frame_url, epoch) in subframes {
             let is_cap = is_captcha_hint(&frame_url);
             let Some((ox, oy, ow, oh)) = self.subframe_box(&cdp, &parent_sid, &frame_id) else {
-                if !is_cap
-                    && let Some(sf) = ps.data.lock().unwrap_or_else(|e| e.into_inner()).subframes.get_mut(&frame_id)
-                {
-                    sf.skip_until = Some(Instant::now() + Duration::from_secs(3));
+                if !is_cap {
+                    ps.defer_subframe(&frame_id, epoch, Instant::now() + Duration::from_secs(3));
                 }
                 continue;
             };
             if ow < 4.0 || oh < 4.0 {
-                if !is_cap
-                    && let Some(sf) = ps.data.lock().unwrap_or_else(|e| e.into_inner()).subframes.get_mut(&frame_id)
-                {
-                    sf.skip_until = Some(Instant::now() + Duration::from_secs(3));
+                if !is_cap {
+                    ps.defer_subframe(&frame_id, epoch, Instant::now() + Duration::from_secs(3));
                 }
                 continue;
             }
             let sf_timeout = if is_cap { Duration::from_secs(3) } else { Duration::from_millis(1200) };
             let Ok(sv) = self.eval_subframe(handle, &frame_id, &format!("__cua.snap({all})"), false, sf_timeout) else {
-                if !is_cap
-                    && let Some(sf) = ps.data.lock().unwrap_or_else(|e| e.into_inner()).subframes.get_mut(&frame_id)
-                {
-                    sf.skip_until = Some(Instant::now() + Duration::from_secs(2));
+                if !is_cap {
+                    ps.defer_subframe(&frame_id, epoch, Instant::now() + Duration::from_secs(2));
                 }
                 continue;
             };
             offscreen += sv["off"].as_u64().unwrap_or(0) as u32;
-            for e in sv["els"].as_array().cloned().unwrap_or_default() {
-                let a = e.as_array().cloned().unwrap_or_default();
-                if a.len() < 9 {
-                    continue;
-                }
+            for a in element_rows(&sv) {
                 let inner_k = a[0].as_str().unwrap_or("");
                 if inner_k.is_empty() {
                     continue;
@@ -199,7 +203,7 @@ impl WebDriver {
                     role: Role::from_code(a[1].as_str().unwrap_or("")),
                     name: a[2].as_str().unwrap_or("").to_string(),
                     value: a[3].as_str().map(str::to_string),
-                    flags: Flags::from_names(a[4].as_array().map(|f| f.iter().filter_map(Value::as_str).collect::<Vec<_>>()).unwrap_or_default()),
+                    flags: Flags::from_names(a[4].as_array().into_iter().flatten().filter_map(Value::as_str)),
                     rect: Rect { x: ex * dpr, y: ey * dpr, w: ew * dpr, h: eh * dpr },
                     locator: None,
                 });
@@ -339,7 +343,7 @@ impl WebDriver {
         } else {
             json!({"format": "png", "fromSurface": true, "captureBeyondViewport": false})
         };
-        let timeout = if self.is_live() { Duration::from_secs(10) } else { Duration::from_secs(20) };
+        let timeout = capture_timeout(self.is_live());
         let r = cdp
             .call(Some(&sid), "Page.captureScreenshot", params, timeout)
             .map_err(|e| {
@@ -397,7 +401,7 @@ impl WebDriver {
             "captureBeyondViewport": true,
             "clip": {"x": page_x + cx, "y": page_y + cy, "width": cw.ceil(), "height": ch.ceil(), "scale": 1}
         });
-        let timeout = if self.is_live() { Duration::from_secs(10) } else { Duration::from_secs(20) };
+        let timeout = capture_timeout(self.is_live());
         let r = cdp
             .call(Some(&sid), "Page.captureScreenshot", params, timeout)
             .map_err(|e| {
@@ -454,15 +458,15 @@ impl WebDriver {
             }
             None => (0.0, 0.0, vw, vh),
         };
-        let scale = dpr.min(max_side as f64 / cw.max(ch).max(1.0));
+        let scale = cdp_clip_scale(cw, ch, dpr, max_side);
         let params = json!({
             "format": "jpeg",
-            "quality": 82,
+            "quality": 78,
             "fromSurface": true,
             "captureBeyondViewport": true,
             "clip": {"x": page_x + cx, "y": page_y + cy, "width": cw, "height": ch, "scale": scale}
         });
-        let timeout = if self.is_live() { Duration::from_secs(10) } else { Duration::from_secs(20) };
+        let timeout = capture_timeout(self.is_live());
         let r = cdp
             .call(Some(&sid), "Page.captureScreenshot", params, timeout)
             .map_err(|e| {
@@ -598,7 +602,22 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::jpeg_dimensions;
+    use super::{Flags, element_rows, jpeg_dimensions, snapshot_elements};
+    use serde_json::json;
+
+    #[test]
+    fn snapshot_rows_borrow_the_payload_and_skip_malformed_entries() {
+        let v = json!({"els": [null, ["short"], ["k", "btn", "Купить", null, ["disabled", 0, "focused"], -2, 4, 8, 12]]});
+        let row = element_rows(&v).next().unwrap();
+        assert!(std::ptr::eq(row, v["els"][2].as_array().unwrap()));
+        let elements = snapshot_elements(&v, 1.25);
+        assert_eq!(elements.len(), 1);
+        let e = &elements[0];
+        assert_eq!(e.name, "Купить");
+        assert_eq!(e.flags.0, Flags::DISABLED | Flags::FOCUSED);
+        assert_eq!((e.rect.x, e.rect.y, e.rect.w, e.rect.h), (-2.5, 5.0, 10.0, 15.0));
+        assert!(snapshot_elements(&json!({"els": false}), 1.0).is_empty());
+    }
 
     #[test]
     fn jpeg_dimensions_parses_real_encoded_jpeg() {
@@ -611,4 +630,16 @@ mod tests {
         assert_eq!(jpeg_dimensions(&out), Some((320, 180)));
         assert_eq!(jpeg_dimensions(b"not a jpeg"), None);
     }
+}
+
+#[test]
+fn crop_scale_counts_device_pixels_once() {
+    for dpr in [1.0, 1.25, 2.0, 3.0] {
+        let scale = cdp_clip_scale(1100., 1720., dpr, 1280);
+        assert_eq!((1720. * dpr * scale).round(), 1280.);
+        assert_eq!(cdp_clip_scale(400., 300., dpr, 1280), 1.);
+    }
+    assert_eq!(cdp_clip_scale(512., 300., f64::NAN, 256), 0.5);
+    assert_eq!(capture_timeout(true), Duration::from_millis(1500));
+    assert_eq!(capture_timeout(false), Duration::from_secs(20));
 }

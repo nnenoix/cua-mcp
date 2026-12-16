@@ -47,6 +47,61 @@ pub(super) fn elicit_unlocked<'a>(
 }
 
 impl Engine {
+    pub(super) fn eval_allowed(&self, host: &str) -> bool {
+        if crate::net::is_loopback_host(host) { return true; }
+        if self.watch_config {
+            let list = crate::config::eval_env().unwrap_or_else(|| crate::config::read_string_list(&self.data_dir, "eval_allowlist"));
+            return crate::config::host_in_allowlist(host, &list);
+        }
+        crate::config::host_in_allowlist(host, &self.cfg.eval_allowlist)
+    }
+
+    pub(super) fn authorize_url<'a>(
+        &self, kind: super::Kind, raw: &str, session: u64, sess: Option<&Session>,
+        lock: Option<(&'a Mutex<()>, &mut Option<std::sync::MutexGuard<'a, ()>>)>,
+    ) -> Result<String, String> {
+        let Some((file, url)) = crate::web::local_file(kind, raw)? else { return Ok(raw.into()) };
+        let path = std::path::Path::new(&file);
+        let under = |dir: &std::path::Path| crate::config::path_in_allowlist(&file, &[dir.to_string_lossy().into_owned()]);
+        if under(&self.data_dir) || self.cfg.user_chrome_dir.as_deref().is_some_and(|d| under(d.as_ref())) {
+            return Err("blocked protected directory".into());
+        }
+        let dir = path.parent().ok_or("file has no parent")?.to_owned();
+        if under(&std::env::temp_dir()) || self.upload_files_allowed(std::slice::from_ref(&file))
+            || self.local_dirs.lock().unwrap().contains(&(session, dir.clone()))
+        {
+            return Ok(url);
+        }
+        let hint = format!("file access denied (or allow via: cua-mcp upload allow \"{}\")", dir.display());
+        let msg = format!("Allow opening local files directly in {} in hidden agent tabs for this session?", dir.display());
+        if !elicit_unlocked(sess.ok_or(&hint)?, &msg, Duration::from_secs(120), lock).unwrap_or(false) {
+            return Err(hint);
+        }
+        self.local_dirs.lock().unwrap().insert((session, dir));
+        Ok(url)
+    }
+
+    pub(super) fn confirm_host<'a>(
+        &self, sess: &Session, grants: &super::HostGrants, host: &str, msg: &str,
+        lock: &'a Mutex<()>, guard: &mut Option<std::sync::MutexGuard<'a, ()>>,
+    ) -> Result<(), String> {
+        let key = (sess.id, host.to_owned());
+        {
+            let mut active = grants.lock().unwrap();
+            active.retain(|_, exp| *exp > Instant::now());
+            if active.contains_key(&key) {
+                return Ok(());
+            }
+        }
+        if !elicit_unlocked(sess, msg, Duration::from_secs(120), Some((lock, guard)))? {
+            return Err("user declined".into());
+        }
+        if self.cfg.auth_grant_secs > 0 {
+            grants.lock().unwrap().insert(key, Instant::now() + Duration::from_secs(self.cfg.auth_grant_secs));
+        }
+        Ok(())
+    }
+
     /// Grant CAPTCHA interaction for the full lifetime of `target_id` (or every live session other than `caller_id`).
     pub fn grant_captcha_sessions(&self, target_id: Option<u64>, caller_id: u64) -> Result<Vec<u64>, String> {
         let live = self.live_sessions.lock().unwrap();

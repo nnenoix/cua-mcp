@@ -110,6 +110,7 @@ pub struct Config {
     pub auth_grant_secs: u64,
     /// User-approved domains where password entry/generation is allowed without interactive elicitation.
     pub auth_allowlist: Vec<String>,
+    pub eval_allowlist: Vec<String>,
     /// User-approved local directories where file uploads are allowed without interactive elicitation.
     pub upload_allowlist: Vec<String>,
     /// User-approved domains where non-GET `net fetch` is allowed without interactive elicitation.
@@ -159,6 +160,7 @@ impl Default for Config {
             bridge_detach_secs: 60,
             auth_grant_secs: 600,
             auth_allowlist: Vec::new(),
+            eval_allowlist: Vec::new(),
             upload_allowlist: Vec::new(),
             net_write_allowlist: Vec::new(),
             user_tab_pool: 2,
@@ -243,6 +245,9 @@ impl Config {
             && let Ok(s) = v.parse()
         {
             cfg.auth_grant_secs = s;
+        }
+        if let Some(list) = eval_env() {
+            cfg.eval_allowlist = list;
         }
         if let Ok(v) = std::env::var("CUA_AUTH_ALLOW") {
             cfg.auth_allowlist.extend(v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()));
@@ -560,6 +565,12 @@ fn host_matches_list(host: &str, list: &[String], allow_wildcard: bool) -> bool 
             return true;
         }
         !host_is_ip && d.parse::<std::net::IpAddr>().is_err() && host.ends_with(&format!(".{d}"))
+    })
+}
+
+pub(crate) fn eval_env() -> Option<Vec<String>> {
+    std::env::var("CUA_EVAL_ALLOW").ok().map(|v| {
+        v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()
     })
 }
 

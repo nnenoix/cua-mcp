@@ -26,7 +26,7 @@ pub struct NetEntry {
     pub size: u64,
     pub done: bool,
     pub failed: Option<String>,
-    /// Captured SSE (`Network.eventSourceMessageReceived`) chunks, capped at 64 KiB.
+    /// Captured SSE or incoming WebSocket text, capped at 64 KiB.
     pub body_chunks: String,
 }
 
@@ -51,11 +51,25 @@ pub struct SubFrame {
     pub target_id: String,
     pub url: String,
     pub context: Option<i64>,
+    pub context_epoch: u64,
     pub initialized: bool,
     /// True for same-site cross-origin iframes sharing the parent page's CDP session (no OOPIF target).
     pub in_process: bool,
     /// Temporarily skip hidden/0x0/unresponsive non-captcha iframes so snapshots stay fast.
     pub skip_until: Option<Instant>,
+}
+
+impl SubFrame {
+    // A replacement may reuse the frame ID and the parent session, even on a same-URL reload.
+    pub(super) fn next_context_epoch() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(super) fn invalidate_context(&mut self) {
+        self.context = None;
+        self.context_epoch = Self::next_context_epoch();
+    }
 }
 
 /// Preserved network & console history for a tab whose MV3 debugger session was idle-detached.
@@ -88,6 +102,102 @@ pub struct DownloadEntry {
     pub total: u64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockRule {
+    pub url_pattern: Option<String>,
+    pub resource_type: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MockRule {
+    pub url_pattern: String,
+    pub method: Option<String>,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body_b64: String,
+    pub body_len: usize,
+}
+
+pub fn normalize_resource_type(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "img" | "image" | "images" => "Image".into(),
+        "font" | "fonts" => "Font".into(),
+        "media" | "video" | "audio" => "Media".into(),
+        "css" | "style" | "stylesheet" | "stylesheets" => "Stylesheet".into(),
+        "js" | "script" | "scripts" => "Script".into(),
+        "xhr" => "XHR".into(),
+        "fetch" => "Fetch".into(),
+        "doc" | "document" => "Document".into(),
+        "ws" | "websocket" => "WebSocket".into(),
+        "ping" | "beacon" => "Ping".into(),
+        "manifest" => "Manifest".into(),
+        "other" => "Other".into(),
+        other => other.to_string(),
+    }
+}
+
+/// Wildcard match (`*` matches 0+ chars) when `pattern` contains `*`, else case-insensitive substring match.
+pub fn url_matches(pattern: &str, url: &str) -> bool {
+    let p = pattern.trim();
+    if p.is_empty() || p == "*" {
+        return true;
+    }
+    let pl = p.to_ascii_lowercase();
+    let ul = url.to_ascii_lowercase();
+    if !pl.contains('*') {
+        return ul.contains(&pl);
+    }
+    let parts: Vec<&str> = pl.split('*').collect();
+    let mut pos = 0usize;
+    let first = parts[0];
+    if !first.is_empty() {
+        if !ul.starts_with(first) {
+            return false;
+        }
+        pos = first.len();
+    }
+    for part in &parts[1..parts.len().saturating_sub(1)] {
+        if part.is_empty() {
+            continue;
+        }
+        match ul[pos..].find(part) {
+            Some(i) => pos += i + part.len(),
+            None => return false,
+        }
+    }
+    let last = parts[parts.len() - 1];
+    if !last.is_empty() {
+        return ul[pos..].ends_with(last);
+    }
+    true
+}
+
+#[derive(Clone, Debug)]
+enum FetchAction {
+    Fulfill(MockRule),
+    Fail,
+    Continue,
+}
+
+fn decide_fetch_action(d: &mut PageData, url: &str, method: &str, resource_type: &str) -> FetchAction {
+    for m in d.fetch_mocks.iter().rev() {
+        let method_ok = m.method.as_deref().is_none_or(|want| want.eq_ignore_ascii_case(method));
+        if method_ok && url_matches(&m.url_pattern, url) {
+            d.fetch_mocked_count += 1;
+            return FetchAction::Fulfill(m.clone());
+        }
+    }
+    for b in &d.fetch_blocks {
+        let rt_ok = b.resource_type.as_deref().is_none_or(|want| want.eq_ignore_ascii_case(resource_type));
+        let url_ok = b.url_pattern.as_deref().is_none_or(|pat| url_matches(pat, url));
+        if rt_ok && url_ok {
+            d.fetch_blocked_count += 1;
+            return FetchAction::Fail;
+        }
+    }
+    FetchAction::Continue
+}
+
 pub const ERR_KEEP: usize = 60;
 pub const DL_KEEP: usize = 40;
 
@@ -111,6 +221,8 @@ pub struct PageData {
     pub shadow_synced_at: Option<Instant>,
     /// True when the child frame tree may have changed and `sync_inproc_subframes` should refresh it.
     pub frames_dirty: bool,
+    /// Distinguish invalidations received while a frame tree request is in flight.
+    pub frames_epoch: u64,
     pub inflight: HashMap<String, Instant>,
     pub last_net_activity: Option<Instant>,
     pub net: VecDeque<NetEntry>,
@@ -123,8 +235,14 @@ pub struct PageData {
     pub prompt_text: Option<String>,
     /// Pending intercepted native file chooser (from `Page.fileChooserOpened`).
     pub file_chooser: Option<FileChooser>,
-    /// Whether `Runtime.enable` has been sent on this session (lazy in stealth/user mode).
+    /// Whether `Runtime.enable` has been sent on this session (lazy by default for stealth).
     pub runtime_enabled: bool,
+    /// Active CDP `Fetch.enable` interception rules (`net block` / `net mock`).
+    pub fetch_blocks: Vec<BlockRule>,
+    pub fetch_mocks: Vec<MockRule>,
+    pub fetch_enabled: bool,
+    pub fetch_blocked_count: u64,
+    pub fetch_mocked_count: u64,
     /// Last dispatched CSS mouse position on this tab (used for smooth pointer movement on live tabs).
     pub last_mouse: Option<(f64, f64)>,
     /// Mouse buttons bitmask currently held via `mouse_down` so `hover` drags smoothly.
@@ -136,6 +254,11 @@ pub struct PageData {
 }
 
 impl PageData {
+    fn invalidate_frames(&mut self) {
+        self.frames_dirty = true;
+        self.frames_epoch = self.frames_epoch.wrapping_add(1);
+    }
+
     pub fn push_error(&mut self, kind: impl Into<String>, text: String, is_error: bool) {
         let text = crate::model::clip(&text, 200);
         if text.is_empty() {
@@ -239,6 +362,15 @@ pub struct PageState {
 }
 
 impl PageState {
+    pub(super) fn defer_subframe(&self, frame_id: &str, epoch: u64, until: Instant) {
+        let mut d = self.data.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(sf) = d.subframes.get_mut(frame_id)
+            && sf.context_epoch == epoch
+        {
+            sf.skip_until = Some(until);
+        }
+    }
+
     /// Wait until `pred` holds or the deadline passes; returns whether it holds.
     pub fn wait_until(&self, deadline: Instant, mut pred: impl FnMut(&PageData) -> bool) -> bool {
         let mut g = self.data.lock().unwrap();
@@ -250,7 +382,8 @@ impl PageState {
             if now >= deadline || g.closed {
                 return pred(&g);
             }
-            g = self.cv.wait_timeout(g, deadline - now).unwrap().0;
+            if crate::workers::is_cancelled() { return false; }
+            g = self.cv.wait_timeout(g, (deadline - now).min(Duration::from_millis(100))).unwrap().0;
         }
     }
 }
@@ -434,18 +567,19 @@ impl Cdp {
         self.pending.lock().unwrap().alive
     }
 
-    fn handle_message(&self, v: &Value) {
+    fn handle_message(&self, mut v: Value) {
         if let Some(id) = v.get("id").and_then(Value::as_u64) {
-            if let Some(tx) = self.pending.lock().unwrap().take(id) {
+            let waiter = self.pending.lock().unwrap().take(id);
+            if let Some(tx) = waiter {
                 let r = match v.get("error") {
                     Some(e) => Err(e.get("message").and_then(Value::as_str).unwrap_or("cdp error").to_string()),
-                    None => Ok(v.get("result").cloned().unwrap_or(Value::Null)),
+                    None => Ok(v.get_mut("result").map(Value::take).unwrap_or(Value::Null)),
                 };
                 let _ = tx.send(r);
             }
             return;
         }
-        self.on_event(v);
+        self.on_event(&v);
     }
 
     fn on_disconnect(&self) {
@@ -473,14 +607,14 @@ impl Cdp {
                 Ok(_) => continue,
             };
             let Ok(v) = serde_json::from_str::<Value>(msg.as_str()) else { continue };
-            self.handle_message(&v);
+            self.handle_message(v);
         }
         self.on_disconnect();
     }
 
     fn read_bridge_loop(self: Arc<Self>, rx: mpsc::Receiver<Value>) {
         while let Ok(v) = rx.recv() {
-            self.handle_message(&v);
+            self.handle_message(v);
         }
         self.on_disconnect();
     }
@@ -498,12 +632,14 @@ impl Cdp {
         }
         if method == "Target.detachedFromTarget" {
             if let Some(s) = p.get("sessionId").and_then(Value::as_str) {
-                if let Some((parent_sid, frame_id)) = self.child_to_parent.lock().unwrap().remove(s) {
+                let parent = self.child_to_parent.lock().unwrap().remove(s);
+                if let Some((parent_sid, frame_id)) = parent {
                     self.pending.lock().unwrap().fail_session(s, TAB_CLOSED);
                     if let Some(ps) = self.pages.lock().unwrap().get(&parent_sid).cloned() {
                         let mut d = ps.data.lock().unwrap();
                         if d.subframes.get(&frame_id).is_some_and(|sf| sf.session_id == s) {
                             d.subframes.remove(&frame_id);
+                            d.invalidate_frames();
                         }
                         if d.file_chooser.as_ref().is_some_and(|fc| fc.session_id.as_deref() == Some(s)) {
                             d.file_chooser = None;
@@ -518,7 +654,12 @@ impl Cdp {
             return;
         }
         let Some(sid) = v.get("sessionId").and_then(Value::as_str) else { return };
-        if let Some((parent_sid, frame_id)) = self.child_to_parent.lock().unwrap().get(sid).cloned() {
+        if method == "Fetch.requestPaused" {
+            self.handle_fetch_paused(sid, p);
+            return;
+        }
+        let parent = self.child_to_parent.lock().unwrap().get(sid).cloned();
+        if let Some((parent_sid, frame_id)) = parent {
             let Some(ps) = self.pages.lock().unwrap().get(&parent_sid).cloned() else { return };
             let mut d = ps.data.lock().unwrap();
             match method {
@@ -527,14 +668,14 @@ impl Cdp {
                         && sf.session_id == sid
                         && sf.context == p["executionContextId"].as_i64()
                     {
-                        sf.context = None;
+                        sf.invalidate_context();
                     }
                 }
                 "Runtime.executionContextsCleared" => {
                     if let Some(sf) = d.subframes.get_mut(&frame_id)
                         && sf.session_id == sid
                     {
-                        sf.context = None;
+                        sf.invalidate_context();
                     }
                 }
                 "Page.frameNavigated" => {
@@ -544,7 +685,8 @@ impl Cdp {
                         && sf.session_id == sid
                     {
                         sf.url = f["url"].as_str().unwrap_or("").to_string();
-                        sf.context = None;
+                        sf.invalidate_context();
+                        sf.skip_until = None;
                         if d.file_chooser.as_ref().is_some_and(|fc| fc.session_id.as_deref() == Some(sid)) {
                             d.file_chooser = None;
                         }
@@ -570,6 +712,7 @@ impl Cdp {
         }
         let Some(ps) = self.pages.lock().unwrap().get(sid).cloned() else { return };
         let mut d = ps.data.lock().unwrap();
+        if d.closed { return; }
         match method {
             "Target.attachedToTarget" => {
                 if p["targetInfo"]["type"].as_str() == Some("iframe")
@@ -584,26 +727,37 @@ impl Cdp {
                             target_id: frame_id.to_string(),
                             url,
                             context: None,
+                            context_epoch: SubFrame::next_context_epoch(),
                             initialized: false,
                             in_process: false,
                             skip_until: None,
                         },
                     );
-                    d.frames_dirty = true;
+                    d.invalidate_frames();
+                    // A process swap can attach the replacement before detaching the old frame.
+                    // In-process frames share the page session, whose calls must stay alive.
+                    let old_child = replaced.filter(|sf| !sf.in_process && sf.session_id != child_sid);
+                    if d.file_chooser.as_ref().is_some_and(|fc| match &fc.session_id {
+                        Some(s) => old_child.as_ref().is_some_and(|old| old.session_id == *s),
+                        None => fc.frame_id == frame_id,
+                    }) {
+                        d.file_chooser = None;
+                    }
+                    if let Some(old) = &old_child {
+                        self.pending.lock().unwrap().fail_session(&old.session_id, TAB_CLOSED);
+                    }
                     let mut c2p = self.child_to_parent.lock().unwrap();
-                    if let Some(old) = replaced
-                        && old.session_id != child_sid
-                    {
+                    if let Some(old) = old_child {
                         c2p.remove(&old.session_id);
                     }
                     c2p.insert(child_sid.to_string(), (sid.to_string(), frame_id.to_string()));
                 }
             }
             "Page.frameAttached" => {
-                d.frames_dirty = true;
+                d.invalidate_frames();
             }
             "Page.frameNavigated" => {
-                d.frames_dirty = true;
+                d.invalidate_frames();
                 let f = &p["frame"];
                 if f.get("parentId").is_none() {
                     d.main_frame = f["id"].as_str().unwrap_or("").to_string();
@@ -622,7 +776,7 @@ impl Cdp {
                         && sf.in_process
                     {
                         sf.url = f["url"].as_str().unwrap_or("").to_string();
-                        sf.context = None;
+                        sf.invalidate_context();
                         sf.skip_until = None;
                     }
                     if d.file_chooser.as_ref().is_some_and(|fc| fc.session_id.is_none() && fc.frame_id == fid) {
@@ -631,7 +785,7 @@ impl Cdp {
                 }
             }
             "Page.frameDetached" => {
-                d.frames_dirty = true;
+                d.invalidate_frames();
                 if let Some(fid) = p["frameId"].as_str() {
                     if d.subframes.get(fid).is_some_and(|sf| sf.in_process) {
                         d.subframes.remove(fid);
@@ -663,12 +817,12 @@ impl Cdp {
             }
             "Page.domContentEventFired" => {
                 d.dom_loads += 1;
-                d.frames_dirty = true;
+                d.invalidate_frames();
             }
             "Page.loadEventFired" => {
                 d.loads += 1;
                 d.loading = false;
-                d.frames_dirty = true;
+                d.invalidate_frames();
             }
             "Page.navigatedWithinDocument" => {
                 if p["frameId"].as_str() == Some(d.main_frame.as_str()) {
@@ -683,7 +837,7 @@ impl Cdp {
                 }
                 for sf in d.subframes.values_mut() {
                     if sf.in_process && sf.context == gone_id {
-                        sf.context = None;
+                        sf.invalidate_context();
                     }
                 }
             }
@@ -692,7 +846,7 @@ impl Cdp {
                 d.contexts_epoch += 1;
                 for sf in d.subframes.values_mut() {
                     if sf.in_process {
-                        sf.context = None;
+                        sf.invalidate_context();
                     }
                 }
             }
@@ -786,21 +940,56 @@ impl Cdp {
                     crate::net::record_global_wire_bytes(&url, wire_len);
                 }
             }
+            "Network.webSocketCreated" => {
+                d.net_seq += 1;
+                let n = d.net_seq;
+                d.net.push_back(NetEntry {
+                    n,
+                    request_id: p["requestId"].as_str().unwrap_or("").into(),
+                    url: p["url"].as_str().unwrap_or("").into(),
+                    method: "WS".into(),
+                    kind: "WebSocket".into(),
+                    ..Default::default()
+                });
+                while d.net.len() > NET_KEEP { d.net.pop_front(); }
+            }
+            "Network.webSocketFrameReceived" => {
+                let rid = p["requestId"].as_str().unwrap_or("");
+                if p["response"]["opcode"].as_f64() == Some(1.0)
+                    && let Some(data) = p["response"]["payloadData"].as_str()
+                    && let Some(e) = d.net.iter_mut().rev().find(|e| e.request_id == rid && e.kind == "WebSocket")
+                    && e.body_chunks.len() + data.len() < 64 * 1024
+                {
+                    e.body_chunks.push_str(data);
+                    e.body_chunks.push('\n');
+                    e.size = e.body_chunks.len() as u64;
+                }
+            }
+            "Network.webSocketClosed" => {
+                let rid = p["requestId"].as_str().unwrap_or("");
+                if let Some(e) = d.net.iter_mut().rev().find(|e| e.request_id == rid && e.kind == "WebSocket") {
+                    e.done = true;
+                }
+            }
             "Network.eventSourceMessageReceived" => {
                 d.last_net_activity = Some(Instant::now());
                 let rid = p["requestId"].as_str().unwrap_or("");
                 let ev_name = p["eventName"].as_str().unwrap_or("");
                 let data = p["data"].as_str().unwrap_or("");
+                let named = !ev_name.is_empty() && ev_name != "message";
+                let overhead = "data: \n\n".len() + if named { "event: \n".len() } else { 0 };
                 if let Some(e) = d.net.iter_mut().rev().find(|e| e.request_id == rid)
-                    && e.body_chunks.len() < 65_536
+                    && let Some(mut left) = (64 * 1024usize).checked_sub(e.body_chunks.len() + overhead)
                 {
-                    if !ev_name.is_empty() && ev_name != "message" {
+                    if named {
+                        let name = &ev_name[..ev_name.floor_char_boundary(left)];
+                        left -= name.len();
                         e.body_chunks.push_str("event: ");
-                        e.body_chunks.push_str(ev_name);
+                        e.body_chunks.push_str(name);
                         e.body_chunks.push('\n');
                     }
                     e.body_chunks.push_str("data: ");
-                    e.body_chunks.push_str(data);
+                    e.body_chunks.push_str(&data[..data.floor_char_boundary(left)]);
                     e.body_chunks.push_str("\n\n");
                     e.size = e.body_chunks.len() as u64;
                 }
@@ -823,11 +1012,13 @@ impl Cdp {
                 d.inflight.remove(&rid);
                 let err_text = p["errorText"].as_str().unwrap_or("failed").to_string();
                 let canceled = p["canceled"].as_bool() == Some(true);
+                let has_blocks = !d.fetch_blocks.is_empty();
                 let mut failed_url = None;
                 if let Some(e) = d.net.iter_mut().rev().find(|e| e.request_id == rid) {
                     e.done = true;
                     e.failed = Some(err_text.clone());
-                    if !canceled && !is_noisy_favicon(&e.url) {
+                    let blocked_by_us = err_text.starts_with("net::ERR_BLOCKED_BY_CLIENT") && has_blocks;
+                    if !(canceled || is_noisy_favicon(&e.url) || blocked_by_us) {
                         failed_url = Some(e.url.clone());
                     }
                 }
@@ -839,6 +1030,53 @@ impl Cdp {
         }
         drop(d);
         ps.cv.notify_all();
+    }
+
+    fn handle_fetch_paused(&self, sid: &str, p: &Value) {
+        let Some(rid) = p["requestId"].as_str() else { return };
+        let url = p["request"]["url"].as_str().unwrap_or("");
+        let req_method = p["request"]["method"].as_str().unwrap_or("GET");
+        let rtype = p["resourceType"].as_str().unwrap_or("");
+        let ps = self.pages.lock().unwrap().get(sid).cloned().or_else(|| {
+            let parent = self.child_to_parent.lock().unwrap().get(sid).map(|(p, _)| p.clone())?;
+            self.pages.lock().unwrap().get(&parent).cloned()
+        });
+        let action = match ps {
+            Some(ps) => {
+                let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+                decide_fetch_action(&mut d, url, req_method, rtype)
+            }
+            None => FetchAction::Continue,
+        };
+        match action {
+            FetchAction::Fulfill(m) => {
+                let headers: Vec<Value> = m
+                    .headers
+                    .into_iter()
+                    .map(|(name, value)| json!({"name": name, "value": value}))
+                    .collect();
+                let _ = self.send_pipelined(
+                    Some(sid),
+                    "Fetch.fulfillRequest",
+                    json!({
+                        "requestId": rid,
+                        "responseCode": m.status,
+                        "responseHeaders": headers,
+                        "body": m.body_b64,
+                    }),
+                );
+            }
+            FetchAction::Fail => {
+                let _ = self.send_pipelined(
+                    Some(sid),
+                    "Fetch.failRequest",
+                    json!({"requestId": rid, "errorReason": "BlockedByClient"}),
+                );
+            }
+            FetchAction::Continue => {
+                let _ = self.send_pipelined(Some(sid), "Fetch.continueRequest", json!({"requestId": rid}));
+            }
+        }
     }
 
     /// Send a CDP command without waiting for its reply (used to pipeline independent setup calls
@@ -869,10 +1107,11 @@ impl Cdp {
             self.pending.lock().unwrap().take(id);
             return Err(e);
         }
-        match rx.recv_timeout(timeout) {
+        match crate::workers::wait_reply(&rx, timeout, method == "Runtime.evaluate" || method == "Network.getResponseBody") {
             Ok(r) => r.map_err(|e| format!("{method}: {e}")),
             Err(_) => {
                 self.pending.lock().unwrap().take(id);
+                if crate::workers::is_cancelled() { return Err("request cancelled".into()); }
                 Err(format!("{method}: no answer in {}ms", timeout.as_millis()))
             }
         }
@@ -901,9 +1140,10 @@ impl Cdp {
             self.pending.lock().unwrap().take(id);
             return Err(e);
         }
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
         loop {
-            match rx.recv_timeout(Duration::from_millis(20)) {
+            let left = timeout.saturating_sub(start.elapsed());
+            match rx.recv_timeout(left.min(Duration::from_millis(20))) {
                 Ok(r) => return r.map(Some).map_err(|e| format!("{method}: {e}")),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return Err("browser connection closed".into()),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -911,7 +1151,7 @@ impl Cdp {
                         self.pending.lock().unwrap().take(id);
                         return Ok(None);
                     }
-                    if Instant::now() >= deadline {
+                    if start.elapsed() >= timeout {
                         self.pending.lock().unwrap().take(id);
                         return Err(format!("{method}: no answer in {}ms", timeout.as_millis()));
                     }
@@ -921,11 +1161,20 @@ impl Cdp {
     }
 
     pub fn forget_session(&self, session: &str) {
-        self.pending.lock().unwrap().fail_session(session, TAB_CLOSED);
-        self.child_to_parent.lock().unwrap().retain(|_, (parent, _)| parent != session);
-        if let Some(ps) = self.pages.lock().unwrap().remove(session) {
+        let page = self.pages.lock().unwrap().remove(session);
+        if let Some(ps) = page {
             ps.data.lock().unwrap().closed = true;
             ps.cv.notify_all();
+        }
+        // A parent detach need not be followed by individual iframe detach events.
+        let children: Vec<_> = self.child_to_parent.lock().unwrap()
+            .extract_if(|_, (parent, _)| parent == session)
+            .map(|(child, _)| child)
+            .collect();
+        let mut pending = self.pending.lock().unwrap();
+        pending.fail_session(session, TAB_CLOSED);
+        for child in children {
+            pending.fail_session(&child, TAB_CLOSED);
         }
     }
 
@@ -997,10 +1246,11 @@ impl Cdp {
                         .and_then(|s| std::path::Path::new(s).file_name())
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_default(),
-                    path: fp.clone(),
-                    state: state.clone(),
-                    received,
-                    total,
+                    path: None,
+                    // The first event after connecting may already be terminal.
+                    state: String::new(),
+                    received: 0,
+                    total: 0,
                 });
                 while dls.len() > DL_KEEP {
                     dls.pop_front();
@@ -1117,7 +1367,7 @@ fn record_exception(d: &mut PageData, p: &Value, prefix: &str) {
         .unwrap_or("uncaught exception")
         .to_string();
     let loc = ed["url"].as_str().filter(|u| !u.is_empty()).map(|u| {
-        let line = ed["lineNumber"].as_u64().map(|l| l + 1).unwrap_or(0);
+        let line = ed["lineNumber"].as_u64().and_then(|l| l.checked_add(1)).unwrap_or(0);
         format!(" ({}:{line})", crate::model::clip(strip_query(u), 60))
     });
     d.push_error("exception", format!("{prefix}{msg}{}", loc.unwrap_or_default()), true);
@@ -1147,10 +1397,10 @@ mod tests {
         assert!(!calls.try_add(4, None, late), "dead Calls must reject new waiters atomically");
     }
 
-    #[test]
-    fn oopif_detach_navigate_and_main_navigate_clear_stale_state() {
+    fn test_cdp() -> (Cdp, TcpStream) {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let peer = l.accept().unwrap().0;
         let ws = WebSocket::from_raw_socket(s, Role::Client, None);
         let cdp = Cdp {
             transport: Transport::Ws(Box::new(Mutex::new(ws))),
@@ -1162,6 +1412,158 @@ mod tests {
             download_seq: AtomicU64::new(0),
             download_dir: Mutex::new(None),
         };
+        (cdp, peer)
+    }
+
+    #[test]
+    fn terminal_download_progress_without_a_begin_event_is_reported_once() {
+        let (cdp, _peer) = test_cdp();
+        let done = json!({"guid": "a", "state": "completed", "filePath": "файл.txt", "receivedBytes": 12});
+        cdp.record_download_progress(&done);
+        let (cursor, lines) = cdp.downloads_since(0);
+        assert_eq!(lines, ["файл.txt -> файл.txt (12B)"]);
+        cdp.record_download_begin(&json!({"guid": "a", "suggestedFilename": "файл.txt"}));
+        cdp.record_download_progress(&done);
+        assert_eq!(cdp.downloads_since(cursor), (cursor, vec![]));
+
+        let canceled = json!({"guid": "b", "state": "canceled"});
+        cdp.record_download_progress(&canceled);
+        cdp.record_download_progress(&canceled);
+        let (next, lines) = cdp.downloads_since(cursor);
+        assert_eq!(next, cursor + 1);
+        assert_eq!(lines, ["b (canceled)"]);
+    }
+
+    #[test]
+    fn expired_and_aborted_cdp_calls_remove_their_waiters() {
+        let (cdp, _peer) = test_cdp();
+        let call = |timeout, abort| cdp.call_unless(None, "Test.wait", json!({}), timeout, || abort);
+        assert_eq!(call(Duration::ZERO, false).unwrap_err(), "Test.wait: no answer in 0ms");
+        assert_eq!(call(Duration::MAX, true).unwrap(), None);
+        assert!(cdp.pending.lock().unwrap().waiting.is_empty());
+    }
+
+    #[test]
+    fn replies_move_body_storage_and_preserve_missing_results_and_errors() {
+        let (cdp, _peer) = test_cdp();
+        let reply = |msg: Value| {
+            let (tx, rx) = mpsc::channel();
+            assert!(cdp.pending.lock().unwrap().try_add(1, None, tx));
+            cdp.handle_message(msg);
+            rx.try_recv().unwrap()
+        };
+        let msg = json!({"id": 1, "result": {"body": "я".repeat(65536)}});
+        let ptr = msg["result"]["body"].as_str().unwrap().as_ptr();
+        let result = reply(msg).unwrap();
+        assert_eq!(result["body"].as_str().unwrap().as_ptr(), ptr);
+        assert_eq!(reply(json!({"id": 1})), Ok(Value::Null));
+        assert_eq!(reply(json!({"id": 1, "error": {"message": "closed"}})), Err("closed".into()));
+    }
+
+    #[test]
+    fn closing_a_page_ends_its_iframe_calls_without_waiting_for_child_detach() {
+        let (cdp, _peer) = test_cdp();
+        let wait = |id, parent: &str, child: &str| {
+            cdp.add_page(parent, parent);
+            cdp.on_event(&json!({
+                "sessionId": parent, "method": "Target.attachedToTarget",
+                "params": {"sessionId": child, "targetInfo": {"type": "iframe", "targetId": child}}
+            }));
+            let (tx, rx) = mpsc::channel();
+            assert!(cdp.pending.lock().unwrap().try_add(id, Some(child), tx));
+            rx
+        };
+        let a = wait(1, "A", "frame-a");
+        let b = wait(2, "B", "frame-b");
+        cdp.forget_session("A");
+        assert_eq!(a.try_recv().unwrap(), Err(TAB_CLOSED.into()));
+        assert!(cdp.child_to_parent.lock().unwrap().contains_key("frame-b"));
+        cdp.handle_message(json!({"id": 2, "result": true}));
+        assert_eq!(b.try_recv().unwrap(), Ok(json!(true)));
+    }
+
+    #[test]
+    fn swapping_iframe_sessions_retires_only_the_old_frame() {
+        let (cdp, _peer) = test_cdp();
+        let ps = cdp.add_page("page", "1");
+        let attach = |child: &str| cdp.on_event(&json!({
+            "sessionId": "page", "method": "Target.attachedToTarget",
+            "params": {"sessionId": child, "targetInfo": {"type": "iframe", "targetId": "frame"}}
+        }));
+        let chooser = |sid: &str| cdp.on_event(&json!({
+            "sessionId": sid, "method": "Page.fileChooserOpened",
+            "params": {"backendNodeId": 20, "frameId": "frame"}
+        }));
+        let (page_tx, page_rx) = mpsc::channel();
+        assert!(cdp.pending.lock().unwrap().try_add(1, Some("page"), page_tx));
+        chooser("page");
+        attach("old");
+        assert!(ps.data.lock().unwrap().file_chooser.is_none());
+        let (tx, rx) = mpsc::channel();
+        assert!(cdp.pending.lock().unwrap().try_add(2, Some("old"), tx));
+        chooser("old");
+        attach("new");
+        assert_eq!(rx.try_recv().unwrap(), Err(TAB_CLOSED.into()));
+        assert!(ps.data.lock().unwrap().file_chooser.is_none());
+        chooser("new");
+        cdp.on_event(&json!({"method": "Target.detachedFromTarget", "params": {"sessionId": "old"}}));
+        cdp.handle_message(json!({"id": 1, "result": true}));
+        assert_eq!(page_rx.try_recv().unwrap(), Ok(json!(true)));
+        let d = ps.data.lock().unwrap();
+        assert_eq!(d.subframes["frame"].session_id, "new");
+        assert_eq!(d.file_chooser.as_ref().unwrap().session_id.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn stale_frame_failures_do_not_defer_a_new_document() {
+        let (cdp, _peer) = test_cdp();
+        let ps = cdp.add_page("page", "7");
+        let attach = |sid: &str| cdp.on_event(&json!({
+            "sessionId": "page", "method": "Target.attachedToTarget",
+            "params": {"sessionId": sid, "targetInfo": {"type": "iframe", "targetId": "frame"}}
+        }));
+        let epoch = || ps.data.lock().unwrap().subframes["frame"].context_epoch;
+        let skip = || ps.data.lock().unwrap().subframes["frame"].skip_until;
+        let until = Instant::now() + Duration::from_secs(3);
+        attach("a");
+        let first = epoch();
+        cdp.on_event(&json!({
+            "sessionId": "a", "method": "Page.frameNavigated", "params": {"frame": {"id": "frame"}}
+        }));
+        ps.defer_subframe("frame", first, until);
+        assert_eq!(skip(), None);
+        let second = epoch();
+        attach("b");
+        ps.defer_subframe("frame", second, until);
+        assert_eq!(skip(), None);
+        ps.defer_subframe("frame", epoch(), until);
+        assert_eq!(skip(), Some(until));
+    }
+
+    #[test]
+    fn oopif_navigation_ends_only_that_frames_observation_backoff() {
+        let (cdp, _peer) = test_cdp();
+        let ps = cdp.add_page("page", "7");
+        let later = Instant::now() + Duration::from_secs(3);
+        for id in ["a", "b"] {
+            cdp.on_event(&json!({
+                "sessionId": "page", "method": "Target.attachedToTarget",
+                "params": {"sessionId": id, "targetInfo": {"type": "iframe", "targetId": id}}
+            }));
+            ps.data.lock().unwrap().subframes.get_mut(id).unwrap().skip_until = Some(later);
+        }
+        cdp.on_event(&json!({
+            "sessionId": "a", "method": "Page.frameNavigated",
+            "params": {"frame": {"id": "a", "url": "https://frame.test/ready"}}
+        }));
+        let d = ps.data.lock().unwrap();
+        assert_eq!(d.subframes["a"].skip_until, None);
+        assert_eq!(d.subframes["b"].skip_until, Some(later));
+    }
+
+    #[test]
+    fn oopif_detach_navigate_and_main_navigate_clear_stale_state() {
+        let (cdp, _peer) = test_cdp();
         let ps = cdp.add_page("tab:1:1", "1");
         cdp.on_event(&json!({
             "sessionId": "tab:1:1",
@@ -1229,6 +1631,59 @@ mod tests {
     }
 
     #[test]
+    fn overflowing_exception_line_uses_unknown_location_and_keeps_processing_events() {
+        let (cdp, _peer) = test_cdp();
+        let ps = cdp.add_page("page", "1");
+        for line in [u64::MAX, 0] {
+            cdp.handle_message(json!({
+                "sessionId": "page", "method": "Runtime.exceptionThrown",
+                "params": {"exceptionDetails": {"url": "https://a.test/app.js", "lineNumber": line}}
+            }));
+        }
+        let (_, errors) = ps.data.lock().unwrap().errors_since(0);
+        assert!(errors[0].contains("app.js:0)"));
+        assert!(errors[1].contains("app.js:1)"));
+    }
+
+    #[test]
+    fn websocket_capture_only_retains_incoming_text_frames() {
+        let (cdp, _peer) = test_cdp();
+        let ps = cdp.add_page("page", "1");
+        let event = |name, params| cdp.on_event(&json!({"sessionId":"page","method":name,"params":params}));
+        event("Network.webSocketCreated", json!({"requestId":"r","url":"wss://chat.test/ws"}));
+        for (opcode, text) in [(1, r#"{"id":"🚀"}"#), (2, "binary"), (1, r#"{"id":"2"}"#)] {
+            event("Network.webSocketFrameReceived", json!({"requestId":"r","response":{"opcode":opcode,"payloadData":text}}));
+        }
+        let d = ps.data.lock().unwrap();
+        let e = &d.net[0];
+        let show = |tab| super::super::bodies::display(e, &e.body_chunks, "json:id", Some(tab), &crate::config::Config::default());
+        assert_eq!(show("chat.test").unwrap(), "#1 wss://chat.test/ws\n[\"🚀\",\"2\"]");
+        assert!(show("other.test").is_err());
+    }
+
+    #[test]
+    fn oversized_sse_fields_stay_within_the_capture_budget_on_utf8_boundaries() {
+        let (cdp, _peer) = test_cdp();
+        let ps = cdp.add_page("page", "1");
+        let long = "я🚀".repeat(20_000);
+        for (name, data) in [("message", long.as_str()), (long.as_str(), "ok")] {
+            let mut d = ps.data.lock().unwrap();
+            d.net.clear();
+            d.net.push_back(NetEntry { request_id: "r".into(), ..Default::default() });
+            drop(d);
+            for (event, text) in [("update", "привет"), (name, data), ("message", "ignored")] {
+                cdp.on_event(&json!({"sessionId": "page", "method": "Network.eventSourceMessageReceived",
+                    "params": {"requestId": "r", "eventName": event, "data": text}}));
+            }
+            let d = ps.data.lock().unwrap();
+            let body = &d.net[0].body_chunks;
+            assert!(body.starts_with("event: update\ndata: привет\n\n"));
+            assert!((65_533..=65_536).contains(&body.len()), "captured {} bytes", body.len());
+            assert!(body.ends_with("\n\n"));
+        }
+    }
+
+    #[test]
     fn page_errors_advance_cursor_and_separate_warnings_from_errors() {
         let mut d = PageData::default();
         record_console(&mut d, &json!({"type": "warning", "args": [{"value": "deprecated api"}]}), "");
@@ -1266,5 +1721,33 @@ mod tests {
         assert_eq!(fresh.net_seq, 2);
         assert_eq!(fresh.errors.len(), 1);
         assert_eq!(fresh.err_seq, 1);
+    }
+
+    #[test]
+    fn fetch_interception_rules_match_globs_resource_types_and_mock_priority() {
+        assert!(url_matches("*/api/users*", "https://app.test/v1/api/users?page=2"));
+        assert!(url_matches("/api/mockable", "http://127.0.0.1:9999/api/mockable"));
+        assert!(!url_matches("*.png", "https://app.test/app.js"));
+        assert_eq!(normalize_resource_type("img"), "Image");
+        assert_eq!(normalize_resource_type("fonts"), "Font");
+
+        let mut d = PageData::default();
+        d.fetch_blocks.push(BlockRule { url_pattern: None, resource_type: Some("Image".into()) });
+        d.fetch_blocks.push(BlockRule { url_pattern: Some("*analytics*".into()), resource_type: None });
+        d.fetch_mocks.push(MockRule {
+            url_pattern: "*/api/mockable*".into(),
+            method: Some("GET".into()),
+            status: 201,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body_b64: "e30=".into(),
+            body_len: 2,
+        });
+        assert!(matches!(decide_fetch_action(&mut d, "http://127.0.0.1/a.png", "GET", "Image"), FetchAction::Fail));
+        assert!(matches!(decide_fetch_action(&mut d, "https://cdn.test/analytics.js", "GET", "Script"), FetchAction::Fail));
+        assert!(matches!(decide_fetch_action(&mut d, "http://127.0.0.1/api/mockable", "GET", "Fetch"), FetchAction::Fulfill(m) if m.status == 201));
+        assert!(matches!(decide_fetch_action(&mut d, "http://127.0.0.1/api/mockable", "POST", "Fetch"), FetchAction::Continue));
+        assert!(matches!(decide_fetch_action(&mut d, "http://127.0.0.1/app.js", "GET", "Script"), FetchAction::Continue));
+        assert_eq!(d.fetch_blocked_count, 2);
+        assert_eq!(d.fetch_mocked_count, 1);
     }
 }
