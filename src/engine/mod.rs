@@ -561,6 +561,8 @@ pub trait Driver: Send + Sync {
     /// Associate `handle` with Chrome tab group `group`; when `move_tab` is true, move an
     /// agent-opened tab into that group (user-owned tabs are never moved, only tagged for child popups).
     fn assign_tab_group(&self, _handle: &str, _group: &str, _move_tab: bool) {}
+    /// Close/ungroup any remaining agent-opened tabs (such as untracked popups) in Chrome tab group `group`.
+    fn close_tab_group(&self, _group: &str) {}
     fn launch(&self, _app: &str, _args: &str) -> Result<TargetInfo, String> {
         Err("this driver cannot launch apps".into())
     }
@@ -810,6 +812,8 @@ struct Registry {
     launch_meta: HashMap<String, (String, String)>,
     /// Targets that have already succeeded on at least one mutating action (never auto-relaunched).
     mutated: HashSet<String>,
+    /// Chrome tab group title last assigned to an agent-opened `Kind::User` target.
+    tab_groups: HashMap<String, String>,
 }
 
 impl Registry {
@@ -841,6 +845,7 @@ impl Registry {
         self.reusable.remove(id);
         self.launch_meta.remove(id);
         self.mutated.remove(id);
+        self.tab_groups.remove(id);
         let info = self.entries.remove(id)?;
         self.by_handle.remove(&(info.kind, info.handle.clone()));
         Some(info)
@@ -863,6 +868,8 @@ struct Lease {
 struct SessionGroup {
     title: String,
     explicit: bool,
+    touched_at: Instant,
+    retired: HashMap<String, Instant>,
 }
 
 type DownloadScope = (u64, Kind, Option<u32>);
@@ -1347,10 +1354,20 @@ impl Engine {
 
     pub(super) fn set_session_group(&self, session: u64, raw: &str, move_existing: bool) -> Option<String> {
         let title = sanitize_group_name(raw)?;
+        let now = Instant::now();
         let should_move = {
             let mut groups = lock_or_recover(&self.session_groups);
-            let prev = groups.insert(session, SessionGroup { title: title.clone(), explicit: true });
-            move_existing || prev.as_ref().is_some_and(|p| !p.explicit && p.title != title)
+            let prev = groups.remove(&session);
+            let mut retired = prev.as_ref().map(|p| p.retired.clone()).unwrap_or_default();
+            retired.retain(|k, _| !k.eq_ignore_ascii_case(&title));
+            let should_move = move_existing || prev.as_ref().is_some_and(|p| !p.explicit && !p.title.eq_ignore_ascii_case(&title));
+            if let Some(p) = &prev
+                && !p.title.eq_ignore_ascii_case(&title)
+            {
+                retired.insert(p.title.clone(), p.touched_at);
+            }
+            groups.insert(session, SessionGroup { title: title.clone(), explicit: true, touched_at: now, retired });
+            should_move
         };
         if should_move {
             self.move_session_user_tabs_to_group(session, &title);
@@ -1370,10 +1387,27 @@ impl Engine {
         {
             return title;
         }
+        let has_live_user_tab = {
+            let reg = lock_or_recover(&self.reg);
+            reg.opened_by.iter().any(|(id, s)| {
+                *s == session
+                    && reg.opened.contains(id)
+                    && reg.entries.get(id).is_some_and(|i| i.kind == Kind::User)
+            })
+        };
+        let now = Instant::now();
         let live = lock_or_recover(&self.live_sessions);
         let mut groups = lock_or_recover(&self.session_groups);
-        if let Some(existing) = groups.get(&session) {
-            return existing.title.clone();
+        let mut retired = HashMap::new();
+        if let Some(existing) = groups.get_mut(&session) {
+            if existing.explicit || has_live_user_tab {
+                existing.touched_at = now;
+                return existing.title.clone();
+            }
+            // Refresh auto-named groups once all agent-opened user tabs of a long-lived session have closed.
+            let prev = groups.remove(&session).unwrap();
+            retired = prev.retired;
+            retired.insert(prev.title, prev.touched_at);
         }
         let client = live.get(&session).and_then(|c| humanize_client_name(c));
         let topic = fallback_hint
@@ -1393,24 +1427,106 @@ impl Engine {
             title = format!("{}{suffix}", clip_group_title(&base, max_base));
             n += 1;
         }
-        groups.insert(session, SessionGroup { title: title.clone(), explicit: false });
+        retired.retain(|k, _| !k.eq_ignore_ascii_case(&title));
+        groups.insert(session, SessionGroup { title: title.clone(), explicit: false, touched_at: now, retired });
         title
     }
 
     fn move_session_user_tabs_to_group(&self, session: u64, group: &str) {
         let Some(drv) = self.running(Kind::User) else { return };
         let handles: Vec<String> = {
-            let reg = lock_or_recover(&self.reg);
-            reg.opened_by
+            let mut reg = lock_or_recover(&self.reg);
+            let ids: Vec<String> = reg
+                .opened_by
                 .iter()
                 .filter(|(_, s)| **s == session)
                 .filter(|(id, _)| reg.opened.contains(*id))
-                .filter_map(|(id, _)| reg.entries.get(id).filter(|i| i.kind == Kind::User).map(|i| i.handle.clone()))
-                .collect()
+                .filter(|(id, _)| reg.entries.get(*id).is_some_and(|i| i.kind == Kind::User))
+                .map(|(id, _)| id.clone())
+                .collect();
+            let mut handles = Vec::with_capacity(ids.len());
+            for id in ids {
+                reg.tab_groups.insert(id.clone(), group.to_string());
+                if let Some(info) = reg.entries.get(&id) {
+                    handles.push(info.handle.clone());
+                }
+            }
+            handles
         };
         for handle in handles {
             drv.assign_tab_group(&handle, group, true);
         }
+    }
+
+    pub(super) fn close_unused_tab_groups(&self, candidates: Vec<String>) {
+        if candidates.is_empty() {
+            return;
+        }
+        let Some(drv) = self.running(Kind::User) else { return };
+        let live_tab_groups: Vec<String> = {
+            let reg = lock_or_recover(&self.reg);
+            reg.tab_groups.values().cloned().collect()
+        };
+        let live_session_groups: Vec<String> = {
+            let groups = lock_or_recover(&self.session_groups);
+            groups.values().map(|g| g.title.clone()).collect()
+        };
+        let mut seen: Vec<String> = Vec::new();
+        for title in candidates {
+            if seen.iter().any(|s| s.eq_ignore_ascii_case(&title)) {
+                continue;
+            }
+            if live_tab_groups.iter().any(|g| g.eq_ignore_ascii_case(&title))
+                || live_session_groups.iter().any(|g| g.eq_ignore_ascii_case(&title))
+            {
+                continue;
+            }
+            seen.push(title.clone());
+            drv.close_tab_group(&title);
+        }
+    }
+
+    pub(super) fn reap_idle_session_groups(&self, ttl: Duration) {
+        let now = Instant::now();
+        let (active_user_sessions, live_tab_groups): (HashSet<u64>, Vec<String>) = {
+            let reg = lock_or_recover(&self.reg);
+            let sessions = reg
+                .opened_by
+                .iter()
+                .filter(|(id, _)| reg.opened.contains(*id) && reg.entries.get(*id).is_some_and(|i| i.kind == Kind::User))
+                .map(|(_, s)| *s)
+                .collect();
+            let tgs = reg.tab_groups.values().cloned().collect();
+            (sessions, tgs)
+        };
+        let mut to_close: Vec<String> = Vec::new();
+        {
+            let mut groups = lock_or_recover(&self.session_groups);
+            let stale_sessions: Vec<u64> = groups
+                .iter()
+                .filter(|(s, sg)| {
+                    !active_user_sessions.contains(s) && now.saturating_duration_since(sg.touched_at) >= ttl
+                })
+                .map(|(s, _)| *s)
+                .collect();
+            for s in stale_sessions {
+                if let Some(sg) = groups.remove(&s) {
+                    to_close.push(sg.title);
+                    to_close.extend(sg.retired.into_keys());
+                }
+            }
+            for sg in groups.values_mut() {
+                sg.retired.retain(|title, since| {
+                    let keep = live_tab_groups.iter().any(|g| g.eq_ignore_ascii_case(title))
+                        || now.saturating_duration_since(*since) < ttl;
+                    if !keep {
+                        to_close.push(title.clone());
+                    }
+                    keep
+                });
+            }
+        }
+        self.close_unused_tab_groups(to_close);
     }
 
     pub fn session_closed(&self, session: u64) {
@@ -1448,10 +1564,15 @@ impl Engine {
         }
         lock_or_recover(&self.net_write_grants).retain(|(s, _, _), _| *s != session);
         lock_or_recover(&self.live_sessions).remove(&session);
-        lock_or_recover(&self.session_groups).remove(&session);
+        let closed_group = lock_or_recover(&self.session_groups).remove(&session);
         lock_or_recover(&self.captcha_sessions).remove(&session);
         self.skills.session_closed(session);
         self.close_session_user_tabs(owned_user);
+        if let Some(sg) = closed_group {
+            let mut candidates = vec![sg.title];
+            candidates.extend(sg.retired.into_keys());
+            self.close_unused_tab_groups(candidates);
+        }
         self.trim_user_tab_pool();
     }
 

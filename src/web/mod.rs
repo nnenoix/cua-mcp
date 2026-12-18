@@ -391,6 +391,9 @@ impl WebDriver {
             for tid in opened {
                 let _ = cdp.call(None, "Target.closeTarget", json!({"targetId": tid}), Duration::from_secs(2));
             }
+            if matches!(self.mode, WebMode::LiveBridge(_)) {
+                let _ = cdp.call(None, "Cua.cleanupAgentTabs", json!({}), Duration::from_secs(2));
+            }
         }
     }
 
@@ -1068,6 +1071,10 @@ impl Driver for WebDriver {
 
     fn assign_tab_group(&self, handle: &str, group: &str, move_tab: bool) {
         WebDriver::assign_tab_group(self, handle, group, move_tab)
+    }
+
+    fn close_tab_group(&self, group: &str) {
+        WebDriver::close_tab_group(self, group)
     }
 
     fn close(&self, handle: &str) -> Result<(), String> {
@@ -1963,6 +1970,21 @@ impl Driver for UserBrowserDriver {
             d.assign_tab_group(tab_handle(handle), group, move_tab);
         }
     }
+    fn close_tab_group(&self, group: &str) {
+        let drivers: Vec<_> = self.bridge_cdp.lock().unwrap().values().cloned().collect();
+        let mut covered = HashSet::new();
+        for d in drivers {
+            if let WebMode::LiveBridge(id) = d.mode {
+                covered.insert(id);
+            }
+            d.close_tab_group(group);
+        }
+        for link in bridge::links() {
+            if !covered.contains(&link.link_id) {
+                let _ = link.call("close_group", json!({"group": group}), Duration::from_secs(3));
+            }
+        }
+    }
     fn close(&self, handle: &str) -> Result<(), String> {
         self.for_handle(handle)?.close(tab_handle(handle))
     }
@@ -2104,8 +2126,17 @@ impl Driver for UserBrowserDriver {
     }
     fn shutdown(&self) {
         let drivers: Vec<_> = self.bridge_cdp.lock().unwrap().values().cloned().collect();
+        let mut covered = HashSet::new();
         for d in drivers {
+            if let WebMode::LiveBridge(id) = d.mode {
+                covered.insert(id);
+            }
             d.shutdown();
+        }
+        for link in bridge::links() {
+            if !covered.contains(&link.link_id) {
+                let _ = link.call("cleanup_agent_tabs", json!({}), Duration::from_secs(2));
+            }
         }
         let driver = self.state.lock().unwrap().driver.clone();
         if let Some(d) = driver {

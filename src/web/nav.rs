@@ -286,8 +286,18 @@ impl WebDriver {
         }
     }
 
+    pub(super) fn close_tab_group(&self, group: &str) {
+        if !matches!(self.mode, WebMode::LiveBridge(_)) {
+            return;
+        }
+        let cdp = self.browser.lock().unwrap().as_ref().filter(|b| b.cdp.alive()).map(|b| b.cdp.clone());
+        if let Some(cdp) = cdp {
+            let _ = cdp.call(None, "Cua.closeGroup", json!({"group": group}), Duration::from_secs(3));
+        }
+    }
+
     pub(super) fn close(&self, handle: &str) -> Result<(), String> {
-        if self.is_live() && !self.opened.lock().unwrap().contains(handle) {
+        if matches!(self.mode, WebMode::LiveCdp) && !self.opened.lock().unwrap().contains(handle) {
             return Err("this is one of your own tabs; cua-mcp closes only the tabs it opened".into());
         }
         let cdp = self.cdp()?;

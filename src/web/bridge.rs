@@ -30,7 +30,17 @@ pub const NATIVE_HOST_NAME: &str = "com.cua_mcp.bridge";
 /// Deterministic Chrome extension ID derived from the RSA public key embedded in `extension/manifest.json`.
 pub const EXTENSION_ID: &str = "ekoeaagpafmimjjofkiolidmomcekiaj";
 /// Version shipped in `extension/manifest.json` and `extension/background.js`.
-pub const EXTENSION_VERSION: &str = "0.3.9";
+pub const EXTENSION_VERSION: &str = "0.3.10";
+
+fn master_id() -> &'static str {
+    static MASTER_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    MASTER_ID.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        format!("{}-{nanos}", std::process::id())
+    })
+}
 
 const EXT_MANIFEST: &str = include_str!("../../extension/manifest.json");
 const EXT_BACKGROUND: &str = include_str!("../../extension/background.js");
@@ -168,6 +178,22 @@ impl BridgeLink {
         self.pipe.close_now();
     }
 
+    /// Notify the extension which master process owns this link so a master restart can clean up
+    /// orphaned agent tabs left by a previous master.
+    fn send_master_hello(&self) {
+        if !self.alive() {
+            return;
+        }
+        let line = format!("{}\n", json!({"m": "master_hello", "masterId": master_id()}));
+        let send = {
+            let _g = self.write.lock().unwrap();
+            self.pipe.write_all(line.as_bytes())
+        };
+        if send.is_err() {
+            self.close();
+        }
+    }
+
     /// Subscribe to CDP replies (`cdp_reply`) and pushed events (`cdp_event`) over this bridge link.
     pub fn attach_cdp(&self) -> Result<mpsc::Receiver<Value>, String> {
         let mut sink = self.cdp_sink.lock().unwrap();
@@ -303,6 +329,9 @@ impl BridgeRegistry {
             return;
         }
         link.wait_hello(Duration::from_millis(500));
+        if link.alive() {
+            link.send_master_hello();
+        }
         if link.alive() {
             self.admit(link);
         }
@@ -758,6 +787,12 @@ impl Driver for BridgeDriver {
     fn assign_tab_group(&self, handle: &str, group: &str, move_tab: bool) {
         if let Ok(link) = self.link() {
             let _ = link.call("set_tab_group", json!({"h": handle, "group": group, "move": move_tab}), Duration::from_secs(2));
+        }
+    }
+
+    fn close_tab_group(&self, group: &str) {
+        if let Ok(link) = self.link() {
+            let _ = link.call("close_group", json!({"group": group}), Duration::from_secs(3));
         }
     }
 
@@ -1577,5 +1612,48 @@ mod tests {
         assert!(link.call("ping", json!({}), Duration::from_secs(5)).is_err());
         assert!(t0.elapsed() < Duration::from_millis(500));
         let _ = client.join();
+    }
+
+    #[test]
+    fn bridge_greeting_sends_master_hello_and_driver_closes_tab_groups() {
+        let registry = BridgeRegistry::new();
+        let name = format!(r"\\.\pipe\cua-bridge-master-hello-{}", std::process::id());
+        let sec = UserOnly::new().unwrap();
+        let server = Pipe::server(&name, &sec, true).unwrap();
+        let client_name = name.clone();
+        let client = std::thread::spawn(move || {
+            let p = Pipe::connect(&client_name, Duration::from_secs(5)).unwrap();
+            let _ = p.write_all(b"{\"hello\":{\"version\":\"0.3.10\",\"browser\":\"Chrome\",\"cdp\":false}}\n");
+            let mut r = BufReader::new(&p);
+            let mut line = String::new();
+            let mut saw_master_hello = false;
+            let mut saw_close_group = None;
+            while r.read_line(&mut line).unwrap_or(0) > 0 {
+                let msg: Value = serde_json::from_str(&line).unwrap();
+                if msg["m"] == "master_hello" {
+                    assert!(msg["masterId"].as_str().is_some_and(|s| !s.is_empty()));
+                    saw_master_hello = true;
+                } else if msg["m"] == "close_group" {
+                    let id = msg["id"].as_u64().unwrap();
+                    saw_close_group = msg["p"]["group"].as_str().map(str::to_string);
+                    let _ = p.write_all(format!("{}\n", json!({"id": id, "ok": {"closed": 1}})).as_bytes());
+                    break;
+                }
+                line.clear();
+            }
+            (saw_master_hello, saw_close_group)
+        });
+        server.accept().unwrap();
+        let link = Arc::new(BridgeLink::new(Arc::new(server), std::process::id(), "Chrome".into()));
+        let reader = link.clone();
+        let started = std::thread::Builder::new().spawn(move || reader.read_replies());
+        registry.finish_greeting(link.clone(), started);
+        assert_eq!(registry.links().len(), 1);
+        let drv = BridgeDriver::with_link(link.clone());
+        drv.close_tab_group("Claude refund");
+        link.close();
+        let (saw_hello, closed_group) = client.join().unwrap();
+        assert!(saw_hello, "finish_greeting must send master_hello");
+        assert_eq!(closed_group.as_deref(), Some("Claude refund"));
     }
 }

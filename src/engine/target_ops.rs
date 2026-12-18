@@ -241,6 +241,7 @@ impl Engine {
             out
         };
         self.close_pooled_targets(expired, Some(ttl));
+        self.reap_idle_session_groups(ttl);
     }
 
     // ---------- target ----------
@@ -776,6 +777,7 @@ impl Engine {
                 }
                 if let Some(grp) = group {
                     d.assign_tab_group(&info.handle, grp, true);
+                    lock_or_recover(&self.reg).tab_groups.insert(id.clone(), grp.to_string());
                 }
                 let nav_res = d.perform(&info.handle, &DAction::Navigate { url: url.to_string() });
                 if let Err(e) = nav_res {
@@ -809,6 +811,11 @@ impl Engine {
         let info = d.open_url_profile(url, group, profile)?;
         drop(net_permit);
         let id = self.register_opened_by(info.clone(), session);
+        if kind == Kind::User
+            && let Some(grp) = group
+        {
+            lock_or_recover(&self.reg).tab_groups.insert(id.clone(), grp.to_string());
+        }
         let _ = self.lease(session, &id);
         let lock = self.op_lock(&id);
         let g = lock_or_recover(&lock);

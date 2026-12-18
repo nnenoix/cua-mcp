@@ -73,19 +73,19 @@ test('aria-labelledby resolves IDs in the control’s own shadow tree', () => {
   assert.match(agent.styles('чужая метка'), /no matching/);
 });
 
-function bridge(tabs = {}, session = {}, windows = {}, downloads) {
-  const event = { addListener() {} };
+function bridge(tabs = {}, session = {}, windows = {}, downloads, alarms = {}) {
+  const event = { addListener() {}, removeListener() {} };
   const sent = [];
   const port = { onMessage: event, onDisconnect: event, postMessage: m => { if (!m.hello) sent.push(m); } };
   const chrome = {
     runtime: { connectNative: () => port, onStartup: event, onInstalled: event },
     downloads,
     storage: { local: { get: async () => ({ profileKey: 'test' }) }, session },
-    tabs: { query: async () => [], onActivated: event, onCreated: event, onRemoved: event, ...tabs },
+    tabs: { query: async () => [], onActivated: event, onCreated: event, onRemoved: event, onUpdated: event, ...tabs },
     windows: { onFocusChanged: event, onRemoved: event, ...windows },
-    alarms: { create() {}, onAlarm: event },
+    alarms: { create() {}, clear: async () => true, onAlarm: event, ...alarms },
   };
-  const context = { chrome, navigator: { userAgent: 'test' }, sent };
+  const context = { chrome, navigator: { userAgent: 'test' }, sent, setTimeout, clearTimeout };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../extension/background.js'), 'utf8'), context);
   return context;
 }
@@ -777,4 +777,224 @@ test('parse includes same-origin frames and shadow roots under those frames', ()
   for (let i = 0; i < 2; i++) {
     assert.deepEqual(wire(agent.parse('links')), [{ text: 'Далее', href: 'https://shop.test/child/next' }]);
   }
+});
+
+test('closeTarget and dispatch close await groupChain and ungroup before remove', async () => {
+  const ops = [];
+  let releaseQuery;
+  const queryGate = new Promise(resolve => { releaseQuery = resolve; });
+  const worker = bridge({
+    get: async id => ({ id, windowId: 1, groupId: -1 }),
+    group: async ({ tabIds }) => { ops.push(['group', ...tabIds]); return 50; },
+    ungroup: async id => { ops.push(['ungroup', id]); },
+    remove: async id => { ops.push(['remove', id]); },
+  }, { get: async () => ({ openedByUs: [7, 8] }), set: async () => {} });
+  worker.chrome.tabGroups = {
+    query: async () => { await queryGate; return [{ id: 50 }]; },
+    move: async () => {},
+    update: async () => {},
+  };
+  const grouping = worker.groupAgentTab({ id: 7, windowId: 1 }, 'dns product');
+  const closing = worker.handleCdp('Target.closeTarget', { targetId: '7' });
+  releaseQuery();
+  await Promise.all([grouping, closing]);
+  // Queued grouping saw groupByTab deleted and aborted; close still ungrouped before remove.
+  assert.deepEqual(ops, [['ungroup', 7], ['remove', 7]]);
+
+  ops.length = 0;
+  await worker.dispatch('close', { h: '8' });
+  assert.deepEqual(ops, [['ungroup', 8], ['remove', 8]]);
+});
+
+test('fallback windows.create skips tab grouping when no normal window exists', async () => {
+  let grouped = 0;
+  const worker = bridge({
+    get: async id => ({ id, windowId: 9, status: 'complete', url: 'https://example.test/' }),
+    group: async () => { grouped++; return 1; },
+  }, { get: async () => ({ openedByUs: [] }), set: async () => {} }, {
+    getAll: async () => [],
+    create: async ({ url }) => ({ id: 9, tabs: [{ id: 11, windowId: 9, url }] }),
+  });
+  worker.chrome.tabGroups = { query: async () => [], move: async () => {}, update: async () => {} };
+  const created = await worker.handleCdp('Target.createTarget', {
+    url: 'https://example.test/',
+    background: true,
+    cuaGroup: 'dns product',
+  });
+  assert.equal(created.targetId, '11');
+  assert.equal(grouped, 0);
+
+  worker.chrome.windows.create = async ({ url }) => ({ id: 10, tabs: [{ id: 12, windowId: 10, url }] });
+  const opened = await worker.dispatch('open_url', { url: 'https://example.test/', group: 'dns product' });
+  assert.equal(opened.handle, '12');
+  assert.equal(grouped, 0);
+});
+
+test('Cua.closeGroup closes untracked agent popups, ungroups active agent tab, and ignores user tabs', async () => {
+  const ungrouped = [], removed = [];
+  const tabsById = new Map([
+    [10, { id: 10, windowId: 1, active: false, groupId: 70 }],
+    [11, { id: 11, windowId: 1, active: true, groupId: 70 }],
+    [99, { id: 99, windowId: 1, active: false, groupId: 70 }],
+  ]);
+  const worker = bridge({
+    get: async id => {
+      if (!tabsById.has(id)) throw new Error('No tab');
+      return tabsById.get(id);
+    },
+    query: async q => q && q.groupId === 70 ? Array.from(tabsById.values()) : [],
+    ungroup: async id => { ungrouped.push(id); },
+    remove: async id => { removed.push(id); tabsById.delete(id); },
+  }, { get: async () => ({ openedByUs: [10, 11] }), set: async () => {} }, {
+    get: async id => ({ id, state: 'normal', type: 'normal' }),
+  });
+  worker.chrome.tabGroups = { query: async ({ title }) => title === 'Claude refund' ? [{ id: 70 }] : [] };
+  const res = await worker.handleCdp('Cua.closeGroup', { group: 'Claude refund' });
+  assert.equal(res.closed, 1);
+  assert.deepEqual(ungrouped.sort((a, b) => a - b), [10, 11]);
+  assert.deepEqual(removed, [10]);
+  assert.ok(tabsById.has(11), 'active agent tab must stay open (only ungrouped)');
+  assert.ok(tabsById.has(99), 'user tab must never be touched');
+  assert.deepEqual([...await worker.getOpenedSet()], [11]);
+});
+
+test('master restart and disconnect alarm clean up orphaned agent tabs without touching new master tabs', async () => {
+  const ungrouped = [], removed = [], alarmsCreated = [];
+  let alarmListener = null;
+  const sessionStore = { openedByUs: [20, 21], lastMasterId: 'master-old' };
+  const tabsById = new Map([
+    [20, { id: 20, windowId: 1, active: false }],
+    [21, { id: 21, windowId: 1, active: false }],
+    [22, { id: 22, windowId: 1, active: false }],
+  ]);
+  const worker = bridge({
+    get: async id => {
+      if (!tabsById.has(id)) throw new Error('No tab');
+      return tabsById.get(id);
+    },
+    ungroup: async id => { ungrouped.push(id); },
+    remove: async id => { removed.push(id); tabsById.delete(id); },
+  }, {
+    get: async key => typeof key === 'string' ? { [key]: sessionStore[key] } : { ...sessionStore },
+    set: async obj => { Object.assign(sessionStore, obj); },
+  }, {
+    get: async id => ({ id, state: 'normal', type: 'normal' }),
+  }, undefined, {
+    create: (name, opts) => { alarmsCreated.push({ name, opts }); },
+    clear: async () => true,
+    onAlarm: { addListener: fn => { alarmListener = fn; } },
+  });
+  // Same master reconnects (SW wake-up): must preserve tabs.
+  await worker.handleMessage({ m: 'master_hello', masterId: 'master-old' });
+  assert.deepEqual(removed, []);
+
+  // Different master connects: cleans up old tabs while keeping any tab opened by the new master.
+  const helloDone = worker.handleMessage({ m: 'master_hello', masterId: 'master-new' });
+  await worker.markOpened(22);
+  await helloDone;
+  assert.deepEqual(removed.sort((a, b) => a - b), [20, 21]);
+  assert.deepEqual(ungrouped.sort((a, b) => a - b), [20, 21]);
+  assert.ok(tabsById.has(22), 'new master tab must survive orphan cleanup');
+
+  // Master disconnects and real orphan alarm listener fires before any reconnect: cleans up tab 22.
+  await worker.handleMessage({ m: 'master_disconnected' });
+  assert.ok(alarmsCreated.some(a => a.name === 'cua-orphan-cleanup'));
+  assert.equal(typeof alarmListener, 'function');
+  alarmListener({ name: 'cua-orphan-cleanup' });
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(removed.sort((a, b) => a - b), [20, 21, 22]);
+});
+
+test('groupAgentTab merges duplicate open groups with the same title', async () => {
+  const moves = [];
+  const worker = bridge({
+    get: async id => ({ id, windowId: 1, groupId: -1 }),
+    query: async q => q && q.groupId === 102 ? [{ id: 31 }, { id: 99 }] : [],
+    group: async opts => { moves.push(opts); return opts.groupId; },
+  }, { get: async () => ({ openedByUs: [30, 31] }), set: async () => {} }, {
+    get: async id => ({ id, type: 'normal' }),
+  });
+  worker.chrome.tabGroups = {
+    query: async () => [{ id: 101 }, { id: 102 }],
+    move: async () => {},
+    update: async () => {},
+  };
+  await worker.groupAgentTab({ id: 30, windowId: 1 }, 'Antigravity · ippure.com');
+  assert.deepEqual(wire(moves), [
+    { groupId: 101, tabIds: [30] },
+    { groupId: 101, tabIds: [31] },
+  ]);
+});
+
+test('noopener target=_blank popups in agent groups are claimed and closed on Cua.closeGroup while user new tabs are ignored', async () => {
+  let onCreated, onActivated;
+  const ungrouped = [], removed = [], activated = [];
+  const tabsById = new Map([
+    [1, { id: 1, windowId: 5, active: false, groupId: 88, url: 'https://claude.ai/' }],
+    [2, { id: 2, windowId: 5, active: true, groupId: 88, pendingUrl: 'https://accounts.google.com/o/oauth2' }],
+    [3, { id: 3, windowId: 5, active: false, groupId: 88, url: 'https://accounts.google.com/next' }],
+    [4, { id: 4, windowId: 5, active: true, groupId: 88, pendingUrl: 'chrome://newtab/' }],
+    [5, { id: 5, windowId: 5, active: false, groupId: 99, pendingUrl: 'https://user-group.example/' }],
+    [6, { id: 6, windowId: 5, active: false, groupId: 88, url: '' }],
+  ]);
+  const sessionStore = { openedByUs: [1], groupState: { byTab: [[1, 'Claude refund']], attached: [], groupIds: [88], last: 'Claude refund' } };
+  const updatedListeners = new Set();
+  const worker = bridge({
+    onCreated: { addListener: fn => { onCreated = fn; } },
+    onUpdated: { addListener: fn => updatedListeners.add(fn), removeListener: fn => updatedListeners.delete(fn) },
+    onActivated: { addListener: fn => { onActivated = fn; } },
+    get: async id => {
+      if (!tabsById.has(id)) throw new Error('No tab');
+      return tabsById.get(id);
+    },
+    query: async q => q && q.groupId != null ? Array.from(tabsById.values()).filter(t => t.groupId === q.groupId) : [],
+    update: async (id, opts) => {
+      activated.push(id);
+      if (opts.active && tabsById.has(2)) tabsById.get(2).active = false;
+    },
+    ungroup: async id => { ungrouped.push(id); },
+    remove: async id => { removed.push(id); tabsById.delete(id); },
+  }, {
+    get: async key => typeof key === 'string' ? { [key]: sessionStore[key] } : { ...sessionStore },
+    set: async obj => { Object.assign(sessionStore, obj); },
+  }, {
+    get: async id => ({ id, state: 'normal', type: 'normal' }),
+  });
+  worker.chrome.tabGroups = {
+    get: async id => id === 88 ? { id: 88, title: 'Claude refund' } : { id, title: 'User group' },
+    query: async ({ title }) => title === 'Claude refund' ? [{ id: 88 }] : [],
+  };
+  // User was viewing tab 50 before popup 2 appeared.
+  onActivated({ tabId: 50, windowId: 5 });
+  onActivated({ tabId: 2, windowId: 5 });
+  // Popup 2 has no openerTabId (implicit rel=noopener) and arrives already in agent group 88.
+  await onCreated({ id: 2, windowId: 5, active: true, groupId: 88, pendingUrl: 'https://accounts.google.com/o/oauth2' });
+  // Popup 3 arrives ungrouped first; Chrome assigns groupId 88 before/during onUpdated.
+  const tab3 = tabsById.get(3);
+  tab3.groupId = -1;
+  await onCreated({ id: 3, windowId: 5, active: false, groupId: -1, pendingUrl: 'https://accounts.google.com/next' });
+  assert.equal(updatedListeners.size, 1);
+  tab3.groupId = 88;
+  for (const fn of [...updatedListeners]) fn(3, { groupId: 88 }, tab3);
+  assert.equal(updatedListeners.size, 0, 'temporary onUpdated watcher must detach once queue empties');
+  await new Promise(resolve => setImmediate(resolve));
+  await new Promise(resolve => setImmediate(resolve));
+  // User manually opening chrome://newtab/ in agent group 88 must NOT be claimed.
+  await onCreated({ id: 4, windowId: 5, active: true, groupId: 88, pendingUrl: 'chrome://newtab/' });
+  // Tab 6 mimics Chrome 159 setting openerTabId to an unrelated active user tab (50) while placing the popup in agent group 88.
+  await onCreated({ id: 6, openerTabId: 50, windowId: 5, active: false, groupId: 88, url: '' });
+  // Tab in a non-agent group 99 must NOT be claimed.
+  await onCreated({ id: 5, windowId: 5, active: false, groupId: 99, pendingUrl: 'https://user-group.example/' });
+
+  assert.deepEqual(activated, [50], 'focus must return to user tab when noopener popup steals it');
+  const opened = await worker.getOpenedSet();
+  assert.deepEqual([...opened].sort((a, b) => a - b), [1, 2, 3, 6]);
+
+  const closed = await worker.handleCdp('Cua.closeGroup', { group: 'Claude refund' });
+  assert.equal(closed.closed, 4);
+  assert.deepEqual(removed.sort((a, b) => a - b), [1, 2, 3, 6]);
+  assert.deepEqual(ungrouped.sort((a, b) => a - b), [1, 2, 3, 6]);
+  assert.ok(tabsById.has(4), 'user new tab in group must remain untouched');
+  assert.ok(tabsById.has(5), 'user group tab must remain untouched');
 });

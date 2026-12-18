@@ -1862,6 +1862,133 @@ fn user_tab_groups_use_explicit_task_names_and_clean_fallbacks_never_cua() {
 }
 
 #[test]
+fn tab_group_cleanup_runs_on_session_close_idle_reap_and_auto_group_refreshes_after_close() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CleanupGroupFake {
+        next: AtomicUsize,
+        tabs: Mutex<HashMap<String, String>>,
+        groups: Mutex<HashMap<String, String>>,
+        closed_groups: Mutex<Vec<String>>,
+    }
+    impl CleanupGroupFake {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                next: AtomicUsize::new(1),
+                tabs: Mutex::new(HashMap::new()),
+                groups: Mutex::new(HashMap::new()),
+                closed_groups: Mutex::new(Vec::new()),
+            })
+        }
+    }
+    impl Driver for CleanupGroupFake {
+        fn list(&self, _: Option<&str>) -> Result<Vec<TargetInfo>, String> {
+            Ok(self
+                .tabs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(h, u)| TargetInfo { kind: Kind::User, handle: h.clone(), title: u.clone(), app: u.clone() })
+                .collect())
+        }
+        fn open_url_in_group(&self, url: &str, group: Option<&str>) -> Result<TargetInfo, String> {
+            let n = self.next.fetch_add(1, Ordering::SeqCst);
+            let h = format!("tab-{n}");
+            self.tabs.lock().unwrap().insert(h.clone(), url.to_string());
+            if let Some(g) = group {
+                self.groups.lock().unwrap().insert(h.clone(), g.to_string());
+            }
+            Ok(TargetInfo { kind: Kind::User, handle: h, title: url.to_string(), app: url.to_string() })
+        }
+        fn close_tab_group(&self, group: &str) {
+            self.closed_groups.lock().unwrap().push(group.to_string());
+        }
+        fn close(&self, h: &str) -> Result<(), String> {
+            self.tabs.lock().unwrap().remove(h);
+            Ok(())
+        }
+        fn alive(&self, h: &str) -> bool {
+            self.tabs.lock().unwrap().contains_key(h)
+        }
+        fn snapshot(&self, h: &str, _: bool) -> Result<RawSnapshot, String> {
+            let u = self.tabs.lock().unwrap().get(h).cloned().ok_or("gone")?;
+            Ok(RawSnapshot { title: u.clone(), location: u, elements: Vec::new(), offscreen: 0, scale: 1.0 })
+        }
+        fn text(&self, h: &str) -> Result<String, String> {
+            Ok(self.tabs.lock().unwrap().get(h).cloned().unwrap_or_default())
+        }
+        fn perform(&self, _: &str, _: &DAction) -> Result<(), String> {
+            Ok(())
+        }
+        fn wait(&self, _: &str, _: &DCond, _: Duration) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn settle(&self, _: &str, _: Duration) {}
+        fn fingerprint(&self, _: &str) -> Result<String, String> {
+            Ok("fp".into())
+        }
+    }
+
+    let drv = CleanupGroupFake::new();
+    let d2 = drv.clone();
+    let cfg = Config { user_tab_ttl_secs: 60, ..Default::default() };
+    let e = Engine::new(
+        cfg,
+        Drivers { web: None, desktop: None, isolate: None, user: Some(Box::new(move || Ok(d2.clone() as Arc<dyn Driver>))) },
+    );
+
+    // 1. Long-lived session with auto-named group refreshes its name once all agent user tabs close,
+    // and idle reaper cleans up the retired old group after TTL.
+    let s1 = Session::new(e.clone(), Arc::new(NoOut));
+    e.session_opened(s1.id, "antigravity-client".into());
+    let first = e.call(&s1, "target", &json!({"action": "open_url", "browser": "user", "url": "https://ippure.com/check"}));
+    assert!(!first.is_error);
+    let first_id = first.first_text().split_whitespace().next().unwrap().to_string();
+    assert_eq!(drv.groups.lock().unwrap().get("tab-1").map(String::as_str), Some("Antigravity · ippure.com"));
+    assert!(!e.call(&s1, "target", &json!({"action": "close", "target_id": first_id})).is_error);
+
+    let second = e.call(&s1, "target", &json!({"action": "open_url", "browser": "user", "url": "https://dns-shop.ru/product"}));
+    assert!(!second.is_error);
+    assert_eq!(
+        drv.groups.lock().unwrap().get("tab-2").map(String::as_str),
+        Some("Antigravity · dns-shop.ru"),
+        "auto group must refresh once previous tabs closed"
+    );
+
+    // Age retired group past TTL and verify reap_idle_user_tabs closes it without touching active dns-shop.ru.
+    {
+        let mut groups = e.session_groups.lock().unwrap();
+        let sg = groups.get_mut(&s1.id).unwrap();
+        for since in sg.retired.values_mut() {
+            *since = Instant::now() - Duration::from_secs(120);
+        }
+    }
+    e.reap_idle_user_tabs();
+    assert_eq!(drv.closed_groups.lock().unwrap().as_slice(), ["Antigravity · ippure.com"]);
+
+    // 2. Shared explicit group between s2 and s3 is NOT closed while s3 is still live,
+    // then IS closed when s3 closes.
+    let s2 = Session::new(e.clone(), Arc::new(NoOut));
+    let s3 = Session::new(e.clone(), Arc::new(NoOut));
+    assert!(!e.call(&s2, "target", &json!({"action": "open_url", "browser": "user", "url": "https://claude.ai/a", "group": "Claude refund"})).is_error);
+    assert!(!e.call(&s3, "target", &json!({"action": "open_url", "browser": "user", "url": "https://claude.ai/b", "group": "Claude refund"})).is_error);
+    e.session_closed(s2.id);
+    assert!(
+        !drv.closed_groups.lock().unwrap().iter().any(|g| g == "Claude refund"),
+        "shared group must stay open while another live session uses it"
+    );
+    e.session_closed(s3.id);
+    assert!(
+        drv.closed_groups.lock().unwrap().iter().any(|g| g == "Claude refund"),
+        "closing the last session in a group must invoke close_tab_group"
+    );
+
+    // 3. Closing s1 closes its remaining group cleanly.
+    e.session_closed(s1.id);
+    assert!(drv.closed_groups.lock().unwrap().iter().any(|g| g == "Antigravity · dns-shop.ru"));
+}
+
+#[test]
 fn active_element_password_type_without_into_is_gated() {
     struct ActivePwFake {
         inner: Arc<Fake>,

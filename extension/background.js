@@ -8,9 +8,13 @@ const SESSION_GROUP_COLORS = ['purple', 'blue', 'cyan', 'green', 'orange', 'pink
 
 let port = null;
 let masterGeneration = 0;
+let masterConnected = false;
+let currentMasterId = '';
+let lastKnownMasterId = '';
 let reconnectTimer = null;
 let openedPromise = null;
 let groupChain = Promise.resolve();
+let cleanupRunning = null;
 const netByTab = new Map();
 let netSeq = 0;
 const attachedTabs = new Map();
@@ -21,6 +25,9 @@ const activeTabByWindow = new Map();
 const prevActiveTabByWindow = new Map();
 const groupByTab = new Map();
 const attachedGroupByTab = new Map();
+const agentGroupIds = new Set();
+const recentUngroupedTabs = new Map();
+const tabMasterId = new Map();
 let lastSessionGroup = '';
 let groupStatePromise = null;
 
@@ -105,6 +112,11 @@ function loadGroupState() {
             }
           }
         }
+        if (Array.isArray(st.groupIds)) {
+          for (const gid of st.groupIds) {
+            if (Number.isFinite(gid) && gid !== -1) agentGroupIds.add(gid);
+          }
+        }
         if (!lastSessionGroup && typeof st.last === 'string' && st.last.trim()) {
           lastSessionGroup = st.last.trim();
         }
@@ -121,6 +133,7 @@ function persistGroupState() {
         groupState: {
           byTab: Array.from(groupByTab.entries()),
           attached: Array.from(attachedGroupByTab.entries()),
+          groupIds: Array.from(agentGroupIds),
           last: lastSessionGroup,
         },
       })
@@ -191,17 +204,47 @@ function groupAgentTab(tab, groupTitle) {
       persistGroupState();
       const fresh = await chrome.tabs.get(tab.id).catch(() => null);
       if (!fresh || fresh.id == null || fresh.windowId == null) return;
+      if (chrome.windows && typeof chrome.windows.get === 'function') {
+        const win = await chrome.windows.get(fresh.windowId).catch(() => null);
+        if (win && win.type && win.type !== 'normal') {
+          if (groupByTab.get(tab.id) === title) {
+            groupByTab.delete(tab.id);
+            persistGroupState();
+          }
+          return;
+        }
+      }
       const groups = await chrome.tabGroups.query({ windowId: fresh.windowId, title });
       if (groupByTab.get(tab.id) !== title) return;
       if (groups && groups.length > 0) {
-        if (fresh.groupId !== groups[0].id) {
-          await chrome.tabs.group({ groupId: groups[0].id, tabIds: [fresh.id] });
+        const primary = groups[0];
+        if (primary && Number.isFinite(primary.id) && primary.id !== -1) {
+          agentGroupIds.add(primary.id);
+          persistGroupState();
+        }
+        if (fresh.groupId !== primary.id) {
+          await chrome.tabs.group({ groupId: primary.id, tabIds: [fresh.id] });
+        }
+        // Consolidate duplicate open groups with the same title so emptied duplicates auto-delete.
+        if (groups.length > 1 && typeof chrome.tabs.query === 'function') {
+          const opened = await getOpenedSet();
+          for (let i = 1; i < groups.length; i++) {
+            const dupTabs = await chrome.tabs.query({ windowId: fresh.windowId, groupId: groups[i].id }).catch(() => []);
+            const movable = (dupTabs || []).filter((t) => t && t.id != null && opened.has(t.id)).map((t) => t.id);
+            if (movable.length > 0) {
+              await chrome.tabs.group({ groupId: primary.id, tabIds: movable }).catch(() => {});
+            }
+          }
         }
       } else {
         const groupId = await chrome.tabs.group({
           createProperties: { windowId: fresh.windowId },
           tabIds: [fresh.id],
         });
+        if (Number.isFinite(groupId) && groupId !== -1) {
+          agentGroupIds.add(groupId);
+          persistGroupState();
+        }
         await chrome.tabGroups.move(groupId, { index: -1 }).catch(() => {});
         await chrome.tabGroups.update(groupId, {
           title,
@@ -237,7 +280,25 @@ function clearOverlay(tabId) {
 
 const pendingNavigations = new Set();
 
+function clearOrphanCleanupAlarm() {
+  try {
+    if (chrome.alarms && typeof chrome.alarms.clear === 'function') {
+      const res = chrome.alarms.clear('cua-orphan-cleanup');
+      if (res && typeof res.catch === 'function') res.catch(() => {});
+    }
+  } catch (e) {}
+}
+
+function scheduleOrphanCleanupAlarm() {
+  try {
+    if (chrome.alarms && typeof chrome.alarms.create === 'function') {
+      chrome.alarms.create('cua-orphan-cleanup', { delayInMinutes: 0.5 });
+    }
+  } catch (e) {}
+}
+
 function disconnectMaster() {
+  masterConnected = false;
   masterGeneration++;
   for (const cancel of pendingNavigations) cancel();
   const entries = Array.from(attachedTabs.entries());
@@ -247,6 +308,180 @@ function disconnectMaster() {
     clearOverlay(tabId);
     // A reconnect must not attach while the previous master is still detaching this tab.
     serializeTabOp(tabId, () => chrome.debugger.detach({ tabId })).catch(() => {});
+  }
+  scheduleOrphanCleanupAlarm();
+}
+
+async function forgetClosedTab(tabId) {
+  const sid = attachedTabs.get(tabId);
+  attachedTabs.delete(tabId);
+  dropChildSessionsFor(tabId);
+  tabMasterId.delete(tabId);
+  await unmarkOpened(tabId);
+  const changed = groupByTab.delete(tabId) | attachedGroupByTab.delete(tabId);
+  if (changed) persistGroupState();
+  if (sid) emitDetached(sid);
+}
+
+async function closeAgentTab(tabId, { preserveActive = false, ignoreMissing = false } = {}) {
+  const set = await getOpenedSet();
+  if (!set.has(tabId)) {
+    if (ignoreMissing) return false;
+    throw new Error('this is one of your own tabs; cua-mcp closes only the tabs it opened');
+  }
+  await loadGroupState();
+  if (preserveActive) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) {
+      await forgetClosedTab(tabId);
+      return false;
+    }
+    if (tab.active) {
+      const win = tab.windowId != null && chrome.windows && typeof chrome.windows.get === 'function'
+        ? await chrome.windows.get(tab.windowId).catch(() => null)
+        : null;
+      if (!win || win.state !== 'minimized') {
+        // Keep a tab the user is looking at, but ungroup it so Chrome deletes the Saved Tab Group.
+        pendingPopups.delete(tabId);
+        const changed = groupByTab.delete(tabId) | attachedGroupByTab.delete(tabId);
+        if (changed) persistGroupState();
+        await groupChain.catch(() => {});
+        if (typeof chrome.tabs.ungroup === 'function') {
+          await chrome.tabs.ungroup(tabId).catch(() => {});
+        }
+        return false;
+      }
+    }
+  }
+  pendingPopups.delete(tabId);
+  const prevGroup = groupByTab.get(tabId);
+  groupByTab.delete(tabId);
+  await groupChain.catch(() => {});
+  // Ungroup before remove so closing the last tab in a window deletes the Saved Tab Group via
+  // RemovedLocally instead of triggering WillCloseAllTabs and leaking it as "Closed".
+  if (typeof chrome.tabs.ungroup === 'function') {
+    await chrome.tabs.ungroup(tabId).catch(() => {});
+  }
+  try {
+    // Let Chrome detach on close. A rejected removal must leave the session usable for retry.
+    await chrome.tabs.remove(tabId);
+  } catch (e) {
+    if (ignoreMissing) {
+      const stillThere = await chrome.tabs.get(tabId).catch(() => null);
+      if (!stillThere) {
+        await forgetClosedTab(tabId);
+        return false;
+      }
+    }
+    if (prevGroup !== undefined) groupByTab.set(tabId, prevGroup);
+    if (ignoreMissing) return false;
+    throw e;
+  }
+  await forgetClosedTab(tabId);
+  return true;
+}
+
+async function closeAgentGroup(groupTitle) {
+  await loadGroupState();
+  await groupChain.catch(() => {});
+  const title = normalizeGroupTitle(groupTitle);
+  const low = title.toLowerCase();
+  const opened = await getOpenedSet();
+  const targets = new Set();
+  for (const [tid, g] of groupByTab.entries()) {
+    if (g.toLowerCase() === low && opened.has(tid)) targets.add(tid);
+  }
+  for (const [tid, g] of attachedGroupByTab.entries()) {
+    if (g.toLowerCase() === low && opened.has(tid)) targets.add(tid);
+  }
+  if (chrome.tabGroups && typeof chrome.tabGroups.query === 'function') {
+    const groups = await chrome.tabGroups.query({ title }).catch(() => []);
+    for (const g of groups || []) {
+      const tabs = await chrome.tabs.query({ groupId: g.id }).catch(() => []);
+      for (const t of tabs || []) {
+        if (t && t.id != null && opened.has(t.id)) targets.add(t.id);
+      }
+    }
+  }
+  let closed = 0;
+  for (const tid of targets) {
+    if (await closeAgentTab(tid, { preserveActive: true, ignoreMissing: true })) {
+      closed++;
+    }
+  }
+  let stateChanged = false;
+  for (const [tid, g] of Array.from(attachedGroupByTab.entries())) {
+    if (g.toLowerCase() === low) {
+      attachedGroupByTab.delete(tid);
+      stateChanged = true;
+    }
+  }
+  if (lastSessionGroup && lastSessionGroup.toLowerCase() === low) {
+    lastSessionGroup = '';
+    stateChanged = true;
+  }
+  if (stateChanged) persistGroupState();
+  return { closed };
+}
+
+async function cleanupOrphanedAgentTabs(excludeMasterId = null) {
+  if (cleanupRunning) {
+    await cleanupRunning.catch(() => {});
+  }
+  const run = (async () => {
+    await loadGroupState();
+    await groupChain.catch(() => {});
+    const opened = await getOpenedSet();
+    const targets = Array.from(opened).filter(
+      (tid) => excludeMasterId == null || tabMasterId.get(tid) !== excludeMasterId
+    );
+    let closed = 0;
+    for (const tid of targets) {
+      if (await closeAgentTab(tid, { preserveActive: true, ignoreMissing: true })) {
+        closed++;
+      }
+    }
+    if (excludeMasterId == null) {
+      let stateChanged = attachedGroupByTab.size > 0 || !!lastSessionGroup;
+      attachedGroupByTab.clear();
+      lastSessionGroup = '';
+      if (stateChanged) persistGroupState();
+    }
+    return { closed };
+  })();
+  cleanupRunning = run;
+  try {
+    return await run;
+  } finally {
+    if (cleanupRunning === run) cleanupRunning = null;
+  }
+}
+
+async function handleMasterHello(masterId) {
+  const nextId = typeof masterId === 'string' ? masterId.trim() : '';
+  masterConnected = true;
+  clearOrphanCleanupAlarm();
+  if (!nextId) return;
+  currentMasterId = nextId;
+  let prevId = lastKnownMasterId;
+  if (!prevId) {
+    try {
+      const data = await chrome.storage.session.get('lastMasterId');
+      if (data && typeof data.lastMasterId === 'string') prevId = data.lastMasterId;
+    } catch (e) {}
+  }
+  lastKnownMasterId = nextId;
+  try {
+    await chrome.storage.session.set({ lastMasterId: nextId });
+  } catch (e) {}
+  if (prevId && prevId !== nextId) {
+    await loadGroupState();
+    if (attachedGroupByTab.size > 0 || lastSessionGroup) {
+      attachedGroupByTab.clear();
+      lastSessionGroup = '';
+      persistGroupState();
+    }
+    await cleanupOrphanedAgentTabs(nextId);
   }
 }
 
@@ -298,12 +533,14 @@ async function persistOpened(set) {
 }
 
 async function markOpened(tabId) {
+  if (currentMasterId) tabMasterId.set(tabId, currentMasterId);
   const set = await getOpenedSet();
   set.add(tabId);
   await persistOpened(set);
 }
 
 async function unmarkOpened(tabId) {
+  tabMasterId.delete(tabId);
   const set = await getOpenedSet();
   if (set.delete(tabId)) await persistOpened(set);
 }
@@ -402,15 +639,155 @@ if (chrome.downloads) {
   });
 }
 
+function isNewTabUrl(raw) {
+  const low = String(raw || '').trim().toLowerCase();
+  return low === 'chrome://newtab/' || low === 'edge://newtab/' || low === 'about:newtab';
+}
+
+let pendingGroupUpdateListening = false;
+
+function stopPendingGroupWatchIfIdle() {
+  if (pendingGroupUpdateListening && recentUngroupedTabs.size === 0) {
+    pendingGroupUpdateListening = false;
+    try {
+      chrome.tabs.onUpdated.removeListener(onPendingGroupUpdated);
+    } catch (e) {}
+  }
+}
+
+function unwatchPendingGroupTab(tabId) {
+  const entry = recentUngroupedTabs.get(tabId);
+  if (!entry) return;
+  clearTimeout(entry.timer);
+  recentUngroupedTabs.delete(tabId);
+  stopPendingGroupWatchIfIdle();
+}
+
+function onPendingGroupUpdated(tabId, changeInfo, tab) {
+  if (!changeInfo || changeInfo.groupId == null || changeInfo.groupId === -1) return;
+  const entry = recentUngroupedTabs.get(tabId);
+  if (!entry) return;
+  unwatchPendingGroupTab(tabId);
+  claimAgentGroupPopup(tab || { id: tabId, url: entry.url }, changeInfo.groupId).catch(() => {});
+}
+
+function watchPendingGroupTab(tab) {
+  if (!tab || tab.id == null || agentGroupIds.size === 0) return;
+  const url = tab.pendingUrl || tab.url || '';
+  if (isNewTabUrl(url)) return;
+  unwatchPendingGroupTab(tab.id);
+  const timer = setTimeout(() => unwatchPendingGroupTab(tab.id), 3000);
+  recentUngroupedTabs.set(tab.id, { url, timer });
+  if (!pendingGroupUpdateListening) {
+    pendingGroupUpdateListening = true;
+    chrome.tabs.onUpdated.addListener(onPendingGroupUpdated);
+  }
+}
+
+async function claimAgentGroupPopup(tab, groupId) {
+  if (!tab || tab.id == null || !Number.isFinite(groupId) || groupId === -1) return;
+  const tabId = tab.id;
+  const seenActiveAtStart = tab.windowId != null ? activeTabByWindow.get(tab.windowId) : undefined;
+  unwatchPendingGroupTab(tabId);
+  const initialUrl = tab.pendingUrl || tab.url || '';
+  if (isNewTabUrl(initialUrl)) return;
+  pendingPopups.add(tabId);
+  try {
+    await loadGroupState();
+    const opened = await getOpenedSet();
+    if (opened.has(tabId)) return;
+    let isAgentGroup = agentGroupIds.has(groupId);
+    if (!isAgentGroup && typeof chrome.tabs.query === 'function') {
+      const peers = await chrome.tabs.query({ groupId }).catch(() => []);
+      const otherPeers = (peers || []).filter((t) => t && t.id != null && t.id !== tabId);
+      if (otherPeers.length > 0 && otherPeers.every((t) => opened.has(t.id))) {
+        isAgentGroup = true;
+        agentGroupIds.add(groupId);
+      }
+    }
+    if (!isAgentGroup) return;
+    const fresh = await chrome.tabs.get(tabId).catch(() => null);
+    if (!fresh || !pendingPopups.has(tabId)) return;
+    if (isNewTabUrl(fresh.pendingUrl || fresh.url || '')) return;
+    if (fresh.groupId != null && fresh.groupId !== -1 && fresh.groupId !== groupId) return;
+    await markOpened(tabId);
+    if (!pendingPopups.has(tabId)) return;
+    if (fresh.active && fresh.windowId != null) {
+      const cur = activeTabByWindow.get(fresh.windowId);
+      const restore = cur === tabId
+        ? prevActiveTabByWindow.get(fresh.windowId)
+        : (cur != null && cur === seenActiveAtStart ? cur : null);
+      if (restore != null && restore !== tabId) {
+        await chrome.tabs.update(restore, { active: true }).catch(() => {});
+      }
+    }
+    let title = '';
+    if (chrome.tabGroups && typeof chrome.tabGroups.get === 'function') {
+      const g = await chrome.tabGroups.get(groupId).catch(() => null);
+      if (g && g.title && g.title.trim()) title = normalizeGroupTitle(g.title);
+    }
+    if (!title && typeof chrome.tabs.query === 'function') {
+      const peers = await chrome.tabs.query({ groupId }).catch(() => []);
+      for (const p of peers || []) {
+        const gt = p && p.id != null ? groupByTab.get(p.id) : '';
+        if (gt) { title = gt; break; }
+      }
+    }
+    if (title && pendingPopups.has(tabId)) {
+      groupByTab.set(tabId, title);
+      persistGroupState();
+    }
+  } catch (e) {
+  } finally {
+    pendingPopups.delete(tabId);
+  }
+}
+
+if (chrome.tabGroups && chrome.tabGroups.onRemoved && typeof chrome.tabGroups.onRemoved.addListener === 'function') {
+  chrome.tabGroups.onRemoved.addListener((group) => {
+    if (group && Number.isFinite(group.id) && agentGroupIds.delete(group.id)) {
+      persistGroupState();
+    }
+  });
+}
+
 const pendingPopups = new Set();
+async function handleNonAgentOpenerTab(tab) {
+  // Background target="_blank" popups from an agent tab may arrive with openerTabId omitted
+  // (rel="noopener") or pointing to Chrome's active tab, while still inheriting the agent groupId.
+  if (tab.groupId != null && tab.groupId !== -1) {
+    await claimAgentGroupPopup(tab, tab.groupId);
+  } else if (!isNewTabUrl(tab.pendingUrl || tab.url || '')) {
+    if (agentGroupIds.size > 0) watchPendingGroupTab(tab);
+    await loadGroupState();
+    if (agentGroupIds.size === 0) {
+      unwatchPendingGroupTab(tab.id);
+      return;
+    }
+    if (!recentUngroupedTabs.has(tab.id)) watchPendingGroupTab(tab);
+    const fresh = await chrome.tabs.get(tab.id).catch(() => null);
+    if (fresh && fresh.groupId != null && fresh.groupId !== -1) {
+      await claimAgentGroupPopup(fresh, fresh.groupId);
+    }
+  }
+}
+
 chrome.tabs.onCreated.addListener(async (tab) => {
-  if (!tab || tab.id == null || tab.openerTabId == null) return;
+  if (!tab || tab.id == null) return;
+  if (tab.openerTabId == null) {
+    await handleNonAgentOpenerTab(tab);
+    return;
+  }
   pendingPopups.add(tab.id);
   try {
     const opened = await getOpenedSet();
     const fromAgentTab = opened.has(tab.openerTabId);
     const fromAttached = attachedTabs.has(tab.openerTabId);
-    if (!fromAgentTab && !fromAttached) return;
+    if (!fromAgentTab && !fromAttached) {
+      pendingPopups.delete(tab.id);
+      await handleNonAgentOpenerTab(tab);
+      return;
+    }
     const opener = await chrome.tabs.get(tab.openerTabId).catch(() => null);
     if (!fromAgentTab && opener && opener.active) {
       const win = await chrome.windows.get(opener.windowId).catch(() => null);
@@ -436,6 +813,9 @@ chrome.tabs.onCreated.addListener(async (tab) => {
       const g = await chrome.tabGroups.get(opener.groupId).catch(() => null);
       if (g && g.title && g.title.trim()) groupTitle = g.title.trim();
     }
+    if (!groupTitle && fromAgentTab && opener && opener.groupId === -1) {
+      return;
+    }
     if (!groupTitle) {
       groupTitle = lastSessionGroup || FALLBACK_GROUP_TITLE;
     }
@@ -448,6 +828,7 @@ chrome.tabs.onCreated.addListener(async (tab) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   pendingPopups.delete(tabId);
+  unwatchPendingGroupTab(tabId);
   const sid = attachedTabs.get(tabId);
   attachedTabs.delete(tabId);
   dropChildSessionsFor(tabId);
@@ -488,7 +869,7 @@ function connect() {
   const connected = port;
   profileKey.then(key => {
     if (connected === port) connected.postMessage({
-      hello: { version: '0.3.9', browser: navigator.userAgent, cdp: !!chrome.debugger, profileKey: key },
+      hello: { version: '0.3.10', browser: navigator.userAgent, cdp: !!chrome.debugger, profileKey: key },
     });
   });
 }
@@ -504,6 +885,9 @@ function scheduleReconnect() {
 chrome.alarms.create('cua-keepalive', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'cua-keepalive' && !port) connect();
+  if (alarm.name === 'cua-orphan-cleanup' && !masterConnected) {
+    cleanupOrphanedAgentTabs(null).catch(() => {});
+  }
 });
 chrome.runtime.onStartup.addListener(() => { if (!port) connect(); });
 chrome.runtime.onInstalled.addListener(() => { if (!port) connect(); });
@@ -610,10 +994,12 @@ async function handleCdp(method, params, sessionId) {
       const url = assertAllowedNavUrl(params.url || 'about:blank');
       const groupTitle = normalizeGroupTitle(params.cuaGroup);
       let tab = null;
+      let createdNewWindow = false;
       if (params.newWindow) {
         const opts = params.background ? { url, state: 'minimized' } : { url, focused: true };
         const win = await chrome.windows.create(opts);
         tab = win && win.tabs && win.tabs[0];
+        createdNewWindow = true;
       } else {
         const targetWin = await pickAgentWindow(groupTitle);
         if (targetWin && targetWin.id != null) {
@@ -622,11 +1008,12 @@ async function handleCdp(method, params, sessionId) {
           const opts = params.background ? { url, state: 'minimized' } : { url, focused: true };
           const win = await chrome.windows.create(opts);
           tab = win && win.tabs && win.tabs[0];
+          createdNewWindow = true;
         }
       }
       if (!tab || tab.id == null) throw new Error('createTarget returned no tab');
       await markOpened(tab.id);
-      if (!params.newWindow && params.background) {
+      if (!createdNewWindow && params.background) {
         await groupAgentTab(tab, groupTitle);
       }
       return { targetId: String(tab.id) };
@@ -650,6 +1037,14 @@ async function handleCdp(method, params, sessionId) {
       return { ok: true };
     }
 
+    case 'Cua.closeGroup': {
+      return await closeAgentGroup(params.group);
+    }
+
+    case 'Cua.cleanupAgentTabs': {
+      return await cleanupOrphanedAgentTabs(null);
+    }
+
     case 'Cua.reloadExtension': {
       setTimeout(() => chrome.runtime.reload(), 50);
       return { ok: true };
@@ -657,17 +1052,7 @@ async function handleCdp(method, params, sessionId) {
 
     case 'Target.closeTarget': {
       const tabId = Number(params.targetId);
-      const set = await getOpenedSet();
-      if (!set.has(tabId)) {
-        throw new Error('this is one of your own tabs; cua-mcp closes only the tabs it opened');
-      }
-      // Let Chrome detach on close. A rejected removal must leave the session usable for retry.
-      await chrome.tabs.remove(tabId);
-      const sid = attachedTabs.get(tabId);
-      attachedTabs.delete(tabId);
-      dropChildSessionsFor(tabId);
-      await unmarkOpened(tabId);
-      if (sid) emitDetached(sid);
+      await closeAgentTab(tabId);
       return { success: true };
     }
 
@@ -768,6 +1153,12 @@ async function handleMessage(msg) {
     disconnectMaster();
     return;
   }
+  if (msg.m === 'master_hello') {
+    await handleMasterHello(msg.masterId);
+    return;
+  }
+  masterConnected = true;
+  clearOrphanCleanupAlarm();
   // The native host can reconnect to a new master on the same port, reusing request IDs.
   const generation = masterGeneration;
   if (msg.cdp) {
@@ -935,11 +1326,20 @@ async function dispatch(m, p) {
       const url = assertAllowedNavUrl(p.url);
       const groupTitle = normalizeGroupTitle(p.group);
       const targetWin = await pickAgentWindow(groupTitle);
-      const tab = targetWin && targetWin.id != null
-        ? await chrome.tabs.create({ url, active: false, windowId: targetWin.id })
-        : (await chrome.windows.create({ url, state: 'minimized' })).tabs[0];
+      let tab = null;
+      let createdNewWindow = false;
+      if (targetWin && targetWin.id != null) {
+        tab = await chrome.tabs.create({ url, active: false, windowId: targetWin.id });
+      } else {
+        const win = await chrome.windows.create({ url, state: 'minimized' });
+        tab = win && win.tabs && win.tabs[0];
+        createdNewWindow = true;
+      }
+      if (!tab || tab.id == null) throw new Error('open_url returned no tab');
       await markOpened(tab.id);
-      await groupAgentTab(tab, groupTitle);
+      if (!createdNewWindow) {
+        await groupAgentTab(tab, groupTitle);
+      }
       await waitTabComplete(tab.id, 15000);
       const cur = await chrome.tabs.get(tab.id);
       return { handle: String(cur.id), title: cur.title || '', app: cur.url || url };
@@ -963,14 +1363,17 @@ async function dispatch(m, p) {
       return true;
     }
 
+    case 'close_group': {
+      return await closeAgentGroup(p.group);
+    }
+
+    case 'cleanup_agent_tabs': {
+      return await cleanupOrphanedAgentTabs(null);
+    }
+
     case 'close': {
       const tabId = Number(p.h);
-      const set = await getOpenedSet();
-      if (!set.has(tabId)) {
-        throw new Error('this is one of your own tabs; cua-mcp closes only the tabs it opened');
-      }
-      await chrome.tabs.remove(tabId);
-      await unmarkOpened(tabId);
+      await closeAgentTab(tabId);
       return true;
     }
 
