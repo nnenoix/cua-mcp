@@ -102,14 +102,14 @@ impl Session {
     }
 
     /// Feed one incoming message (a line of JSON).
-    pub fn handle_text(self: &Arc<Self>, text: &str) {
-        let text = text.trim();
+    pub fn handle_text(self: &Arc<Self>, text: &(impl AsRef<[u8]> + ?Sized)) {
+        let text = text.as_ref().trim_ascii();
         if text.is_empty() {
             return;
         }
         match protocol::parse(text) {
             Ok(msg) => self.handle(msg),
-            Err(e) => self.out.send(protocol::err(&Value::Null, &e)),
+            Err((id, e)) => self.out.send(protocol::err(&id, &e)),
         }
     }
 
@@ -287,7 +287,7 @@ impl Session {
         let total_ms = started.elapsed().as_millis() as u64;
         let app_wait_ms = crate::engine::app_waited().saturating_sub(wait0).as_millis() as u64;
         let engine_ms = total_ms.saturating_sub(app_wait_ms);
-        let action = args.get("action").or(args.get("mode")).and_then(Value::as_str);
+        let action = call_action(&name, &args);
         let key = match (name.as_str(), action) {
             (n, Some(a)) => format!("{n}.{a}"),
             (n, None) => n.to_string(),
@@ -309,23 +309,20 @@ impl Session {
         }
         let first_text = out.first_text();
         let first_line = first_text.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
-        let summary = sanitize_summary(&name, action, &args, first_line);
-        let err_text = if out.is_error && summary == "(redacted)" {
-            summary.clone()
-        } else if out.is_error {
-            crate::model::clip(&redact_url_queries(first_text), 240)
-        } else {
-            String::new()
-        };
-        let captcha_line = first_text
+        let err_text = if out.is_error { sanitize_error(&name, action, &args, first_text) } else { String::new() };
+        let summary =
+            if out.is_error { crate::model::clip(&err_text, 140) } else { sanitize_summary(&name, action, &args, first_line) };
+        // The output of a private call is page text, where a line may start like one of ours.
+        let own_lines = if private_call(&name, action, &args) { "" } else { first_text };
+        let captcha_line = own_lines
             .lines()
             .find(|l| l.starts_with("captcha:") || l.starts_with("captcha grid") || l.starts_with("captcha challenge"))
             .map(|l| crate::model::clip(l, 120));
-        let os_line = first_text
+        let os_line = own_lines
             .lines()
             .find(|l| l.starts_with("os: "))
             .map(|l| crate::model::clip(l, 220));
-        let pixel_line = first_text
+        let pixel_line = own_lines
             .lines()
             .find(|l| l.starts_with("pixel:") || l.starts_with("pixel changed"))
             .map(|l| crate::model::clip(l, 160));
@@ -512,39 +509,643 @@ fn strip_query(url: &str) -> &str {
     url.split(['?', '#']).next().unwrap_or(url)
 }
 
-/// Strip `?query` and `#fragment` from any `http://`/`https://` URLs embedded in log text.
-fn redact_url_queries(s: &str) -> String {
-    if !s.contains("http://") && !s.contains("https://") {
-        return s.to_string();
+/// A URL argument as logged: no userinfo, query, fragment or `data:` body.
+fn clean_url(url: &str) -> String {
+    // Browsers drop line breaks inside a URL.
+    let url = url.trim().replace(['\r', '\n'], "");
+    if url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+        return format!("{}…", &url[..url.find([',', ';']).unwrap_or(5)]);
     }
+    let scheme = |at: &usize| {
+        *at >= 2
+            && url.as_bytes()[0].is_ascii_alphabetic()
+            && url[..*at].bytes().all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b))
+    };
+    if let Some(at) = url.find(':').filter(scheme)
+        && !url[at..].starts_with("://")
+        && !url[..at].eq_ignore_ascii_case("about")
+    {
+        let tag = &url[..at];
+        let known_opaque = ["javascript", "vbscript", "mailto", "blob", "tel", "sms", "urn", "geo", "magnet", "view-source"]
+            .iter()
+            .any(|s| tag.eq_ignore_ascii_case(s));
+        let after = &url[at + 1..];
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        let host_port = !known_opaque
+            && (1..=5).contains(&digits)
+            && matches!(after.as_bytes().get(digits), None | Some(b'/' | b'?' | b'#'));
+        let has_userinfo = !known_opaque && userinfo_len(&url, url.len()) != Some(0);
+        if !has_userinfo && !host_port {
+            return format!("{}…", &url[..=at]);
+        }
+    }
+    let (head, rest) = url.split_at(url.find("://").filter(scheme).map_or(0, |at| at + 3));
+    let rest = userinfo_len(rest, rest.len()).map_or("…", |n| &rest[n..]);
+    redact_url_queries(strip_query(&format!("{head}{rest}")))
+}
+
+/// Length of the userinfo in the first `end` bytes of `s`, a URL past its `://`. A password with a bare `/`, `?` or `#`
+/// ends the authority early, and what stands there then is no `host:port`. None: it is unclear where such a password ends.
+fn userinfo_len(s: &str, end: usize) -> Option<usize> {
+    // Browsers skip extra slashes before a site; in `file:///x@2` they start a path, as a drive letter does.
+    let lead = s.len() - s.trim_start_matches(['/', '\\']).len();
+    let authority = s[lead..]
+        .find(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '"' | '<' | '>'))
+        .map_or(s.len(), |at| lead + at);
+    let colon = s[lead..authority].contains(':');
+    if lead > 0 && !colon || matches!(s.as_bytes()[lead..], [d, b':', b'/' | b'\\', ..] if d.is_ascii_alphabetic()) {
+        return Some(0);
+    }
+    let start = s[lead..authority].rfind('@').map_or(0, |at| lead + at + 1);
+    let site = &s[start.max(lead)..authority];
+    let ipv6 = site.starts_with('[') && site.contains(']');
+    let Some(at) = s[..end].rfind('@').filter(|&at| at >= authority && !ipv6) else { return Some(start) };
+    let before = &s[..at];
+    let in_path = !before.contains(['?', '#']);
+    let (host, port) = site.split_once(':').map_or((site, None), |(host, port)| (host, Some(port)));
+    if port.is_none_or(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+        // A real URL may hold `@` further on, as in `/@user` or `/react@18`.
+        let named = host.contains('.') || host.eq_ignore_ascii_case("localhost");
+        if named || !in_path || before.ends_with('/') && !host.is_empty() || !colon {
+            return Some(start);
+        }
+    }
+    (in_path && !before.contains('@')).then_some(at + 1)
+}
+
+/// Strip userinfo, `?query` and `#fragment` from the URLs in log text, and the body of a `data:` URL.
+fn redact_url_queries(s: &str) -> String {
+    let s = cut_data_url(s);
     let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(pos) = rest.find("http://").into_iter().chain(rest.find("https://")).min() {
-        out.push_str(&rest[..pos]);
-        let after = &rest[pos..];
-        let end = after
-            .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '>' | ','))
-            .unwrap_or(after.len());
-        out.push_str(strip_query(&after[..end]));
-        rest = &after[end..];
+    let mut rest = s.as_str();
+    while let Some(pos) = rest.find("://") {
+        let (head, after) = rest.split_at(pos + 3);
+        out.push_str(head);
+        let end = url_end(after);
+        let Some(userinfo) = userinfo_len(after, end) else {
+            out.push('…');
+            rest = &after[end..];
+            continue;
+        };
+        rest = &after[userinfo..];
+        let url = &rest[..url_end(rest)];
+        if let Some(q) = url.find(['?', '#'])
+            && !url[..q].contains("://")
+        {
+            let open = url.trim_end_matches([')', ']', '}', ',', ';', ':']).len().max(q);
+            out.push_str(&url[..q]);
+            out.push_str(&url[open..]);
+            rest = &rest[url.len()..];
+        }
     }
     out.push_str(rest);
     out
 }
 
+/// Where a URL at the start of `s` ends: at whitespace or the quote that closes it.
+fn url_end(s: &str) -> usize {
+    let after = |n: char| n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':' | '.' | '>');
+    s.char_indices()
+        .find(|&(i, c)| {
+            c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>') && s[i + 1..].chars().next().is_none_or(after)
+        })
+        .map_or(s.len(), |(i, _)| i)
+}
+
+/// The end of the error for a URL scheme that is not allowed: its `data:` is no URL.
+const ALLOWED_SCHEMES: [&str; 2] = ["only http://, https://, ", "data:, and about:blank are allowed"];
+
+/// Cut a `data:` URL after its type, with the rest of the line: its body may hold spaces and quotes.
+fn cut_data_url(s: &str) -> String {
+    let lower = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut from = 0;
+    for (pos, tag) in lower.match_indices("data:") {
+        if pos < from { continue; }
+        let body = &lower[pos + tag.len()..];
+        let kind = body.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '/' | '+' | '.' | '-'))).unwrap_or(body.len());
+        let typed = body.starts_with(|c: char| c.is_ascii_alphabetic())
+            && (body[..kind].contains('/') || body[kind..].starts_with([',', ';']));
+        let [before, after] = ALLOWED_SCHEMES;
+        let bare = body.starts_with([',', ';']) && !(lower[..pos].ends_with(before) && lower[pos..].starts_with(after));
+        if (typed || bare) && !s[..pos].ends_with(|c: char| c.is_alphanumeric() || c == '_' || c == '-') {
+            out.push_str(&s[from..pos + tag.len() + kind]);
+            out.push('…');
+            from = s[pos..].find('\n').map_or(s.len(), |i| pos + i);
+        }
+    }
+    out.push_str(&s[from..]);
+    out
+}
+
+/// Cut `?key=value` and `#key=value` out of URLs written without a scheme.
+fn cut_bare_queries(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(q) = rest.find(['?', '#']) {
+        let after = &rest[q + 1..];
+        let key = after.find(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']' | '%'))).unwrap_or(after.len());
+        if key > 0 && after[key..].starts_with('=') {
+            out.push_str(&rest[..q]);
+            rest = &after[url_end(after)..];
+        } else {
+            out.push_str(&rest[..=q]);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The argument that tells what a call does, the way its tool reads it.
+fn call_action<'a>(tool: &str, args: &'a Value) -> Option<&'a str> {
+    let keys = if matches!(tool, "observe" | "vision") { ["mode", "action"] } else { ["action", "mode"] };
+    keys.iter().find_map(|k| args.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()))
+}
+
+/// Calls that answer with page text, response bodies or the clipboard.
+fn private_call(tool: &str, action: Option<&str>, args: &Value) -> bool {
+    private_action(tool, action)
+        || tool == "act"
+            && args.get("steps").and_then(Value::as_array).is_some_and(|steps| {
+                steps.iter().any(|s| matches!(s.get("op").and_then(Value::as_str), Some("clipboard" | "read" | "eval" | "parse")))
+            })
+}
+
+fn private_action(tool: &str, action: Option<&str>) -> bool {
+    match tool {
+        "net" => matches!(action, Some("get" | "fetch" | "cookies" | "mock")),
+        "observe" => matches!(action, Some("text" | "styles" | "parse")),
+        _ => false,
+    }
+}
+
 /// Privacy-safe summary line for logs: redacts response bodies from `net get`/`fetch`,
 /// `observe mode=text`, and `act` batches reading clipboard/page values, and strips URL query strings.
 fn sanitize_summary(tool: &str, action: Option<&str>, args: &Value, first_line: &str) -> String {
-    let sensitive_net = tool == "net" && matches!(action, Some("get" | "fetch" | "cookies" | "mock"));
-    let sensitive_obs = tool == "observe" && matches!(action, Some("text" | "styles" | "parse"));
-    let sensitive_act = tool == "act"
-        && args.get("steps").and_then(Value::as_array).is_some_and(|steps| {
-            steps.iter().any(|s| matches!(s.get("op").and_then(Value::as_str), Some("clipboard" | "read" | "eval" | "parse")))
-        });
-    if sensitive_net || sensitive_obs || sensitive_act {
+    if private_call(tool, action, args) {
         return "(redacted)".into();
     }
-    crate::model::clip(&redact_url_queries(first_line), 140)
+    crate::model::clip(&redact_url_queries(&clean_argument_urls(args, first_line)), 140)
+}
+
+/// Shorten the URLs of a call where a message repeats them. As the agent wrote them they may hold quotes and
+/// spaces, so only the arguments tell where they end.
+fn clean_argument_urls(args: &Value, text: &str) -> String {
+    let list = |k: &str| args.get(k).and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let steps = list("steps");
+    let urls = std::iter::once(args).chain(steps).filter_map(|v| v.get("url")?.as_str());
+    let gone_to = steps.iter().filter(|s| s.get("op").and_then(Value::as_str) == Some("navigate")).filter_map(|s| s.get("text")?.as_str());
+    let urls: Vec<&str> = urls.chain(gone_to).chain(list("urls").iter().filter_map(Value::as_str)).collect();
+    let mut pairs: Vec<(&str, String)> = urls
+        .into_iter()
+        .filter(|u| !u.is_empty())
+        .filter_map(|u| {
+            let c = clean_url(u);
+            (c != u).then_some((u, c))
+        })
+        .collect();
+    // One may be the beginning of another.
+    pairs.sort_by_key(|(u, _)| std::cmp::Reverse(u.len()));
+    pairs.into_iter().fold(text.to_string(), |t, (u, c)| t.replace(u, &c))
+}
+
+/// What the literals of an error may hold, by the step or call that failed.
+#[derive(Clone, Copy, PartialEq)]
+enum Echo {
+    /// Element names and predicates, which the logged arguments show too.
+    Labels,
+    /// Typed text, page text, headers or bodies.
+    Private,
+    /// The same, and an exception with any wording from a script.
+    Script,
+}
+
+impl Echo {
+    fn of_op(op: &str) -> Echo {
+        match op {
+            "eval" | "parse" => Echo::Script,
+            "type" | "read" | "clipboard" | "navigate" => Echo::Private,
+            _ => Echo::Labels,
+        }
+    }
+
+    fn of_call(tool: &str, action: Option<&str>) -> Echo {
+        match (tool, action) {
+            ("observe", Some("parse" | "styles")) => Echo::Script,
+            _ if private_action(tool, action) => Echo::Private,
+            _ => Echo::Labels,
+        }
+    }
+}
+
+/// Privacy-safe text of a failed call: which step failed and why, without typed text, field values,
+/// bodies, clipboard, upload paths or URL queries.
+fn sanitize_error(tool: &str, action: Option<&str>, args: &Value, text: &str) -> String {
+    let steps = args.get("steps").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let ctx = ErrorContext { steps, typed: typed_texts(steps) };
+    let echo = Echo::of_call(tool, action);
+    let lines: Vec<String> = error_lines(tool, args, &clean_argument_urls(args, text)).iter().map(|l| ctx.failure(echo, l)).collect();
+    crate::model::clip(&lines.join(" | "), 239)
+}
+
+/// The lines of a failed call's output that say what failed; page text and snapshots are the rest.
+fn error_lines(tool: &str, args: &Value, text: &str) -> Vec<String> {
+    let own_target = |head: &str| {
+        let steps = args.get("steps").and_then(Value::as_array).into_iter().flatten();
+        let id = head.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+        id.is_some() && std::iter::once(args).chain(steps).any(|v| v.get("target_id").and_then(Value::as_str).map(str::trim) == id)
+    };
+    let lines: Vec<String> =
+        text.lines().map(|l| l.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|l| !l.is_empty()).collect();
+    let picked: Vec<String> = match tool {
+        "target" | "observe" => lines
+            .iter()
+            .filter(|l| ["error opening ", "error launching ", "error observing "].iter().any(|p| l.starts_with(p)))
+            .cloned()
+            .collect(),
+        // Several targets: each part starts with its `[target]` line.
+        "act" => lines
+            .windows(2)
+            .enumerate()
+            .filter(|(i, w)| {
+                (*i == 0 || lines[i - 1] == "---")
+                    && own_target(&w[0])
+                    && (w[1].starts_with("error: ") || step_failure(&w[1]).is_some())
+            })
+            .map(|(_, w)| format!("{} {}", w[0], w[1]))
+            .collect(),
+        // `goto` names the way first and the step that failed after it.
+        "skill" => match lines.split_first() {
+            Some((way, rest)) if way.starts_with("goto ") => {
+                std::iter::once(way).chain(rest.iter().find(|l| step_failure(l).is_some())).cloned().collect()
+            }
+            _ => Vec::new(),
+        },
+        "net" => match lines.as_slice() {
+            [request, why, ..] if request.starts_with('#') && ["JSON ", "no valid JSON"].iter().any(|p| why.starts_with(p)) => {
+                let entry = request.split(' ').next().unwrap_or_default();
+                vec![format!("{entry} {}", why.split(" (keys: ").next().unwrap_or_default())]
+            }
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    if picked.is_empty() { lines.into_iter().take(1).collect() } else { picked }
+}
+
+/// `step K/N <op> failed: `, `… done; ` or `… cancelled by client` at the start of `s`: the op and the length.
+fn step_failure(s: &str) -> Option<(&str, usize)> {
+    let mut words = s.splitn(5, ' ');
+    let (step, count, op, verb) = (words.next()?, words.next()?, words.next()?, words.next()?);
+    let numbered = count.split_once('/').is_some_and(|(a, b)| [a, b].iter().all(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())));
+    if step != "step" || !numbered || !matches!(verb, "failed:" | "done;" | "cancelled") {
+        return None;
+    }
+    if verb == "cancelled" {
+        return s.ends_with(" cancelled by client").then_some((op, s.len()));
+    }
+    let len = step.len() + count.len() + op.len() + verb.len() + 3;
+    Some((op, (len + 1).min(s.len())))
+}
+
+/// Text the steps type, longest first so that no part of one is left behind by another.
+fn typed_texts(steps: &[Value]) -> Vec<String> {
+    let no_key = |k: &str| crate::steps::parse_step(&json!({"op": "key", "key": k})).is_err();
+    // A key that is none may be text meant for typing.
+    let odd_keys = steps.iter().filter(|s| s.get("op").and_then(Value::as_str) != Some("type"));
+    let odd_keys = odd_keys.filter_map(|s| s.get("key")?.as_str()).filter(|k| no_key(k));
+    let mut v: Vec<String> = steps
+        .iter()
+        .filter(|s| matches!(s.get("op").and_then(Value::as_str), Some("type" | "clipboard")))
+        .filter_map(|s| s.get("text").and_then(Value::as_str))
+        .chain(odd_keys.flat_map(|k| std::iter::once(k).chain(k.split('+').filter(|part| no_key(part)))))
+        .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|t| t.chars().count() >= 3)
+        .collect();
+    v.sort_by_key(|t| std::cmp::Reverse(t.len()));
+    v
+}
+
+/// Hide typed text that a message or a predicate repeats. A long one may be repeated cut short, so
+/// its beginning hides the rest of the line; a short one counts only as a whole word.
+fn hide_typed(s: &str, typed: &[String]) -> String {
+    const HEAD: usize = 24;
+    let word = |c: Option<char>| c.is_some_and(char::is_alphanumeric);
+    let mut out = s.to_string();
+    if !typed.is_empty() {
+        out = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    for t in typed {
+        if let Some((cut, _)) = t.char_indices().nth(HEAD) {
+            if let Some(p) = out.find(&t[..cut]) {
+                out.truncate(p);
+                out.push('…');
+            }
+            continue;
+        }
+        let short = t.chars().count() < 6;
+        let mut from = 0;
+        while let Some(p) = out[from..].find(t.as_str()) {
+            let (a, b) = (from + p, from + p + t.len());
+            let inside = word(out[..a].chars().next_back()) && word(t.chars().next())
+                || word(out[b..].chars().next()) && word(t.chars().next_back());
+            if short && inside {
+                from = b;
+            } else {
+                out.replace_range(a..b, "…");
+                from = a + '…'.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+struct ErrorContext<'a> {
+    steps: &'a [Value],
+    typed: Vec<String>,
+}
+
+impl ErrorContext<'_> {
+    /// Keep the engine's own words on where the failure is, and sanitize the reason after them.
+    fn failure(&self, echo: Echo, s: &str) -> String {
+        if let Some((op, len)) = step_failure(s) {
+            let why = &s[len..];
+            return if why.is_empty() { s.to_string() } else { format!("{}{}", &s[..len], self.failure(Echo::of_op(op), why)) };
+        }
+        if s.starts_with('[')
+            && let Some((target, rest)) = s.split_once("] ")
+            && target.len() <= 16
+        {
+            return format!("{target}] {}", self.failure(echo, rest));
+        }
+        if let Some(rest) = s.strip_prefix("error: ") {
+            return format!("error: {}", self.failure(echo, rest));
+        }
+        // `step N: <why>`: the step was not understood, so its op is only in the arguments.
+        if let Some((n, rest)) = s.strip_prefix("step ").and_then(|r| r.split_once(": "))
+            && let Ok(i) = n.parse::<usize>()
+        {
+            let op = self.steps.get(i.wrapping_sub(1)).and_then(|s| s.get("op")).and_then(Value::as_str).unwrap_or("");
+            return format!("step {i}: {}", self.reason(Echo::of_op(op), rest));
+        }
+        // `skill <name> stopped at step K/N (<op> <recorded text>): <why>`
+        if let Some((head, rest)) = s.split_once(" stopped at step ")
+            && head.starts_with("skill ")
+            && let Some((count, rest)) = rest.split_once(" (")
+        {
+            let op = rest.split([' ', ')']).next().unwrap_or("");
+            let echo = Echo::of_op(op);
+            // The recorded text may span lines or hold a `): ` itself.
+            let why = rest.rsplit_once("): ").map(|(_, why)| why);
+            let why = why.filter(|w| echo == Echo::Labels || own_words(w) || step_failure(w).is_some() || cdp_error(w).is_some());
+            return format!("{head} stopped at step {count} ({op}): {}", why.map_or("…".into(), |w| self.failure(echo, w)));
+        }
+        self.reason(echo, s)
+    }
+
+    fn reason(&self, echo: Echo, s: &str) -> String {
+        let hide = |t: &str| cut_bare_queries(&redact_url_queries(&hide_typed(t, &self.typed)));
+        let cdp = cdp_error(s);
+        let foreign = echo == Echo::Script && cdp.is_none() && !own_words(s);
+        if foreign || echo != Echo::Labels && is_exception(s) {
+            return hide(&redact_exception(s));
+        }
+        if let Some((method, why)) = cdp {
+            let why = hide(&why);
+            return match echo {
+                Echo::Labels => format!("{method}: {}", mask_long_literals(&why)),
+                _ if is_exception(&why) => format!("{method}: {}", redact_exception(&why)),
+                _ => format!("{method}: {}", mask_from_literal(&why)),
+            };
+        }
+        if let Some(known) = known_echo(s) {
+            return hide(&known);
+        }
+        let clean = hide(s);
+        if echo == Echo::Labels {
+            return mask_long_literals(&clean);
+        }
+        let kept = self.named_prefix(&clean);
+        format!("{}{}", &clean[..kept], mask_from_literal(&mask_paths(&clean[kept..])))
+    }
+
+    /// The length of a beginning whose literal is safe: a target id, or a name the arguments show too.
+    fn named_prefix(&self, s: &str) -> usize {
+        for lead in ["target '", "unknown target '", "aborted: target '"] {
+            if let Some(rest) = s.strip_prefix(lead) {
+                let id = rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len());
+                return if id <= 12 && rest[id..].starts_with('\'') { lead.len() + id + 1 } else { 0 };
+            }
+        }
+        for lead in ["no visible element named \"", "no visible UIA or OCR label named \"", "name \""] {
+            if let Some(rest) = s.strip_prefix(lead) {
+                let mut names = self.steps.iter().filter_map(|s| s.get("name").and_then(Value::as_str));
+                let name = names.find(|n| n.chars().count() <= 48 && rest.strip_prefix(n).is_some_and(|r| r.starts_with('"')));
+                return name.map_or(0, |n| lead.len() + n.len() + 1);
+            }
+        }
+        0
+    }
+}
+
+/// How the engine's own errors begin in a step that runs a script. Anything else there is taken for
+/// an exception, whose wording belongs to the page.
+const OWN_WORDS: &[&str] = &[
+    "a page dialog is open", "target ", "unknown target ", "aborted: ", "eval ", "parse ", "request ", "expect ", "until ",
+    "pixels did not ", "not met ", "no visible ", "no isolated world", "no iframe ", "name ", "element ", "covered by ", "rev ",
+    "layout of ", "page ", "iframe ", "missing ", "invalid parse result", "session closed", "this tab ", "this target ",
+    "the tab was closed", "the browser ", "the user declined", "browser ", "cdp ", "devtools ", "connect CDP app ", "CDP app ",
+    "MV3 ", "profile ", "your Chrome ", "mode=styles ", "observe ",
+];
+
+fn own_words(s: &str) -> bool {
+    OWN_WORDS.iter().any(|w| s.starts_with(w))
+}
+
+/// Errors whose private part is known by its place in the message, so no quoting inside it matters.
+fn known_echo(s: &str) -> Option<String> {
+    if let Some(p) = s.find("value did not equal ") {
+        let within = s
+            .match_indices("' within ")
+            .filter_map(|(w, m)| s[w + m.len()..].split_once("ms"))
+            .find(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            .map(|(n, _)| format!(" within {n}ms"))
+            .unwrap_or_default();
+        let now = if s.ends_with("(element not visible)") { "(element not visible)" } else { "(current: '…')" };
+        return Some(format!("{}value did not equal '…'{within} {now}", &s[..p]));
+    }
+    if let Some(p) = s.find("a page dialog is open (") {
+        let kind = s[p + 23..].split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+        return Some(format!("{}a page dialog is open ({kind}: …)", &s[..p]));
+    }
+    if let Some(to) = s.strip_prefix("fetch redirected to ")
+        && !to.starts_with("disallowed host ")
+        && !to.starts_with("an invalid URL")
+    {
+        return Some(format!("fetch redirected to {}", clean_url(to.rsplit_once(" (redirect following").map_or(to, |(url, _)| url))));
+    }
+    for lead in [
+        "local file path: ",
+        "not a directory: ",
+        "upload file not found: ",
+        "cannot be uploaded: ",
+        "browser-profile directory: ",
+        "upload file invalid (",
+        "read upload file '",
+        "blocked URL scheme in '",
+    ] {
+        if let Some(p) = s.find(lead) {
+            return Some(format!("{}…", &s[..p + lead.len()]));
+        }
+    }
+    if let Some(p) = s.find("expect '") {
+        let predicate = &s[p + 8..];
+        let masked = mask_predicate(predicate);
+        if masked != predicate {
+            return Some(format!("{}expect '{masked}'{}", &s[..p], if s.ends_with(": bad id") { ": bad id" } else { "" }));
+        }
+    }
+    for lead in [" script error: ", " agent failed: ", "input lookup failed: ", "file inject failed: "] {
+        if let Some(p) = s.find(lead) {
+            return Some(format!("{}{}", &s[..p + lead.len()], redact_exception(&s[p + lead.len()..])));
+        }
+    }
+    None
+}
+
+/// `value:12=secret` -> `value:12=…`. Kinds that search the page keep their text.
+fn mask_predicate(s: &str) -> String {
+    let kind = s.split(':').next().unwrap_or(s).trim();
+    let open = ["text", "notext", "url", "title"].iter().any(|k| kind.eq_ignore_ascii_case(k));
+    match s.find('=') {
+        Some(eq) if !open => format!("{}=…", &s[..eq]),
+        _ => s.to_string(),
+    }
+}
+
+/// `Domain.method: <message>`; a message that is a JSON object is read for its `message`.
+fn cdp_error(s: &str) -> Option<(&str, String)> {
+    let (method, why) = s.split_once(": ")?;
+    let (domain, call) = method.split_once('.')?;
+    let named = |s: &str, first: fn(&char) -> bool| s.chars().next().is_some_and(|c| first(&c)) && s.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !named(domain, char::is_ascii_uppercase) || !named(call, char::is_ascii_lowercase) {
+        return None;
+    }
+    let message = serde_json::from_str::<Value>(why).ok().and_then(|v| v.get("message")?.as_str().map(str::to_string));
+    Some((method, message.unwrap_or_else(|| why.to_string())))
+}
+
+/// The class at the start of an exception (`TypeError`, `DOMException`), empty when there is none.
+fn exception_class(s: &str) -> &str {
+    let class = &s[..s.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$')).unwrap_or(s.len())];
+    if class.len() <= 40 && class.starts_with(|c: char| c.is_ascii_uppercase()) && (class.ends_with("Error") || class.ends_with("Exception")) { class } else { "" }
+}
+
+fn is_exception(s: &str) -> bool {
+    s.starts_with("Uncaught") || !exception_class(s).is_empty()
+}
+
+/// Wordings that come from the JS engine or our page agent. Only these words are logged: what
+/// follows them may quote page data.
+const SCRIPT_ERRORS: &[&str] = &[
+    "Cannot read properties of undefined", "Cannot read properties of null", "Cannot set properties of undefined",
+    "Cannot set properties of null", "Cannot convert undefined or null to object", "Cannot destructure property",
+    "Assignment to constant variable", "Unexpected token", "Unexpected identifier", "Unexpected end of input",
+    "Unexpected end of JSON input", "Unexpected non-whitespace character after JSON", "Unexpected string", "Unexpected number",
+    "Unterminated string in JSON", "Unterminated template", "Expected property name or '}' in JSON", "Invalid or unexpected token",
+    "Invalid regular expression", "Invalid left-hand side in assignment", "Invalid array length", "Invalid time value", "Invalid URL",
+    "Illegal return statement", "Illegal invocation", "Illegal constructor", "Maximum call stack size exceeded",
+    "Converting circular structure to JSON", "Bad control character in string literal in JSON", "Bad escaped character in JSON",
+    "missing ) after argument list", "await is only valid in async functions", "Reduce of empty array with no initial value",
+    "Failed to execute", "Failed to fetch", "Load failed", "The user aborted a request", "document changed",
+    "Invalid CSS selector", "Invalid attribute projection", "Expected field=selector@attr", "Expected a CSS selector",
+    "parse scroll container is gone",
+];
+
+/// An exception as its class and, when the wording is not the page's own, what went wrong.
+fn redact_exception(s: &str) -> String {
+    let s = s.strip_prefix("Uncaught ").unwrap_or(s);
+    let s = s.strip_prefix("(in promise) ").unwrap_or(s);
+    let class = exception_class(s);
+    let message = s[class.len()..].trim_start_matches([':', ' ']);
+    let class = if class.is_empty() { "exception" } else { class };
+    if message.is_empty() {
+        return class.to_string();
+    }
+    if let Some(w) = SCRIPT_ERRORS.iter().find(|w| message.starts_with(**w)) {
+        let json = if message.contains(" is not valid JSON") { " … is not valid JSON" } else { "" };
+        return format!("{class}: {w}{json}");
+    }
+    let subject = message.split(' ').next().unwrap_or("");
+    if subject.len() <= 60
+        && subject.starts_with(|c: char| c.is_alphabetic() || c == '_' || c == '$')
+        && subject.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '.' | '(' | ')'))
+        && let Some(what) = ["is not a function", "is not defined", "is not iterable", "is not a constructor"]
+            .iter()
+            .find(|w| message[subject.len()..].trim_start().starts_with(**w))
+    {
+        return format!("{class}: {subject} {what}");
+    }
+    format!("{class} ({} chars hidden)", message.chars().count())
+}
+
+fn is_quote(c: char) -> bool {
+    matches!(c, '"' | '\'' | '`')
+}
+
+/// The first quote that opens a literal; an apostrophe follows a letter.
+fn literal_start(s: &str) -> Option<usize> {
+    s.char_indices().find(|&(i, c)| is_quote(c) && !(c == '\'' && s[..i].ends_with(char::is_alphanumeric))).map(|(i, _)| i)
+}
+
+/// Hide everything from the first literal on. Private text may hold quotes itself, so no later quote
+/// is trusted to close it; of what follows only fixed words come back.
+fn mask_from_literal(s: &str) -> String {
+    let Some(a) = literal_start(s) else { return s.to_string() };
+    let q = &s[a..a + 1];
+    let tail = [" not found", ": bad id"].iter().find(|t| s.ends_with(**t)).copied().unwrap_or("");
+    format!("{}{q}…{q}{tail}", &s[..a])
+}
+
+/// Hide literals too long to be a label, except a URL, which has lost its query by now. One that
+/// nothing closes is hidden to the end of the line.
+fn mask_long_literals(s: &str) -> String {
+    const LABEL: usize = 60;
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(a) = literal_start(rest) {
+        let q = rest[a..].chars().next().unwrap_or('"');
+        let body = &rest[a + 1..];
+        let close = body.char_indices().find(|&(i, c)| c == q && !body[i + 1..].starts_with(char::is_alphanumeric)).map(|(i, _)| i);
+        out.push_str(&rest[..=a]);
+        let Some(close) = close else {
+            out.push('…');
+            return out;
+        };
+        let literal = &body[..close];
+        let url = literal.contains("://") && !literal.contains(char::is_whitespace);
+        out.push_str(if literal.chars().count() > LABEL && !url { "…" } else { literal });
+        out.push(q);
+        rest = &body[close + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Hide a Windows or network path and what follows it: a path may hold spaces.
+fn mask_paths(s: &str) -> String {
+    let b = s.as_bytes();
+    let drive = |i: usize| {
+        b[i].is_ascii_alphabetic()
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+            && b.get(i + 1) == Some(&b':')
+            && matches!(b.get(i + 2), Some(b'\\' | b'/'))
+    };
+    match (0..b.len()).find(|&i| drive(i) || b[i..].starts_with(br"\\")) {
+        Some(i) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
 }
 
 fn panic_payload(p: &(dyn std::any::Any + Send)) -> String {
@@ -568,14 +1169,20 @@ fn sanitize_args(tool: &str, args: &Value) -> Value {
             m.insert(k.into(), v.clone());
         }
     }
+    if tool == "net"
+        && let Some(filter) = args.get("filter").and_then(Value::as_str)
+    {
+        let hidden: Vec<String> = filter.split('|').map(|t| t.split_once('=').map_or(t.into(), |(k, _)| format!("{k}=…"))).collect();
+        m.insert("filter".into(), Value::from(hidden.join("|")));
+    }
     if let Some(url) = args.get("url").and_then(Value::as_str) {
-        m.insert("url".into(), Value::from(crate::model::clip(strip_query(url), 120)));
+        m.insert("url".into(), Value::from(crate::model::clip(&clean_url(url), 120)));
     }
     if let Some(urls) = args.get("urls").and_then(Value::as_array) {
         let clean: Vec<Value> = urls
             .iter()
             .filter_map(Value::as_str)
-            .map(|u| Value::from(crate::model::clip(strip_query(u), 100)))
+            .map(|u| Value::from(crate::model::clip(&clean_url(u), 100)))
             .collect();
         m.insert("urls".into(), Value::Array(clean));
     }
@@ -588,6 +1195,8 @@ fn sanitize_args(tool: &str, args: &Value) -> Value {
         m.insert("body_len".into(), Value::from(body.len()));
     }
     if let Some(steps) = args.get("steps").and_then(Value::as_array) {
+        let typed = typed_texts(steps);
+        let shown = |s: &str| Value::from(crate::model::clip(&cut_bare_queries(&redact_url_queries(&hide_typed(s, &typed))), 48));
         let mut out_steps = Vec::with_capacity(steps.len());
         for s in steps.iter().take(20) {
             let mut sm = serde_json::Map::new();
@@ -595,22 +1204,25 @@ fn sanitize_args(tool: &str, args: &Value) -> Value {
                 if let Some(v) = s.get(sk)
                     && !v.is_null()
                 {
-                    sm.insert(sk.into(), v.clone());
+                    // A key that is none may be text meant for typing.
+                    let odd = sk == "key" && crate::steps::parse_step(s).is_err();
+                    sm.insert(sk.into(), if odd { Value::from("…") } else { v.clone() });
                 }
             }
             if let Some(n) = s.get("name").and_then(Value::as_str) {
-                sm.insert("name".into(), Value::from(crate::model::clip(n, 48)));
+                sm.insert("name".into(), Value::from(crate::model::clip(&hide_typed(n, &typed), 48)));
             }
             if let Some(e) = s.get("expect").and_then(Value::as_str) {
-                sm.insert("expect".into(), Value::from(crate::model::clip(e, 48)));
+                sm.insert("expect".into(), shown(&mask_predicate(e)));
             }
             if let Some(u) = s.get("url").and_then(Value::as_str) {
-                sm.insert("url".into(), Value::from(crate::model::clip(strip_query(u), 100)));
+                sm.insert("url".into(), Value::from(crate::model::clip(&clean_url(u), 100)));
             }
             if let Some(t) = s.get("text").and_then(Value::as_str) {
                 let op = s.get("op").and_then(Value::as_str).unwrap_or("");
                 if matches!(op, "wait_for" | "assert" | "read" | "select") {
-                    sm.insert("text".into(), Value::from(crate::model::clip(t, 48)));
+                    let predicate = t.trim_start().get(..6).is_some_and(|k| k.eq_ignore_ascii_case("value:"));
+                    sm.insert("text".into(), if predicate { shown(&mask_predicate(t)) } else { shown(t) });
                 } else {
                     sm.insert("text_len".into(), Value::from(t.chars().count()));
                 }
@@ -626,15 +1238,16 @@ fn compact_steps_label(args: &Value) -> String {
     let Some(steps) = args.get("steps").and_then(Value::as_array) else {
         return String::new();
     };
+    let typed = typed_texts(steps);
     let mut parts = Vec::with_capacity(steps.len().min(6));
     for s in steps.iter().take(6) {
         let op = s.get("op").and_then(Value::as_str).unwrap_or("?");
         if let Some(id) = s.get("id").and_then(Value::as_u64) {
             parts.push(format!("{op}#{id}"));
         } else if let Some(n) = s.get("name").and_then(Value::as_str) {
-            parts.push(format!("{op}(\"{}\")", crate::model::clip(n, 24)));
+            parts.push(format!("{op}(\"{}\")", crate::model::clip(&hide_typed(n, &typed), 24)));
         } else if let Some(k) = s.get("key").and_then(Value::as_str) {
-            parts.push(format!("{op}:{k}"));
+            parts.push(format!("{op}:{}", if crate::steps::parse_step(s).is_ok() { k } else { "…" }));
         } else {
             parts.push(op.to_string());
         }
@@ -796,6 +1409,290 @@ mod tests {
             sanitize_summary("observe", None, &json!({}), "u1 rev 1 \"Home\" https://site.test/x?k=9"),
             "u1 rev 1 \"Home\" https://site.test/x"
         );
+        let args = json!({"action": "open_url", "urls": ["https://a.test/?q=it's", "https://a.test/?q=it's a SECRET", "https://bob:p w'd@b.test/x"]});
+        for (line, want) in [
+            ("t1 https://a.test/?q=it's a SECRET ok", "t1 https://a.test/ ok"),
+            ("t2 https://bob:p w'd@b.test/x ok", "t2 https://b.test/x ok"),
+        ] {
+            assert_eq!(sanitize_summary("target", Some("open_url"), &args, line), want);
+        }
+        let steps = json!({"steps": [{"op": "navigate", "text": "https://a.test/?q=it's a SECRET"}]});
+        assert_eq!(sanitize_summary("act", None, &steps, "ok https://a.test/?q=it's a SECRET"), "ok https://a.test/");
+        let slashless = json!({"action": "open_url", "url": "data:text,SUPERSECRET_DATA_1"});
+        assert_eq!(
+            sanitize_summary("target", Some("open_url"), &slashless, "t1 rev 1 \"\" data:text,SUPERSECRET_DATA_1"),
+            "t1 rev 1 \"\" data:text…"
+        );
+        assert_eq!(redact_url_queries("t1 data:text;base64,U0VDUkVU"), "t1 data:text…");
+        assert_eq!(clean_url("javascript:SUPERSECRET_JS"), "javascript:…");
+        assert_eq!(clean_url("javascript:1/alert('SUPERSECRET')"), "javascript:…");
+        assert_eq!(clean_url("mailto:alice@secret.org?subject=hi"), "mailto:…");
+        assert_eq!(clean_url("about:blank"), "about:blank");
+        assert_eq!(clean_url("localhost:8080/api?key=SECRET"), "localhost:8080/api");
+        assert_eq!(clean_url("arena.ai:443/login?tok=SECRET"), "arena.ai:443/login");
+        assert_eq!(clean_url(r"C:\Users\test\page.html"), r"C:\Users\test\page.html");
+    }
+
+    fn act_error(steps: Value, text: &str) -> String {
+        sanitize_error("act", None, &json!({"target_id": "t1", "steps": steps}), text)
+    }
+
+    #[test]
+    fn a_failed_step_keeps_its_reason_when_a_later_step_is_private() {
+        let steps = json!([{"op": "click", "name": "Sign in"}, {"op": "eval", "text": "document.cookie"}]);
+        assert_eq!(
+            act_error(steps.clone(), "step 1/2 click failed: no visible element named \"Sign in\" (closest: [4] btn \"Log in\")\nt1 rev 4 (since 3: +1)\n+[9] input \"Token\" =\"hunter2\""),
+            "step 1/2 click failed: no visible element named \"Sign in\" (closest: [4] btn \"Log in\")"
+        );
+        assert_eq!(
+            act_error(steps.clone(), "step 1/2 click failed: covered by [7] dialog; close or act on that first"),
+            "step 1/2 click failed: covered by [7] dialog; close or act on that first"
+        );
+        assert_eq!(act_error(steps.clone(), "step 2/2 eval cancelled by client"), "step 2/2 eval cancelled by client");
+        assert_eq!(
+            act_error(steps, "step 2/2 eval done; expect not met within 500ms (not retried)"),
+            "step 2/2 eval done; expect not met within 500ms (not retried)"
+        );
+    }
+
+    #[test]
+    fn wait_errors_keep_the_condition_but_not_field_values() {
+        let wait = json!([{"op": "wait_for", "text": "Dashboard"}, {"op": "read"}]);
+        let timeout = "step 1/2 wait_for failed: text \"Dashboard\" did not appear within 5000ms (page: \"Login\")".replace('"', "'");
+        assert_eq!(act_error(wait, &format!("{timeout}\nt1 rev 2 https://a.test/?s=1")), timeout);
+        let url = act_error(json!([]), "step 1/1 wait_for failed: url did not match '/cb?code=SECRET' within 9ms (current: 'https://a.test/login?next=%2Fpay&sid=SECRET#x')");
+        assert_eq!(url, "step 1/1 wait_for failed: url did not match '/cb' within 9ms (current: 'https://a.test/login')");
+        for (want, now) in [("hunter2", "old secret"), ("it's \"hunter2\" ok", "a' within b"), ("x (current: 'hunter2", "secret' tail")] {
+            let e = act_error(json!([]), &format!("step 1/1 wait_for failed: element [5] value did not equal '{want}' within 500ms (current: '{now}')"));
+            assert_eq!(e, "step 1/1 wait_for failed: element [5] value did not equal '…' within 500ms (current: '…')");
+        }
+    }
+
+    #[test]
+    fn typed_text_is_hidden_wherever_an_error_repeats_it() {
+        let login = json!([{"op": "type", "name": "Email", "text": "hunter2"}, {"op": "wait_for", "text": "hunter2"}]);
+        assert_eq!(
+            act_error(login.clone(), "step 2/2 wait_for failed: text 'hunter2' did not appear within 5ms (page: 'hunter2 - Search')"),
+            "step 2/2 wait_for failed: text '…' did not appear within 5ms (page: '… - Search')"
+        );
+        assert_eq!(sanitize_args("act", &json!({"steps": login}))["steps"][1]["text"], "…");
+        assert_eq!(
+            act_error(login, "step 1/2 type failed: no visible element named \"Email\" (closest: [3] input \"bob's \"mail\" box\")"),
+            "step 1/2 type failed: no visible element named \"Email\" (closest: [3] input \"…\""
+        );
+        let long = "correct horse battery staple and thirty more secret words after it";
+        let e = act_error(json!([{"op": "type", "text": long}]), &format!("step 2/2 wait_for failed: text '{}' did not appear", crate::model::clip(long, 40)));
+        assert_eq!(e, "step 2/2 wait_for failed: text '…");
+        let e = act_error(json!([{"op": "type", "text": "x"}]), "step 1/1 type failed: the field did not take \"it's `secret");
+        assert_eq!(e, "step 1/1 type failed: the field did not take \"…\"");
+    }
+
+    #[test]
+    fn upload_paths_are_not_logged() {
+        for (msg, want) in [
+            ("upload path must be an absolute local file path: my secret.pdf", "upload path must be an absolute local file path: …"),
+            (r"upload file not found: C:\Users\Ада\my secret.pdf", "upload file not found: …"),
+            (r"upload file invalid (C:\a b\secret.pdf): Access is denied. (os error 5)", "upload file invalid (…"),
+            (r#"the user declined uploading to a.test (or allow this directory via: cua-mcp upload allow "C:\secret dir")"#, "\"…\""),
+            (r"cannot use C:\secret dir\x.pdf here", "cannot use …"),
+            (r"cannot use \\nas\secret\x.pdf here", "cannot use …"),
+        ] {
+            let e = act_error(json!([{"op": "type", "id": 3, "text": "f"}]), &format!("step 1/1 type failed: {msg}"));
+            assert!(!e.contains("secret") && e.starts_with("step 1/1 type failed: "), "{e}");
+            assert!(e.ends_with(want), "{e}");
+        }
+    }
+
+    #[test]
+    fn text_given_as_a_key_is_hidden_and_real_keys_are_not() {
+        for op in ["key", "key_down"] {
+            for key in ["Hunter2pass", "Ctrl+Hunter2pass"] {
+                let e = act_error(json!([{"op": op, "key": key}]), &format!("step 1: key '{key}': unknown key 'Hunter2pass'"));
+                assert!(!e.contains("Hunter2") && e.contains("unknown key"), "{e}");
+            }
+        }
+        let e = act_error(json!([{"op": "key", "key": "Ctrl+Enter"}]), "step 1/1 key failed: Ctrl+Enter did nothing");
+        assert!(e.contains("Ctrl+Enter"), "{e}");
+    }
+
+    #[test]
+    fn script_errors_keep_their_class_and_no_page_data() {
+        let eval = |e: &str| act_error(json!([{"op": "eval", "text": "f()"}]), &format!("step 1/1 eval failed: {e}"))["step 1/1 eval failed: ".len()..].to_string();
+        assert_eq!(eval("Error: token hunter2 at f (https://a.test/?k=1:1:2)"), "Error (44 chars hidden)");
+        assert_eq!(eval("TypeError: password is hunter2 at f"), "TypeError (24 chars hidden)");
+        assert_eq!(eval("hunter2"), "exception (7 chars hidden)");
+        assert_eq!(eval("Uncaught"), "exception (8 chars hidden)");
+        assert_eq!(eval("Uncaught (in promise) MyError: hunter2"), "MyError (7 chars hidden)");
+        assert_eq!(eval("Error: my script error: hunter2"), "Error (24 chars hidden)");
+        assert_eq!(
+            eval("SyntaxError: Unexpected token 'h', \"hunter2 at \"x\" is not valid JSON at JSON.parse (<anonymous>)"),
+            "SyntaxError: Unexpected token … is not valid JSON"
+        );
+        assert_eq!(eval("TypeError: Cannot read properties of null (reading 'hunter2') at f"), "TypeError: Cannot read properties of null");
+        assert_eq!(eval("ReferenceError: jQuery is not defined at <anonymous>:1:1"), "ReferenceError: jQuery is not defined");
+        assert_eq!(eval("eval timed out"), "eval timed out");
+        assert_eq!(eval("eval blocked: user declined (or allow JS eval on this domain via: cua-mcp eval allow a.test)"), "eval blocked: user declined (or allow JS eval on this domain via: cua-mcp eval allow a.test)");
+        assert_eq!(eval("Runtime.callFunctionOn: no answer in 5000ms"), "Runtime.callFunctionOn: no answer in 5000ms");
+        assert_eq!(eval("target 'u38' was closed; call target list for what is open"), "target 'u38' was closed; call target list for what is open");
+        assert_eq!(
+            sanitize_error("observe", Some("parse"), &json!({"mode": "parse"}), "page script error: Error: Invalid CSS selector: .hunter2 at q"),
+            "page script error: Error: Invalid CSS selector"
+        );
+    }
+
+    #[test]
+    fn failed_calls_without_steps_keep_the_cause() {
+        let closed = "target 'u38' was closed; call target list for what is open";
+        assert_eq!(act_error(json!([{"op": "read"}]), closed), closed);
+        for (tool, action) in [("net", "get"), ("net", "fetch"), ("observe", "text"), ("observe", "parse"), ("target", "close")] {
+            assert_eq!(sanitize_error(tool, Some(action), &json!({}), closed), closed, "{tool} {action}");
+        }
+        let net = |action: &str, e: &str| sanitize_error("net", Some(action), &json!({"action": action}), e);
+        assert_eq!(
+            net("get", r#"Network.getResponseBody: {"code":-32000,"message":"No resource with given identifier found"}"#),
+            "Network.getResponseBody: No resource with given identifier found"
+        );
+        assert_eq!(net("get", r#"Network.getResponseBody: {"token":"hunter2"}"#), "Network.getResponseBody: {\"…\"");
+        assert_eq!(net("get", "#7 https://a.test/v1?key=hunter2\nJSON path 'items.0' not found"), "#7 JSON path '…' not found");
+        assert_eq!(net("get", "#7 https://a.test/v1\nJSON exceeds 20000 characters (keys: [hunter2]), narrow json:<path>"), "#7 JSON exceeds 20000 characters");
+        for to in ["https://bob:hunter2@a.test/cb?code=1,2&t=hunter2", "/cb?hunter2", "/cb#t=hunter2", "//bob:hunter2@a.test/cb?x"] {
+            let e = net("fetch", &format!("fetch redirected to {to} (redirect following is disabled to enforce net_allowlist)"));
+            assert!(e.starts_with("fetch redirected to ") && e.ends_with("/cb") && !e.contains("hunter2"), "{e}");
+        }
+        let url = "https://a.test/v1?q='a'): hunter2";
+        let declined = sanitize_error("net", Some("fetch"), &json!({"url": url}), &format!("the user declined POST {url} (or allow non-GET)"));
+        assert_eq!(declined, "the user declined POST https://a.test/v1 (or allow non-GET)");
+        assert_eq!(net("fetch", "fetch redirected with HTTP 302 (redirect following is disabled to enforce net_allowlist)"), "fetch redirected with HTTP 302 (redirect following is disabled to enforce net_allowlist)");
+        assert_eq!(net("fetch", "page script error: TypeError: Failed to fetch at <anonymous>:1:30"), "page script error: TypeError: Failed to fetch");
+        assert_eq!(net("cookies", "cookies set body must be JSON: invalid type: string \"hunter2\", expected a map"), "cookies set body must be JSON: invalid type: string \"…\"");
+        assert_eq!(sanitize_error("target", Some("open_url"), &json!({}), "navigation failed: net::ERR_CONNECTION_REFUSED"), "navigation failed: net::ERR_CONNECTION_REFUSED");
+    }
+
+    #[test]
+    fn batches_log_each_failure_and_nothing_else() {
+        let args = json!({"steps": [{"op": "read", "target_id": "t1"}, {"op": "click", "target_id": "t2"}]});
+        assert_eq!(
+            sanitize_error("act", None, &args, "[t1]\ndone 1/1\nstep 1: private page text\n---\n[x]\nerror: private too\n---\n[t2]\nstep 1/1 click failed: element is gone\n+[3] input \"PIN\" =\"1234\""),
+            "[t2] step 1/1 click failed: element is gone"
+        );
+        assert_eq!(
+            sanitize_error("target", Some("open_url"), &json!({}), "error opening https://a.test/?k=1: Page.navigate: no answer in 9ms\n---\nerror opening b.test: net::ERR_FAILED"),
+            "error opening https://a.test/: Page.navigate: no answer in 9ms | error opening b.test: net::ERR_FAILED"
+        );
+        assert_eq!(
+            sanitize_error("skill", Some("run"), &json!({}), "skill login stopped at step 2/3 (type hunter2): element is gone\nContinue by hand from here."),
+            "skill login stopped at step 2/3 (type): element is gone"
+        );
+        assert_eq!(
+            sanitize_error("skill", Some("run"), &json!({}), "skill login stopped at step 2/3 (type a): hunter2\nhunter3): element is gone\nContinue by hand from here."),
+            "skill login stopped at step 2/3 (type): …"
+        );
+        assert_eq!(
+            sanitize_error("skill", Some("goto"), &json!({}), "goto 'Settings' (2 hops)\nstep 1/2 click failed: element is gone\n[3] input \"PIN\" =\"1234\""),
+            "goto 'Settings' (2 hops) | step 1/2 click failed: element is gone"
+        );
+    }
+
+    #[test]
+    fn long_errors_are_clipped_between_characters() {
+        let e = act_error(json!([]), &format!("step 1/1 click failed: {}", "Щ".repeat(400)));
+        assert_eq!(e.chars().count(), 240);
+        assert!(e.ends_with("Щ…"));
+        let e = act_error(json!([]), &format!("step 1/1 click failed: no visible element named \"{}\"; observe", "Щ ю".repeat(30)));
+        assert_eq!(e, "step 1/1 click failed: no visible element named \"…\"; observe");
+        assert_eq!(act_error(json!([]), "step 1/1 click failed: name \"Ёж без конца"), "step 1/1 click failed: name \"…");
+        assert_eq!(sanitize_error("act", None, &json!({}), ""), "");
+    }
+
+    #[test]
+    fn predicates_and_urls_in_arguments_hide_values() {
+        let steps = json!([
+            {"op": "click", "expect": "value:12=hunter2"},
+            {"op": "click", "expect": "url:https://bob:hunter2@a.test/cb?code=hunter2"},
+            {"op": "wait_for", "text": "value:3=hunter2"},
+            {"op": "click", "expect": "text:Total = 5"},
+        ]);
+        let clean = sanitize_args("act", &json!({"steps": steps}));
+        assert_eq!(clean["steps"][0]["expect"], "value:12=…");
+        assert_eq!(clean["steps"][1]["expect"], "url:https://a.test/cb");
+        assert_eq!(clean["steps"][2]["text"], "value:3=…");
+        assert_eq!(clean["steps"][3]["expect"], "text:Total = 5");
+        let args = json!({"steps": [
+            {"op": "type", "id": 1, "text": "hunter2"}, {"op": "click", "name": "hunter2"}, {"op": "type", "id": 1, "text": "x", "key": "swordfish"},
+            {"op": "key", "key": "Ctrl+A"},
+        ]});
+        let logged = format!("{} {}", sanitize_args("act", &args), compact_steps_label(&args));
+        assert!(!logged.contains("hunter2") && !logged.contains("swordfish") && logged.contains("key:Ctrl+A"), "{logged}");
+        assert_eq!(sanitize_args("net", &json!({"filter": "token=S|users|json:data.0"}))["filter"], "token=…|users|json:data.0");
+        assert_eq!(act_error(steps, "step 1: expect 'value:1x=it's hunter2': bad id"), "step 1: expect 'value:1x=…': bad id");
+        for (url, want) in [
+            ("https://bob:hunter2@a.test/x?y", "https://a.test/x"),
+            ("bob:hunter2@a.test/x?y", "a.test/x"),
+            ("data:text/html,<b>hunter2 'x'</b>", "data:text/html…"),
+            ("https://a.test/x?q='a'):hunter2", "https://a.test/x"),
+            ("a.test/@user", "a.test/@user"),
+            ("https://user:pa/ss@a.test/x?tok=1", "https://a.test/x"),
+            ("user:pa/ss@a.test/x?tok=1", "a.test/x"),
+            ("https://user:12/ss@a.test/x", "https://a.test/x"),
+            ("https://user:pa/@a.test/x", "https://a.test/x"),
+            ("https://user:pa?ss@a.test/x", "https://…"),
+            ("https://user:p@/ss@a.test/x", "https://…"),
+            ("https://user:p@x/ss@a.test/x", "https://…"),
+            ("https://bob:hunter2@a.test/react@18", "https://a.test/react@18"),
+            ("data:text/html,<p>\n<a href='mailto:hunter2@a.test'>\nhunter2</a>", "data:text/html…"),
+            ("https://user:pa/s@s@a.test/x", "https://…"),
+            ("https://user:pa/ss@a.test/x?m=q@hunter2", "https://…"),
+            ("https://a.test:8080/react@18/x", "https://a.test:8080/react@18/x"),
+            ("http://localhost:5173/react@18/@fs/x?t=1", "http://localhost:5173/react@18/@fs/x"),
+            ("http://nas:5173/@vite/client", "http://nas:5173/@vite/client"),
+            ("http://nas/react@18", "http://nas/react@18"),
+            ("https://a.test/x?m=q@hunter2", "https://a.test/x"),
+            ("http://[::1]:80/a@b", "http://[::1]:80/a@b"),
+            ("file:///C:/pics/a@2x.png", "file:///C:/pics/a@2x.png"),
+            ("file://C:/pics/a@2x.png", "file://C:/pics/a@2x.png"),
+            ("file:///a@2x.png", "file:///a@2x.png"),
+            ("vscode-file://vscode-app/c:/apps/react@18/index.html", "vscode-file://vscode-app/c:/apps/react@18/index.html"),
+            ("http://nas/a:b@18/x", "http://nas/a:b@18/x"),
+            ("bob:hunter2@a.test/cb?next=https://b.test/", "a.test/cb"),
+            ("https://user:/hunter2?x@a.test/", "https://…"),
+            ("https://user.name:/hunter2@a.test/x", "https://a.test/x"),
+            ("https://user:p@[hunter2/x@a.test/", "https://…"),
+            ("https:///user:hunter2@a.test/x", "https://a.test/x"),
+            ("data:text,hunter2", "data:text…"),
+            ("DATA:hunter2", "DATA:…"),
+            (r"C:\pics\a@2x.png", r"C:\pics\a@2x.png"),
+        ] {
+            assert_eq!(sanitize_args("target", &json!({"url": url}))["url"], want);
+        }
+        assert_eq!(redact_url_queries("t1 \"A\" data:text/html;base64,SGk= x"), "t1 \"A\" data:text/html…");
+        assert_eq!(redact_url_queries("[\"https://a.test/?q=1,2&t=S\",\"wss://u:p@b.test/s?t=S\"] (https://c.test/#S)"), "[\"https://a.test/\",\"wss://b.test/s\"] (https://c.test/)");
+        let many = redact_url_queries(&"data:a/b,x\n".repeat(50_000));
+        assert!(many.starts_with("data:a/b…\ndata:a/b…\n") && !many.contains(",x"));
+        let allowed = "only http://, https://, data:, and about:blank are allowed";
+        assert_eq!(redact_url_queries(allowed), allowed);
+        for leak in ["data:, and about:blank hunter2", "data:, and about:blank are allowed hunter2", "only http://, https://, data:, and about:blank hunter2"] {
+            assert!(redact_url_queries(leak).ends_with("data:…"), "{}", redact_url_queries(leak));
+        }
+        assert_eq!(redact_url_queries("open (https://user:pa/ss@a.test/x?tok=1), then https://b.test/@me"), "open (https://a.test/x), then https://b.test/@me");
+        assert_eq!(redact_url_queries("open https://user:p/a?s@s@a.test/x failed"), "open https://… failed");
+    }
+
+    #[test]
+    fn the_action_of_a_call_is_the_argument_its_tool_reads() {
+        for (tool, args, want) in [
+            ("observe", json!({"action": "x", "mode": "text"}), Some("text")),
+            ("vision", json!({"action": "x", "mode": "crop"}), Some("crop")),
+            ("observe", json!({"action": "text"}), Some("text")),
+            ("observe", json!({"action": "text", "mode": ""}), Some("text")),
+            ("net", json!({"action": "get", "mode": "x"}), Some("get")),
+            ("act", json!({"steps": []}), None),
+        ] {
+            assert_eq!(call_action(tool, &args), want, "{tool} {args}");
+        }
+        let args = json!({"action": "x", "mode": "text"});
+        let action = call_action("observe", &args);
+        assert_eq!(sanitize_summary("observe", action, &args, "private page text"), "(redacted)");
+        assert!(private_call("observe", action, &args));
     }
 
     #[test]

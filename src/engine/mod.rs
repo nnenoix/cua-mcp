@@ -375,6 +375,8 @@ pub struct SessionSnapshot {
     pub vw: u32,
     pub vh: u32,
     pub dpr: f64,
+    pub sx: f64,
+    pub sy: f64,
     pub local: Vec<(String, String)>,
     pub session: Vec<(String, String)>,
     pub cookies: Vec<SessionCookie>,
@@ -652,6 +654,14 @@ pub trait Driver: Send + Sync {
     }
     fn page_host(&self, _handle: &str) -> Option<String> {
         None
+    }
+    /// What a permission on the page is bound to: its host, or `net::page_scope` of a live non-HTTP page.
+    fn page_scope(&self, handle: &str) -> Option<String> {
+        self.page_host(handle)
+    }
+    /// The process that shows the window's content.
+    fn window_pid(&self, _handle: &str) -> Result<u32, String> {
+        Err("this target cannot name its window's process".into())
     }
     /// Stable locator of an element (for skills), computed on demand.
     fn locator(&self, _handle: &str, _key: &str) -> Option<String> {

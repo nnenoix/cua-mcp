@@ -530,11 +530,10 @@ impl Server {
     }
 
     fn post(&self, req: &Request, w: &mut TcpStream) -> std::io::Result<bool> {
-        let text = String::from_utf8_lossy(&req.body);
-        let msg = match protocol::parse(&text) {
+        let msg = match protocol::parse(&req.body) {
             Ok(m) => m,
-            Err(e) => {
-                let b = protocol::err(&Value::Null, &e).to_string();
+            Err((id, e)) => {
+                let b = protocol::err(&id, &e).to_string();
                 respond(w, "400 Bad Request", "application/json", &[], b.as_bytes())?;
                 return Ok(true);
             }

@@ -149,6 +149,9 @@ impl Driver for Fake {
     fn forget(&self, h: &str) {
         self.forgotten.lock().unwrap().push(h.to_string());
     }
+    fn window_pid(&self, _h: &str) -> Result<u32, String> {
+        if *self.gone.lock().unwrap() { Err("window is gone".into()) } else { Ok(std::process::id()) }
+    }
     fn take_note(&self, _h: &str) -> Option<String> {
         self.note.lock().unwrap().take()
     }
@@ -685,6 +688,8 @@ impl Driver for MirrorFake {
             vw: 1280,
             vh: 800,
             dpr: 1.0,
+            sx: 0.0,
+            sy: 0.0,
             local: vec![("jwt".into(), "secret".into())],
             session: vec![],
             cookies: vec![SessionCookie {
@@ -1625,6 +1630,10 @@ fn user_tab_pool_reuses_read_tabs_trims_on_session_close_and_reaps_idle_without_
     }
     assert_eq!(drv.opened.load(Ordering::SeqCst), 1, "must reuse 1 tab across sequential read=true calls");
     assert_eq!(drv.navigated.load(Ordering::SeqCst), 4);
+    // Chrome refuses to load a data: URL in an existing tab, so a free one is left alone.
+    let out = e.call(&s1, "target", &json!({"action": "open_url", "browser": "user", "url": "Data:text/html,x", "read": true}));
+    assert!(!out.is_error, "{}", out.first_text());
+    assert_eq!((drv.opened.load(Ordering::SeqCst), drv.navigated.load(Ordering::SeqCst)), (2, 4));
     assert!(drv.tabs.lock().unwrap().contains_key("user-own-tab"));
 
     // 2. Parallel batch of 5 `read=true` URLs trims idle pool down to `user_tab_pool` (2) right after batch.
@@ -4247,6 +4256,279 @@ fn eval_and_background_mirror_need_separate_session_grants() {
     assert!(e.session_user_profile.lock().unwrap().is_empty());
 }
 
+/// A live page whose permission scope the test moves.
+struct ScopeFake {
+    scope: Mutex<String>,
+    inner: Arc<Fake>,
+    evals: Mutex<Vec<String>>,
+}
+
+impl ScopeFake {
+    fn new(scope: &str) -> Arc<ScopeFake> {
+        let inner = Arc::new(Fake::of(Kind::User, &[("u-h", "app")], "Page"));
+        *inner.els.lock().unwrap() = vec![FakeEl { key: "pw", role: Role::Input, name: "Password".into(), value: Some(String::new()), checked: false }];
+        Arc::new(ScopeFake { scope: Mutex::new(scope.into()), inner, evals: Mutex::default() })
+    }
+
+    fn go(&self, scope: &str) {
+        *self.scope.lock().unwrap() = scope.into();
+    }
+}
+
+impl Driver for ScopeFake {
+    fn list(&self, f: Option<&str>) -> Result<Vec<TargetInfo>, String> { self.inner.list(f) }
+    fn close(&self, h: &str) -> Result<(), String> { self.inner.close(h) }
+    fn snapshot(&self, h: &str, all: bool) -> Result<RawSnapshot, String> { self.inner.snapshot(h, all) }
+    fn text(&self, h: &str) -> Result<String, String> { self.inner.text(h) }
+    fn perform(&self, h: &str, a: &DAction) -> Result<(), String> { self.inner.perform(h, a) }
+    fn wait(&self, h: &str, c: &DCond, t: Duration) -> Result<bool, String> { self.inner.wait(h, c, t) }
+    fn settle(&self, h: &str, t: Duration) { self.inner.settle(h, t) }
+    fn fingerprint(&self, h: &str) -> Result<String, String> { self.inner.fingerprint(h) }
+    fn page_host(&self, h: &str) -> Option<String> { self.page_scope(h).filter(|s| !crate::net::is_app_scope(s)) }
+    fn page_scope(&self, _: &str) -> Option<String> { Some(self.scope.lock().unwrap().clone()) }
+    fn input_kind(&self, _: &str, k: Option<&str>) -> InputKind {
+        if k == Some("pw") { InputKind::Password } else { InputKind::Normal }
+    }
+    fn eval_page(&self, _: &str, code: &str, scope: Option<&str>, _: Duration) -> Result<String, String> {
+        self.evals.lock().unwrap().push(format!("{code} @ {}", scope.unwrap_or("-")));
+        Ok("done".into())
+    }
+}
+
+/// A user who accepts everything; the page may move to another scope while they read the question.
+struct ScopeConfirm {
+    drv: Arc<ScopeFake>,
+    moves_to: Mutex<Option<&'static str>>,
+    prompts: Mutex<Vec<String>>,
+    sess: Mutex<std::sync::Weak<Session>>,
+}
+
+impl crate::session::Outbox for ScopeConfirm {
+    fn send(&self, msg: Value) {
+        if msg["method"] == "elicitation/create" {
+            self.prompts.lock().unwrap().push(msg["params"]["message"].as_str().unwrap().to_string());
+            if let Some(scope) = self.moves_to.lock().unwrap().take() {
+                self.drv.go(scope);
+            }
+            let sess = self.sess.lock().unwrap().upgrade().unwrap();
+            let reply = json!({"jsonrpc":"2.0","id":msg["id"],"result":{"action":"accept","content":{"confirm":true}}});
+            std::thread::spawn(move || sess.handle_text(&reply.to_string()));
+        }
+    }
+}
+
+fn confirming(e: &Arc<Engine>, drv: &Arc<ScopeFake>) -> (Arc<Session>, Arc<ScopeConfirm>) {
+    let out = Arc::new(ScopeConfirm { drv: drv.clone(), moves_to: Mutex::default(), prompts: Mutex::default(), sess: Mutex::default() });
+    let sess = Session::new(e.clone(), out.clone());
+    *out.sess.lock().unwrap() = Arc::downgrade(&sess);
+    sess.handle_text(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"capabilities":{"elicitation":{}}}}"#);
+    (sess, out)
+}
+
+#[test]
+fn eval_on_an_app_page_asks_per_scope_and_app() {
+    let drv = ScopeFake::new("vscode-file:vscode-app");
+    let e = Engine::new(Config::default(), Drivers { web: None, desktop: None, isolate: None, user: None });
+    let (sess, out) = confirming(&e, &drv);
+    let page = |port: u16, title: &str| {
+        e.register(TargetInfo { kind: Kind::AppCdp, handle: format!("{port}:PAGE"), title: title.into(), app: "vscode-file://vscode-app/workbench.html".into() })
+    };
+    let ask = |id: &str, elicit: Option<&Session>| {
+        let info = e.reg.lock().unwrap().entries[id].clone();
+        let lock = Mutex::new(());
+        let mut guard = Some(lock.lock().unwrap());
+        let scope = e.authorize_eval(sess.id, elicit, id, &info, &*drv, &lock, &mut guard);
+        assert!(guard.is_some(), "the target is locked again after the question");
+        scope
+    };
+    let (editor, notes) = (page(9222, "main.ts - \"Proj\""), page(9333, "Notes"));
+
+    let blocked = ask(&editor, None).unwrap_err();
+    assert!(blocked.contains("cua-mcp eval allow vscode-file:vscode-app"), "{blocked}");
+    for _ in 0..2 {
+        assert_eq!(ask(&editor, Some(&sess)), Ok("vscode-file:vscode-app".into()));
+    }
+    assert_eq!(ask(&notes, Some(&sess)), Ok("vscode-file:vscode-app".into()));
+    let prompts = std::mem::take(&mut *out.prompts.lock().unwrap());
+    assert_eq!(prompts.len(), 2, "one answer per app, not per call: {prompts:?}");
+    for part in ["vscode-file:vscode-app", "\"main.ts - 'Proj'\"", "127.0.0.1:9222"] {
+        assert!(prompts[0].contains(part), "{part}: {}", prompts[0]);
+    }
+    assert!(prompts[1].contains("\"Notes\"") && prompts[1].contains("127.0.0.1:9333"), "{}", prompts[1]);
+
+    drv.go("app:notes");
+    *out.moves_to.lock().unwrap() = Some("file:local");
+    let moved = ask(&editor, Some(&sess)).unwrap_err();
+    assert!(moved.contains("page host changed") && moved.contains("app:notes") && moved.contains("file:local"), "{moved}");
+
+    drv.go("example.org");
+    assert_eq!(ask(&editor, Some(&sess)), Ok("example.org".into()));
+    assert!(out.prompts.lock().unwrap().last().unwrap().ends_with("permissions on example.org?"));
+    drv.go("");
+    assert!(ask(&editor, Some(&sess)).unwrap_err().contains("names no site or app"));
+}
+
+#[test]
+fn a_password_permission_given_to_one_app_does_not_reach_another_with_the_same_scope() {
+    let drv = ScopeFake::new("file:local");
+    let e = Engine::new(Config::default(), Drivers { web: None, desktop: None, isolate: None, user: None });
+    let (sess, out) = confirming(&e, &drv);
+    let grant = |handle: &str| {
+        let place = super::auth::grant_place(Kind::AppCdp, "file:local", handle);
+        e.require_auth_grant(Some(&sess), &place, super::auth::AuthScope::Password, None).unwrap();
+        assert!(e.password_already_allowed(Some(&sess), &place));
+    };
+    grant("9222:a");
+    grant("9222:b");
+    assert_eq!(out.prompts.lock().unwrap().len(), 1, "one answer for the pages of one app");
+    assert!(!e.password_already_allowed(Some(&sess), &super::auth::grant_place(Kind::AppCdp, "file:local", "9333:a")));
+    grant("9333:a");
+    assert_eq!(out.prompts.lock().unwrap().len(), 2);
+    assert_eq!(super::auth::grant_place(Kind::AppCdp, "example.org", "9222:a"), "example.org");
+    // Another app that takes over the port asks again.
+    #[cfg(windows)]
+    {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let place = super::auth::grant_place(Kind::AppCdp, "file:local", &format!("{port}:a"));
+        assert_eq!(place, format!("file:local {port}/{}", std::process::id()));
+        // Only an app's handle starts with a port.
+        for (kind, handle) in [(Kind::User, format!("b{port}:7")), (Kind::User, format!("{port}:7")), (Kind::Tab, format!("{port}:7"))] {
+            let place = super::auth::grant_place(kind, "file:local", &handle);
+            assert!(!place.contains(&std::process::id().to_string()), "{place}");
+        }
+    }
+}
+
+#[test]
+fn a_password_permission_in_the_users_browser_is_bound_to_its_profile() {
+    let place = |handle: &str| super::auth::grant_place(Kind::User, "file:local", handle);
+    assert_eq!(place("b2:7"), "file:local profile p2");
+    assert_eq!(place("b2:8"), place("b2:7"));
+    assert_ne!(place("b3:7"), place("b2:7"));
+    assert_eq!(super::auth::grant_place(Kind::User, "example.org", "b2:7"), "example.org");
+    let listed = Engine::new(Config { auth_allowlist: vec!["file:local".into()], ..Default::default() }, Drivers { web: None, desktop: None, isolate: None, user: None });
+    assert!(listed.password_already_allowed(None, &place("b2:7")), "the allowlist entry names the scope alone");
+}
+
+#[test]
+fn an_app_scope_is_allowed_only_by_its_own_entry_or_the_wildcard() {
+    let engine = |list: &[&str]| {
+        let list: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+        Engine::new(Config { eval_allowlist: list.clone(), auth_allowlist: list, ..Default::default() }, Drivers { web: None, desktop: None, isolate: None, user: None })
+    };
+    let check = |e: &Engine, scope: &str, want: bool| {
+        assert_eq!(e.eval_allowed(scope), want, "eval on {scope}");
+        assert_eq!(e.password_already_allowed(None, scope), want, "password on {scope}");
+    };
+    let others = ["app:example.com", "app:sub.example.com", "app:localhost", "app:x.localhost", "app:my.obsidian.md", "app:", "file:local", "data:"];
+    let listed = engine(&["example.com", "localhost", "app:obsidian.md"]);
+    for scope in ["app:obsidian.md", "APP:Obsidian.MD", "example.com", "sub.example.com"] {
+        check(&listed, scope, true);
+    }
+    for scope in others.into_iter().chain(["obsidian.md", "evilexample.com"]) {
+        check(&listed, scope, false);
+    }
+    let any = engine(&["*"]);
+    others.iter().for_each(|scope| check(&any, scope, true));
+}
+
+#[test]
+fn eval_on_a_non_http_page_of_the_users_chrome_needs_the_allowlist_and_never_asks() {
+    let scope = "chrome-extension:abcdef";
+    for listed in [false, true] {
+        let drv = ScopeFake::new(scope);
+        let user = drv.clone();
+        let cfg = Config { eval_allowlist: if listed { vec![scope.into()] } else { Vec::new() }, ..Default::default() };
+        let e = Engine::new(cfg, Drivers { web: None, desktop: None, isolate: None, user: Some(Box::new(move || Ok(user.clone() as Arc<dyn Driver>))) });
+        let (sess, out) = confirming(&e, &drv);
+        let id = e.register(TargetInfo { kind: Kind::User, handle: "u-h".into(), title: "Options".into(), app: "chrome-extension://abcdef/options.html".into() });
+        let r = e.call(&sess, "act", &json!({"target_id": id, "steps": [{"op": "eval", "text": "document.title"}]}));
+        assert_eq!(r.is_error, !listed, "{}", r.first_text());
+        assert!(listed || r.first_text().contains("cua-mcp eval allow chrome-extension:abcdef"), "{}", r.first_text());
+        let ran: &[&str] = if listed { &["document.title @ chrome-extension:abcdef"] } else { &[] };
+        assert_eq!(*drv.evals.lock().unwrap(), ran);
+        assert!(out.prompts.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn password_entry_on_an_app_page_is_bound_to_its_scope() {
+    let dir = std::env::temp_dir().join(format!("cua-scope-pw-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let drv = ScopeFake::new("vscode-file:vscode-app");
+    let user = drv.clone();
+    let e = Engine::with_data_dir(
+        Config::default(),
+        Drivers { web: None, desktop: None, isolate: None, user: Some(Box::new(move || Ok(user.clone() as Arc<dyn Driver>))) },
+        dir.clone(),
+        true,
+    );
+    let (sess, out) = confirming(&e, &drv);
+    let silent = Session::new(e.clone(), Arc::new(NoOut));
+    let id = e.register(TargetInfo { kind: Kind::User, handle: "u-h".into(), title: "Sign in".into(), app: "vscode-file://vscode-app/login.html".into() });
+    let enter = |s: &Session| {
+        e.leases.lock().unwrap().clear();
+        e.call(s, "act", &json!({"target_id": id, "steps": [{"op": "type", "name": "Password", "text": "s3cr3t"}]}))
+    };
+
+    let blocked = enter(&silent);
+    assert!(blocked.is_error && blocked.first_text().contains("cua-mcp auth allow vscode-file:vscode-app"), "{}", blocked.first_text());
+    for _ in 0..2 {
+        let typed = enter(&sess);
+        assert!(!typed.is_error, "{}", typed.first_text());
+    }
+    assert_eq!(out.prompts.lock().unwrap().len(), 1, "the grant holds for the scope");
+
+    let before = drv.inner.actions.lock().unwrap().len();
+    drv.go("app:other");
+    *out.moves_to.lock().unwrap() = Some("example.org");
+    let moved = enter(&sess);
+    assert!(moved.is_error && moved.first_text().contains("page host changed"), "{}", moved.first_text());
+    assert_eq!(out.prompts.lock().unwrap().len(), 2, "another scope asks again");
+    assert_eq!(drv.inner.actions.lock().unwrap().len(), before, "nothing is typed into the page that came instead");
+
+    drv.go("vscode-file:vscode-app");
+    crate::config::update_auth_allowlist(&dir, "vscode-file:vscode-app", true).unwrap();
+    let allowed = enter(&silent);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!allowed.is_error, "{}", allowed.first_text());
+}
+
+#[test]
+fn attach_cdp_by_target_id_takes_app_windows_only() {
+    let agent = Fake::isolated(Isolate::Child, "Child");
+    let driver = agent.clone();
+    let start: IsolateFactory = Box::new(move |_| Ok(driver.clone() as Arc<dyn Driver>));
+    let e = Engine::new(Config::default(), Drivers { web: None, desktop: Some(Fake::new()), isolate: Some(Isolation { start, child_enabled: || true }), user: None });
+    let s = Session::new(e.clone(), Arc::new(NoOut));
+    let refused = |args: Value| {
+        let r = e.call(&s, "target", &args);
+        assert!(r.is_error, "{args}: {}", r.first_text());
+        r.first_text().to_string()
+    };
+    for kind in [Kind::Tab, Kind::User, Kind::AppCdp] {
+        let id = e.register(TargetInfo { kind, handle: "1:P".into(), title: "Page".into(), app: "https://app.test".into() });
+        let why = refused(json!({"action": "attach_cdp", "target_id": id}));
+        assert!(why.contains(&format!("'{id}' is a browser page")), "{why}");
+        let why = refused(json!({"action": "attach_cdp", "target_id": id, "url": "example.com:9222"}));
+        assert!(!why.contains("browser page"), "url wins over target_id: {why}");
+    }
+    let why = refused(json!({"action": "attach_cdp", "target_id": "w99"}));
+    assert!(why.contains("unknown target 'w99'"), "{why}");
+
+    let window = e.register(TargetInfo { kind: Kind::Window, handle: "h1".into(), title: "Login".into(), app: "fake.exe".into() });
+    let isolated = target(&e, &s, json!({"action": "isolate", "app": "fake.exe", "isolate": "child"}));
+    let isolated = isolated.split(' ').next().unwrap();
+    for id in [window.as_str(), isolated] {
+        let why = refused(json!({"action": "attach_cdp", "target_id": id}));
+        assert!(why.contains(&format!("attach_cdp {id} (fake.exe)")) && why.contains("no loopback CDP port"), "{why}");
+    }
+    *agent.gone.lock().unwrap() = true;
+    let why = refused(json!({"action": "attach_cdp", "target_id": isolated}));
+    assert!(isolated.starts_with('s') && why.contains(&format!("attach_cdp {isolated}: window is gone")), "the session's own driver is asked: {why}");
+}
+
 #[test]
 fn local_navigation_checks_decoded_paths_before_directory_grants() {
     let dir = std::env::temp_dir().join(format!("cua-file-nav-{}", std::process::id()));
@@ -4397,7 +4679,10 @@ fn net_block_mock_and_cookies_enforce_leases_status_bounds_and_user_cookie_gate(
     let user = Arc::new(NetFake { kind: Kind::User, host: "bank.example".into(), calls: Mutex::new(Vec::new()) });
     let t_clone = tab.clone();
     let u_clone = user.clone();
-    let e = Engine::new_live(
+    let dir = std::env::temp_dir().join(format!("cua-net-gate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let e = Engine::with_data_dir(
         Config::default(),
         Drivers {
             web: Some(Box::new(move || Ok(t_clone.clone() as Arc<dyn Driver>))),
@@ -4405,6 +4690,8 @@ fn net_block_mock_and_cookies_enforce_leases_status_bounds_and_user_cookie_gate(
             isolate: None,
             user: Some(Box::new(move || Ok(u_clone.clone() as Arc<dyn Driver>))),
         },
+        dir.clone(),
+        true,
     );
     let _ = e.driver(Kind::Tab).unwrap();
     let _ = e.driver(Kind::User).unwrap();
@@ -4417,6 +4704,9 @@ fn net_block_mock_and_cookies_enforce_leases_status_bounds_and_user_cookie_gate(
     assert!(!e.call(&s1, "net", &json!({"target_id": tid, "action": "block", "filter": "image,font"})).is_error);
     let leased = e.call(&s2, "net", &json!({"target_id": tid, "action": "block", "filter": "clear"}));
     assert!(leased.is_error && leased.first_text().contains("leased by another client"), "{}", leased.first_text());
+    for action in ["block", "mock"] {
+        assert!(!e.call(&s2, "net", &json!({"target_id": tid, "action": action, "filter": "list"})).is_error, "looking needs no lease");
+    }
     let bad_status = e.call(&s1, "net", &json!({"target_id": tid, "action": "mock", "url": "*/api*", "n": 999}));
     assert!(bad_status.is_error && bad_status.first_text().contains("100..599"), "{}", bad_status.first_text());
     assert!(!e.call(&s1, "net", &json!({"target_id": tid, "action": "mock", "url": "*/api*", "n": 200, "body": "{}"})).is_error);
@@ -4427,4 +4717,5 @@ fn net_block_mock_and_cookies_enforce_leases_status_bounds_and_user_cookie_gate(
     let blocked = e.call(&s1, "net", &json!({"target_id": uid, "action": "cookies"}));
     assert!(blocked.is_error && blocked.first_text().contains("cookies blocked"), "{}", blocked.first_text());
     assert!(user.calls.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
 }

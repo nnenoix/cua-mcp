@@ -226,12 +226,13 @@
   // Closed shadow roots discovered via CDP DOM.getDocument(pierce: true) + DOM.resolveNode.
   const closedByHost = new WeakMap();
   const extraRoots = [];
+  // The element that takes the keys, inside shadow roots and frames of the same origin too.
   const deepActive = (start) => {
     let a = start !== undefined ? start : document.activeElement;
     while (a) {
-      const sr = a.shadowRoot || closedByHost.get(a);
-      if (!sr || !sr.activeElement || sr.activeElement === a) break;
-      a = sr.activeElement;
+      const inner = a.shadowRoot || closedByHost.get(a) || a.contentDocument;
+      if (!inner || !inner.activeElement || inner.activeElement === a) break;
+      a = inner.activeElement;
     }
     return a;
   };
@@ -621,7 +622,8 @@
       } catch (e) {}
     }
     const a = deepActive();
-    return a === el || el.contains(a) ? 'ok' : 'not focusable';
+    // A focused frame or shadow host answers for what is focused inside it.
+    return a === el || el.contains(a) || el === el.ownerDocument.activeElement ? 'ok' : 'not focusable';
   };
 
   // Fallback for inputs that ignore inserted text (date, time, color...).
@@ -752,7 +754,7 @@
       if (nt !== 1 && nt !== 11) return;
       if (nt === 1) {
         if (node.hasAttribute && node.hasAttribute('data-cua-overlay')) return;
-        const tag = node.tagName;
+        const tag = node.tagName.toUpperCase(); // SVG keeps tag names in lower case
         if (SKIP_TEXT_TAGS.has(tag)) return;
         const cs = win.getComputedStyle(node);
         if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse' || parseFloat(cs.opacity || '1') === 0) return;
@@ -829,21 +831,140 @@
     return clipText(visibleTextOf(root || doc.body || document.body), 60000);
   };
 
-  const bodyText = () => {
-    const parts = [];
-    if (document.body && document.body.innerText) parts.push(document.body.innerText);
-    for (const { root } of roots()) {
-      if (root === document) continue;
-      const t = root.body ? (root.body.innerText || '') : clean(root.textContent);
-      if (t) parts.push(t);
+  const isHidden = (el) => ['hidden', 'collapse'].includes(getComputedStyle(el).visibility);
+  const frameOf = (doc) => (doc && doc.defaultView && doc.defaultView.frameElement) || null;
+
+  // Whether something inside `el` can be on screen. display:none, opacity:0 and a hidden frame rule that out for
+  // all descendants, across shadow hosts and frames; plain visibility does not, as a child may turn it back on.
+  // `seen` keeps the answers of one scan. A display:contents element has no box: its opacity does nothing.
+  // An open dialog or popover is drawn above the page, whatever the opacity of its ancestors.
+  const TOP_LAYER = ':is(:modal, :popover-open, :fullscreen)';
+  const isPainted = (el, seen = new Map()) => {
+    const path = [];
+    let ok = true, asked = false;
+    for (let cur = el; cur;) {
+      if (seen.has(cur)) { ok = seen.get(cur); break; }
+      path.push(cur);
+      const cs = getComputedStyle(cur), boxed = cs.display !== 'contents';
+      ok = cs.display !== 'none' && !(boxed && parseFloat(cs.opacity) === 0);
+      if (ok && boxed && !asked && cur.checkVisibility) { asked = true; ok = cur.checkVisibility(); }
+      if (!ok) break;
+      let next = cur.matches && cur.matches(TOP_LAYER) ? null
+        : cur.assignedSlot || cur.parentElement || (cur.getRootNode && cur.getRootNode().host);
+      if (!next) {
+        next = frameOf(cur.ownerDocument);
+        asked = false;
+        if (next && isHidden(next)) { ok = false; break; }
+      }
+      cur = next;
     }
-    return parts.join('\n');
+    for (const n of path) seen.set(n, ok);
+    return ok;
+  };
+  const isRendered = (el, seen) => !isHidden(el) && isPainted(el, seen);
+  const rootShown = (root, seen) => {
+    if (root.host) return isPainted(root.host, seen);
+    const frame = frameOf(root);
+    return (!frame || isRendered(frame, seen)) && (!root.body || isPainted(root.body, seen));
+  };
+
+  // An SVG has no innerText; its <text> elements are the words on screen.
+  const svgText = (svg) => Array.from(svg.querySelectorAll('text')).filter((t) => isRendered(t)).map((t) => t.textContent).join(' ');
+
+  // innerText of a node without a box falls back to textContent (styles, scripts): such children are skipped,
+  // and a display:contents one is read child by child. innerText itself leaves out what visibility hides.
+  const flowText = (root) => {
+    const own = getComputedStyle(root.host || root).visibility;
+    let out = '';
+    for (const n of root.childNodes || []) {
+      if (n.nodeType === 3) {
+        if (own !== 'hidden' && own !== 'collapse') out += n.nodeValue.replace(/\s+/g, ' ');
+        continue;
+      }
+      if (n.nodeType !== 1 || n.hasAttribute('data-cua-overlay')) continue;
+      const svg = n.tagName.toLowerCase() === 'svg';
+      if (!svg && (typeof n.innerText !== 'string' || SKIP_TEXT_TAGS.has(n.tagName.toUpperCase()))) continue;
+      const { display, opacity } = getComputedStyle(n);
+      // The fallback content of a slot that got nodes has no style at all.
+      if (!display || display === 'none' || (n.assignedNodes && n.assignedNodes().length > 0)) continue;
+      // The children of a shadow host show only where its slots put them, which innerText knows.
+      const hosts = n.shadowRoot || closedByHost.has(n);
+      if (display === 'contents' && !hosts) { out += flowText(n); continue; }
+      if (display !== 'contents' && parseFloat(opacity) === 0) continue;
+      const text = svg ? svgText(n) : n.innerText;
+      out += n.tagName === 'BR' ? '\n' : display.startsWith('inline') ? text : '\n' + text + '\n';
+    }
+    return out;
+  };
+  const shadowText = (root) => flowText(root).replace(/\n\s*/g, '\n').trim();
+
+  // As [text, the document or shadow root it is from].
+  const textParts = function* (seen = new Map()) {
+    if (document.body && document.body.innerText && rootShown(document, seen)) yield [document.body.innerText, document];
+    for (const { root } of roots()) {
+      if (root === document || !rootShown(root, seen)) continue;
+      const t = root.body ? root.body.innerText : shadowText(root);
+      if (t) yield [t, root];
+    }
+  };
+  const bodyText = () => Array.from(textParts(), ([t]) => t).join('\n');
+
+  // innerText keeps what opacity:0 hides, so a match in it is looked for again in the text nodes on screen.
+  // Spaces do not count: innerText takes them from the layout. Upper case is what text-transform may have made.
+  const bare = (s) => s.replace(/\s+/g, '').toUpperCase();
+  const onScreen = (root, want, seen) => {
+    const w = bare(want);
+    const walker = document.createTreeWalker(root.body || root, NodeFilter.SHOW_TEXT);
+    let tail = ''; // The end of the text so far, as much of it as may begin a match.
+    for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+      const own = bare(n.nodeValue);
+      if (!own) continue;
+      const s = tail + own, hit = s.includes(w);
+      let k = hit ? 0 : Math.min(w.length - 1, s.length);
+      while (k > 0 && !s.endsWith(w.slice(0, k))) k--;
+      if (!hit && !tail && !k) continue;
+      const el = n.assignedSlot || n.parentElement || root.host;
+      // The options of a closed drop-down have no box of their own.
+      if (!isRendered((el.tagName === 'OPTION' && el.closest('select')) || el, seen)) continue;
+      if (hit) return true;
+      tail = w.slice(0, k);
+    }
+    return false;
+  };
+
+  const NO_TEXT_VALUE = new Set(['password', 'hidden', 'checkbox', 'radio', 'file', 'image', 'color', 'range']);
+  const controlStrings = (el) => {
+    const out = [el.getAttribute('aria-label'), el.getAttribute('placeholder'), el.getAttribute('title')];
+    if (el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !NO_TEXT_VALUE.has((el.type || '').toLowerCase()))) out.push(el.value);
+    if (el.tagName === 'SELECT') for (const o of el.selectedOptions || []) out.push(o.textContent);
+    return out;
+  };
+
+  // Everything a person can read, cheapest first, as [string, its root, its control]; a match ends the scan early.
+  const searchableText = function* (seen) {
+    yield* textParts(seen);
+    for (const { root } of roots()) {
+      if (!rootShown(root, seen)) continue;
+      for (const el of root.querySelectorAll(SEL)) for (const s of controlStrings(el)) yield [s, root, el];
+    }
+  };
+
+  const hasText = (want) => {
+    const low = want.toLowerCase(), words = clean(want);
+    const loose = words && /\s/.test(want) && new RegExp(words.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/ /g, '\\s+'), 'i');
+    const seen = new Map();
+    for (const [s, root, el] of searchableText(seen)) {
+      if (!s || !(s.toLowerCase().includes(low) || (loose && loose.test(s)))) continue;
+      if (el ? visibleBox(el) && isRendered(el, seen) && !isOverlayNode(el) : onScreen(root, want, seen)) return true;
+    }
+    return false;
   };
 
   const check = (c) => {
     switch (c.k) {
-      case 'text': return bodyText().toLowerCase().includes(c.v.toLowerCase()) || document.title.toLowerCase().includes(c.v.toLowerCase());
-      case 'notext': return !bodyText().toLowerCase().includes(c.v.toLowerCase());
+      // The title only confirms a text: it often keeps the words that have left the page. Nobody sees a frame's title.
+      case 'text': return (window.top === window && document.title.toLowerCase().includes(c.v.toLowerCase())) || hasText(c.v);
+      case 'notext': return !hasText(c.v);
       case 'url': return location.href.includes(c.v);
       case 'title': return document.title.toLowerCase().includes(c.v.toLowerCase());
       case 'exists': { const el = find(c.key); return !!(el && visibleBox(el)); }
@@ -1234,6 +1355,8 @@
       ua: navigator.userAgent,
       vw: Math.round(innerWidth),
       vh: Math.round(innerHeight),
+      sx: window.scrollX,
+      sy: window.scrollY,
       dpr: devicePixelRatio || 1,
       local: dump(localStorage),
       session: dump(sessionStorage),

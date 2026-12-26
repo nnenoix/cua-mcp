@@ -246,6 +246,17 @@ impl Engine {
 
     // ---------- target ----------
 
+    /// Attach the CDP endpoint of the app whose window `id` is.
+    fn attach_window_cdp(&self, id: &str) -> Result<Vec<TargetInfo>, String> {
+        let kind = lock_or_recover(&self.reg).entries.get(id).map(|i| i.kind);
+        if let Some(kind) = kind.filter(|k| !matches!(k, Kind::Window | Kind::Session(_))) {
+            return Err(format!("attach_cdp takes the target_id of an app window (w*, s*); '{id}' is a browser page ({})", kind.label()));
+        }
+        let (info, d) = self.resolve(id)?;
+        let pid = d.window_pid(&info.handle).map_err(|e| format!("attach_cdp {id}: {e}"))?;
+        self.app_cdp.attach_process(pid).map_err(|e| format!("attach_cdp {id} ({}): {e}", model::clip(&info.app, 60)))
+    }
+
     pub(super) fn tool_target(&self, sess: &Session, args: &Value) -> Result<ToolOutput, String> {
         let action = arg_str(args, "action").ok_or("target needs action")?;
         match action {
@@ -266,23 +277,23 @@ impl Engine {
                     let selected = query.and_then(crate::web::bridge::select_link);
                     let mut out = String::new();
                     if let Some(link) = &selected {
-                        lock_or_recover(&self.session_user_profile).insert(sess.id, link.link_id);
+                        lock_or_recover(&self.session_user_profile).insert(sess.id, link.link_id());
                     }
                     if let Some(g) = arg_str(args, "group") {
                         self.set_session_group(sess.id, g, true);
                     }
                     let active = lock_or_recover(&self.session_user_profile).get(&sess.id).copied();
                     for link in crate::web::bridge::links() {
-                        let mark = if active == Some(link.link_id) { " (selected)" } else { "" };
+                        let mark = if active == Some(link.link_id()) { " (selected)" } else { "" };
                         if let Some((dir, name)) = link.profile() {
-                            let _ = writeln!(out, "p{} {dir} {}{mark}", link.link_id, model::clip(name, 80));
+                            let _ = writeln!(out, "p{} {dir} {}{mark}", link.link_id(), model::clip(name, 80));
                         } else {
-                            let _ = writeln!(out, "p{}{mark}", link.link_id);
+                            let _ = writeln!(out, "p{}{mark}", link.link_id());
                         }
                     }
                     let tabs = user.list(if selected.is_some() { None } else { query })?;
                     for tab in tabs {
-                        if selected.as_ref().is_some_and(|l| crate::web::bridge_profile(&tab.handle) != Some(l.link_id)) { continue; }
+                        if selected.as_ref().is_some_and(|l| crate::web::bridge_profile(&tab.handle) != Some(l.link_id())) { continue; }
                         let id = self.register(tab.clone());
                         let _ = writeln!(out, "{id} user {} {}", model::clip(&tab.title, 70), model::clip(&tab.app, 80));
                     }
@@ -294,7 +305,11 @@ impl Engine {
                 self.target_list(arg_str(args, "filter"))
             }
             "attach_cdp" => {
-                let items = self.app_cdp.attach(arg_str(args, "url"))?;
+                let given = |k| arg_str(args, k).map(str::trim).filter(|s| !s.is_empty());
+                let items = match (given("url"), given("target_id")) {
+                    (None, Some(id)) => self.attach_window_cdp(id)?,
+                    (url, _) => self.app_cdp.attach(url)?,
+                };
                 let mut out = String::new();
                 let mut reg = self.reg.lock().unwrap();
                 for info in items {
@@ -332,10 +347,10 @@ impl Engine {
                         let link = crate::web::bridge::select_link(query)
                             .filter(|_| self.cfg.user_chrome_dir.is_none())
                             .ok_or("no unique connected user profile matches filter; select pN with target user")?;
-                        Some(link.link_id)
+                        Some(link.link_id())
                     } else {
                         lock_or_recover(&self.session_user_profile).get(&sess.id).copied()
-                            .or_else(|| self.cfg.user_chrome_dir.is_none().then(crate::web::bridge::current).flatten().map(|l| l.link_id))
+                            .or_else(|| self.cfg.user_chrome_dir.is_none().then(crate::web::bridge::default_id).flatten())
                     }
                 } else { None };
                 if urls.len() == 1 {
@@ -767,7 +782,9 @@ impl Engine {
         let net_permit = self.net_guard.acquire(url, kind == Kind::User, true)?;
         if kind == Kind::User {
             self.reap_idle_user_tabs();
-            while let Some((id, info)) = self.claim_reusable_user_tab(session, url, profile) {
+            // Chrome loads a data: URL for an extension only together with a new tab.
+            let may_reuse = !url.trim_start().get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:"));
+            while may_reuse && let Some((id, info)) = self.claim_reusable_user_tab(session, url, profile) {
                 let lock = self.op_lock(&id);
                 let g = lock_or_recover(&lock);
                 if !d.alive(&info.handle) {
@@ -841,6 +858,8 @@ impl Engine {
                 .unwrap()
                 .entries
                 .iter()
+                // A profile that comes back while the lists are read would look as if it had no tabs.
+                .filter(|(_, i)| !crate::web::bridge_profile(&i.handle).is_some_and(crate::web::bridge::reconnecting))
                 .map(|(id, i)| (id.clone(), i.kind, i.handle.clone()))
                 .collect()
         } else {
@@ -914,6 +933,7 @@ impl Engine {
                     .into_iter()
                     .filter(|(id, kind, handle)| {
                         listed_kinds.contains(kind)
+                            && !crate::web::bridge_profile(handle).is_some_and(crate::web::bridge::reconnecting)
                             && !live.contains(&(*kind, handle.clone()))
                             && reg.entries.get(id).is_some_and(|cur| cur.kind == *kind && cur.handle == *handle)
                     })

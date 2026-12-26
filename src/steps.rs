@@ -136,6 +136,28 @@ impl Expect {
     }
 }
 
+/// The condition in a `wait_for` text: a predicate of the `expect` grammar, else the literal page text.
+/// A space after the colon ("value: 5") marks page text.
+fn wait_text_cond(text: &str) -> Result<Expect, String> {
+    let s = text.trim();
+    let literal = || Expect::Text(text.to_string());
+    if matches!(s, "changed" | "pixel_changed") {
+        return Expect::parse(s);
+    }
+    let Some((kind, arg)) = s.split_once(':').filter(|(_, a)| !a.is_empty() && !a.starts_with(char::is_whitespace)) else {
+        return Ok(literal());
+    };
+    Ok(match kind {
+        "exists" | "gone" if arg.starts_with("css=") => {
+            return Err(format!("wait_for '{s}': {kind}: takes an element id from observe or a visible label, not CSS"));
+        }
+        "exists" => Expect::parse(s).unwrap_or_else(|_| Expect::Text(arg.to_string())),
+        "gone" => Expect::parse(s).unwrap_or_else(|_| Expect::NoText(arg.to_string())),
+        "text" | "notext" | "url" | "title" | "value" | "pixel" => Expect::parse(s).unwrap_or_else(|_| literal()),
+        _ => literal(),
+    })
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Mods {
     pub ctrl: bool,
@@ -1044,7 +1066,7 @@ pub fn parse_step(v: &Value) -> Result<Step, String> {
             } else if let Some(id) = get_id(v)? {
                 Expect::Exists(id)
             } else if let Some(t) = text.as_ref().filter(|s| !s.trim().is_empty()) {
-                Expect::Text(t.clone())
+                wait_text_cond(t)?
             } else if let Some(n) = get_str(v, "name").filter(|s| !s.trim().is_empty()) {
                 Expect::Text(n)
             } else if let Some(ms) = timeout_ms {
@@ -1356,6 +1378,67 @@ mod tests {
         assert_eq!(s.action, Action::WaitFor { cond: Expect::Exists(4) });
         let s = parse_step(&json!({"op":"wait_for","name":"Get cookies"})).unwrap();
         assert_eq!(s.action, Action::WaitFor { cond: Expect::Text("Get cookies".into()) });
+    }
+
+    fn wait_cond(step: Value) -> Result<Expect, String> {
+        match parse_step(&step)?.action {
+            Action::WaitFor { cond } => Ok(cond),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn wait_for_text_takes_expect_predicates() {
+        let region = crate::vision::parse_region("1,2,30,40").unwrap();
+        for (text, want) in [
+            ("changed", Expect::Changed),
+            (" changed ", Expect::Changed),
+            ("pixel_changed", Expect::PixelChanged(None)),
+            ("pixel:1,2,30,40", Expect::PixelChanged(Some(region))),
+            ("title:RDONE", Expect::Title("RDONE".into())),
+            ("url:/checkout?step=2", Expect::Url("/checkout?step=2".into())),
+            ("url:https://shop.test/a", Expect::Url("https://shop.test/a".into())),
+            ("text:Order #42", Expect::Text("Order #42".into())),
+            ("text:Error: invalid token", Expect::Text("Error: invalid token".into())),
+            ("notext:Loading", Expect::NoText("Loading".into())),
+            ("value:[3]=a=b", Expect::Value(3, "a=b".into())),
+            ("exists:12", Expect::Exists(12)),
+            ("exists:[12]", Expect::Exists(12)),
+            ("gone:5", Expect::Gone(5)),
+            ("exists:Message", Expect::Text("Message".into())),
+            ("exists:Написать в общий чат", Expect::Text("Написать в общий чат".into())),
+            ("gone:Loading more", Expect::NoText("Loading more".into())),
+            ("exists:4294967296", Expect::Text("4294967296".into())),
+        ] {
+            assert_eq!(wait_cond(json!({"op":"wait_for","text":text})), Ok(want), "{text}");
+        }
+        assert_eq!(parse_step(&json!({"op":"wait_for","text":"gone:5"})).unwrap().all_ids(), vec![5]);
+    }
+
+    #[test]
+    fn wait_for_text_keeps_page_text_literal() {
+        for text in [
+            "Done", "Error: invalid token", "12:45", "value: 5", "title: Report", "text: hello", "exists: yes", "gone: fishing", "url:\u{a0}none",
+            "pixel:not-coords", "pixel:1,2", "value:abc=1", "value:7", "text:", "exists:", "Title:RDONE", "Changed", "changed files", "https://shop.test",
+            " padded ",
+        ] {
+            assert_eq!(wait_cond(json!({"op":"wait_for","text":text})), Ok(Expect::Text(text.into())), "{text}");
+        }
+        for name in ["title:RDONE", "changed", "exists:css=.x"] {
+            assert_eq!(wait_cond(json!({"op":"wait_for","name":name})), Ok(Expect::Text(name.into())), "a name is always literal");
+        }
+    }
+
+    #[test]
+    fn wait_for_text_refuses_css_at_once_and_yields_to_expect_and_id() {
+        for text in ["exists:css=.ProseMirror", "gone:css=#spinner"] {
+            let e = wait_cond(json!({"op":"wait_for","text":text})).unwrap_err();
+            assert!(e.contains(text) && e.contains("not CSS"), "{e}");
+        }
+        let with_expect = json!({"op":"wait_for","text":"exists:css=.x","expect":"url:/done"});
+        assert_eq!(wait_cond(with_expect), Ok(Expect::Url("/done".into())));
+        assert_eq!(wait_cond(json!({"op":"wait_for","text":"title:X","id":4})), Ok(Expect::Exists(4)));
+        assert!(wait_cond(json!({"op":"wait_for","expect":"exists:Message"})).is_err(), "expect itself stays strict");
     }
 
     #[test]

@@ -1,11 +1,11 @@
 //! File uploads: file inputs, intercepted file choosers, paste/drop DataTransfer injection, path checks.
 
-use std::path::Path;
+use std::path::{Component, Path, Prefix};
 use std::time::Duration;
 
 use serde_json::{Value, json};
 
-use super::{T_CALL, WebDriver, WebMode, js_str, parse_frame_key};
+use super::{T_CALL, T_SETUP, WebDriver, WebMode, js_str, parse_frame_key};
 
 impl WebDriver {
     /// Set file(s) on an `<input type="file">` via CDP `DOM.setFileInputFiles`, retrying once on
@@ -17,7 +17,7 @@ impl WebDriver {
             let (sid, ctx) = match frame_id {
                 Some(fid) => self.subframe_context(&cdp, &ps, fid)?,
                 None => {
-                    let c = self.context(&cdp, &parent_sid, &ps)?;
+                    let c = self.context(&cdp, &parent_sid, &ps, T_SETUP)?;
                     (parent_sid.clone(), c)
                 }
             };
@@ -80,6 +80,9 @@ impl WebDriver {
         let mut total = 0usize;
         let mut encoded: Vec<(String, &'static str, String)> = Vec::with_capacity(files.len());
         for path in files {
+            if non_local(path) {
+                return Err(format!("UNC/network paths cannot be uploaded: {path}"));
+            }
             let bytes = std::fs::read(path).map_err(|e| format!("read upload file '{path}': {e}"))?;
             total = total.saturating_add(bytes.len());
             if total > MAX_INJECT_BYTES {
@@ -130,7 +133,7 @@ impl WebDriver {
             let (sid, ctx) = match frame_id {
                 Some(fid) => self.subframe_context(&cdp, &ps, fid)?,
                 None => {
-                    let c = self.context(&cdp, &parent_sid, &ps)?;
+                    let c = self.context(&cdp, &parent_sid, &ps, T_SETUP)?;
                     (parent_sid.clone(), c)
                 }
             };
@@ -293,6 +296,15 @@ fn mime_for_path(path: &str) -> &'static str {
     }
 }
 
+/// Windows sends NTLM to the server on the first filesystem call, and `/\srv\share` is UNC to it too.
+fn non_local(path: &str) -> bool {
+    path.starts_with(r"\\") || path.starts_with("//") || non_disk(Path::new(path))
+}
+
+fn non_disk(path: &Path) -> bool {
+    matches!(path.components().next(), Some(Component::Prefix(p)) if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
+
 /// Parse and strictly validate local file paths for `<input type="file">` upload:
 /// requires absolute, non-UNC, existing regular files outside cua-mcp's own data directory.
 pub(crate) fn parse_upload_paths(raw: &str) -> Result<Vec<String>, String> {
@@ -300,8 +312,7 @@ pub(crate) fn parse_upload_paths(raw: &str) -> Result<Vec<String>, String> {
     if trimmed.is_empty() {
         return Err("file upload needs at least one absolute local file path".into());
     }
-    let single_is_valid_file = !trimmed.starts_with(r"\\")
-        && !trimmed.starts_with("//")
+    let single_is_valid_file = !non_local(trimmed)
         && Path::new(trimmed).is_absolute()
         && std::fs::metadata(trimmed).is_ok_and(|m| m.is_file());
     let candidates: Vec<&str> = if single_is_valid_file {
@@ -319,7 +330,7 @@ pub(crate) fn parse_upload_paths(raw: &str) -> Result<Vec<String>, String> {
     let data_root = std::fs::canonicalize(crate::config::data_dir_path()).ok();
     let mut out = Vec::with_capacity(candidates.len());
     for c in candidates {
-        if c.starts_with(r"\\") || c.starts_with("//") {
+        if non_local(c) {
             return Err(format!("UNC/network paths cannot be uploaded: {c}"));
         }
         let p = Path::new(c);
@@ -331,10 +342,10 @@ pub(crate) fn parse_upload_paths(raw: &str) -> Result<Vec<String>, String> {
             return Err(format!("upload path must be a regular file, not a directory: {c}"));
         }
         let abs = std::fs::canonicalize(p).map_err(|e| format!("upload file invalid ({c}): {e}"))?;
-        let s = abs.to_string_lossy();
-        if s.starts_with(r"\\?\UNC\") || s.starts_with(r"\\?\unc\") {
+        if non_disk(&abs) {
             return Err(format!("UNC/network paths cannot be uploaded: {c}"));
         }
+        let s = abs.to_string_lossy();
         if let Some(root) = &data_root
             && abs.starts_with(root)
         {
@@ -370,4 +381,30 @@ pub(crate) fn parse_upload_paths(raw: &str) -> Result<Vec<String>, String> {
         out.push(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string());
     }
     Ok(out)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn network_and_device_paths_are_refused_before_any_filesystem_call() {
+        let ok = std::env::temp_dir().join(format!("cua-upload-prefix-{}.txt", std::process::id()));
+        std::fs::write(&ok, "ok").unwrap();
+        let ok = ok.to_string_lossy().into_owned();
+        let d = WebDriver::new(crate::config::Config::default());
+        for raw in [
+            r"\\srv\share\x", "//srv/share/x", r"/\srv\share\x", r"\/srv/share/x", r"\\?\UNC\srv\share\x", "//?/UNC/srv/share/x",
+            r"/\?\UNC\srv\share\x", r"\\.\pipe\x", r"/\.\pipe\x", "//./pipe/x", r"\\?\C:\x", r"/\?\C:\x", r"\\?\pipe\x",
+        ] {
+            let refused = |r: Result<(), String>| assert!(r.unwrap_err().starts_with("UNC/network paths"), "{raw}");
+            refused(parse_upload_paths(raw).map(|_| ()));
+            refused(parse_upload_paths(&format!("{ok};{raw}")).map(|_| ()));
+            refused(parse_upload_paths(&format!("{ok}\n{raw}")).map(|_| ()));
+            refused(d.inject_files("7", None, &[raw.to_string()], false));
+        }
+        let parsed = parse_upload_paths(&ok.replace('\\', "/"));
+        std::fs::remove_file(&ok).unwrap();
+        assert_eq!(parsed.unwrap().len(), 1);
+    }
 }

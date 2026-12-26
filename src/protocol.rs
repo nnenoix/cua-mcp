@@ -1,5 +1,7 @@
 //! JSON-RPC 2.0 framing used by MCP.
 
+use std::borrow::Cow;
+
 use serde_json::{Value, json};
 
 pub const PARSE_ERROR: i64 = -32700;
@@ -30,12 +32,18 @@ pub enum Incoming {
     Response { id: Value, result: Result<Value, RpcError> },
 }
 
-pub fn parse(text: &str) -> Result<Incoming, RpcError> {
-    let v: Value = serde_json::from_str(text).map_err(|e| RpcError::new(PARSE_ERROR, format!("parse error: {e}")))?;
-    parse_value(v)
+/// Read one message. A refusal carries the id to answer with: null when it was not a request.
+pub fn parse(message: &[u8]) -> Result<Incoming, (Value, RpcError)> {
+    let text = String::from_utf8_lossy(message);
+    let v: Value = serde_json::from_str(&text).map_err(|e| (Value::Null, RpcError::new(PARSE_ERROR, format!("parse error: {e}"))))?;
+    let id = if v.get("method").is_some() { v["id"].clone() } else { Value::Null };
+    if matches!(text, Cow::Owned(_)) {
+        return Err((id, RpcError::new(PARSE_ERROR, "the message is not valid UTF-8")));
+    }
+    parse_value(v).map_err(|e| (id, e))
 }
 
-pub fn parse_value(v: Value) -> Result<Incoming, RpcError> {
+fn parse_value(v: Value) -> Result<Incoming, RpcError> {
     let Value::Object(mut m) = v else {
         return Err(RpcError::new(INVALID_REQUEST, "expected a JSON object (batches are not supported)"));
     };
@@ -43,7 +51,10 @@ pub fn parse_value(v: Value) -> Result<Incoming, RpcError> {
         return Err(RpcError::new(INVALID_REQUEST, "jsonrpc must be \"2.0\""));
     }
     let id = m.remove("id");
-    if let Some(method) = m.get("method").and_then(Value::as_str).map(str::to_string) {
+    if let Some(method) = m.remove("method") {
+        let Value::String(method) = method else {
+            return Err(RpcError::new(INVALID_REQUEST, "method must be a string"));
+        };
         let params = m.remove("params").unwrap_or(Value::Null);
         return Ok(match id {
             Some(id) if !id.is_null() => Incoming::Request { id, method, params },
@@ -87,6 +98,10 @@ pub fn negotiate(client: Option<&str>) -> &'static str {
 mod tests {
     use super::*;
 
+    fn parse(text: &str) -> Result<Incoming, (Value, RpcError)> {
+        super::parse(text.as_bytes())
+    }
+
     #[test]
     fn classifies_messages() {
         assert!(matches!(parse(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#), Ok(Incoming::Request { .. })));
@@ -106,9 +121,19 @@ mod tests {
 
     #[test]
     fn rejects_garbage() {
-        assert_eq!(parse("{").unwrap_err().code, PARSE_ERROR);
-        assert_eq!(parse("[1]").unwrap_err().code, INVALID_REQUEST);
-        assert_eq!(parse(r#"{"id":1,"method":"x"}"#).unwrap_err().code, INVALID_REQUEST);
+        assert_eq!(parse("{").unwrap_err().1.code, PARSE_ERROR);
+        assert_eq!(parse("[1]").unwrap_err().1.code, INVALID_REQUEST);
+        assert_eq!(parse(r#"{"id":1,"method":"x"}"#).unwrap_err().1.code, INVALID_REQUEST);
+    }
+
+    #[test]
+    fn a_refused_request_is_answered_under_its_own_id() {
+        let refused = |m: &[u8]| super::parse(m).map_err(|(id, e)| (id, e.code)).unwrap_err();
+        assert_eq!(refused(br#"{"id":1,"method":"x"}"#), (json!(1), INVALID_REQUEST));
+        assert_eq!(refused(br#"{"jsonrpc":"2.0","id":"a","method":5}"#), (json!("a"), INVALID_REQUEST));
+        assert_eq!(refused(br#"{"jsonrpc":"2.0","id":2,"method":5,"result":{}}"#), (json!(2), INVALID_REQUEST));
+        assert_eq!(refused(b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"x\",\"params\":\"\xcf\xf0\"}"), (json!(3), PARSE_ERROR));
+        assert_eq!(refused(br#"{"jsonrpc":"2.0","id":4}"#), (Value::Null, INVALID_REQUEST), "a bad answer to us is no request of theirs");
     }
 
     #[test]

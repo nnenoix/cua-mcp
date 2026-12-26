@@ -1,9 +1,9 @@
 //! Single-instance detached master and the stdio proxy that clients launch.
 //!
-//! The proxy connects to `\\.\pipe\<instance>`; if nobody listens it starts the master outside the
-//! client's process tree (breakaway from the job, or WMI Win32_Process.Create when breakaway is
-//! refused), waits for its ready event, checks that the pipe server is this same executable, and
-//! relays bytes between stdin/stdout and the pipe.
+//! The proxy connects to `\\.\pipe\<instance>`; if nobody listens, one proxy at a time starts the
+//! master outside the client's job (WMI Win32_Process.Create, or breakaway when WMI fails), waits for
+//! its ready event, checks that the pipe server is this same executable, and relays bytes between
+//! stdin/stdout and the pipe.
 
 use std::io::{BufRead, BufReader, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,19 +11,20 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_ABANDONED, WAIT_OBJECT_0};
 #[cfg(windows)]
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, EOAC_NONE,
-    RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoSetProxyBlanket, CoUninitialize,
+    EOAC_NONE, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE,
 };
 #[cfg(windows)]
 use windows::Win32::System::JobObjects::IsProcessInJob;
 #[cfg(windows)]
 use windows::Win32::System::Threading::{
     BELOW_NORMAL_PRIORITY_CLASS, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_UNICODE_ENVIRONMENT,
-    CreateEventW, CreateProcessW, DETACHED_PROCESS, GetCurrentProcess, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
-    STARTUPINFOW, SetEvent, SetPriorityClass, WaitForSingleObject,
+    CreateEventW, CreateMutexW, CreateProcessW, DETACHED_PROCESS, GetCurrentProcess, OpenProcess, PROCESS_CREATION_FLAGS,
+    PROCESS_INFORMATION, PROCESS_SYNCHRONIZE, ReleaseMutex, ResetEvent, STARTUPINFOW, SetEvent, SetPriorityClass,
+    WaitForSingleObject,
 };
 #[cfg(windows)]
 use windows::Win32::System::Variant::VARIANT;
@@ -66,6 +67,12 @@ impl Instance {
         let sid = crate::security::user_sid().unwrap_or_default();
         format!(r"Local\{}-ready-{sid}", self.name)
     }
+
+    #[cfg(windows)]
+    fn spawn_mutex(&self) -> String {
+        let sid = crate::security::user_sid().unwrap_or_default();
+        format!(r"Local\{}-spawn-{sid}", self.name)
+    }
 }
 
 // ---------------- proxy ----------------
@@ -73,11 +80,54 @@ impl Instance {
 struct ProxyShared {
     pipe: Option<Arc<Pipe>>,
     init_line: Option<String>,
+    /// The client has the answer to `init_line`; its id may name another request since.
+    init_answered: bool,
     pending_ids: Vec<serde_json::Value>,
     stdin_closed: bool,
     failed: bool,
 }
 
+impl ProxyShared {
+    fn new(pipe: Arc<Pipe>) -> Self {
+        ProxyShared { pipe: Some(pipe), init_line: None, init_answered: false, pending_ids: Vec::new(), stdin_closed: false, failed: false }
+    }
+
+    /// Record a line of the client that waits for an answer.
+    fn asked(&mut self, line: &str, is_init: bool, id: Option<&serde_json::Value>) {
+        if is_init {
+            self.init_line = Some(line.to_string());
+            self.init_answered = false;
+        }
+        self.pending_ids.extend(id.cloned());
+    }
+
+    /// Record an answer that goes to the client.
+    fn answered(&mut self, id: &serde_json::Value) {
+        self.withdraw(id);
+        self.init_answered |= self.init_id().as_ref() == Some(id);
+    }
+
+    /// Take back a request that was not sent. False when the reader has answered it already.
+    fn withdraw(&mut self, id: &serde_json::Value) -> bool {
+        let at = self.pending_ids.iter().position(|x| x == id);
+        at.map(|at| self.pending_ids.remove(at)).is_some()
+    }
+
+    fn init_id(&self) -> Option<serde_json::Value> {
+        self.init_line.as_deref().and_then(|l| parse_client_line(l).1)
+    }
+
+    /// The requests a closed pipe left without an answer, and whether `initialize` is one more:
+    /// it gets the answer of the next master instead of an error.
+    fn take_lost(&mut self) -> (Vec<serde_json::Value>, bool) {
+        let mut lost = std::mem::take(&mut self.pending_ids);
+        let init_id = self.init_id().filter(|_| !self.init_answered);
+        let greeting = lost.iter().position(|id| Some(id) == init_id.as_ref()).map(|at| lost.remove(at)).is_some();
+        (lost, greeting)
+    }
+}
+
+/// Whether the line greets the server, and the id it is answered under: the one `protocol::parse` refuses it with too.
 fn parse_client_line(line: &str) -> (bool, Option<serde_json::Value>) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
         return (false, None);
@@ -111,7 +161,9 @@ fn restart_error_line(id: &serde_json::Value) -> String {
     )
 }
 
-fn replay_initialize(pipe: &Pipe, init_line: &str) -> Result<(), String> {
+/// Introduce the client to a new master; returns the master's answer. `ready`: the client had finished
+/// its own greeting, so `initialized` is repeated too.
+fn replay_initialize(pipe: &Pipe, init_line: &str, ready: bool) -> Result<String, String> {
     let mut payload = init_line.to_string();
     if !payload.ends_with('\n') {
         payload.push('\n');
@@ -120,12 +172,14 @@ fn replay_initialize(pipe: &Pipe, init_line: &str) -> Result<(), String> {
     let mut r = BufReader::new(pipe);
     let mut reply = String::new();
     match r.read_line(&mut reply) {
-        Ok(0) => return Err("master closed during initialize replay".into()),
+        Ok(_) if !reply.ends_with('\n') => return Err("master closed during initialize replay".into()),
         Ok(_) => {}
         Err(e) => return Err(format!("replay init read: {e}")),
     }
-    let _ = pipe.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n");
-    Ok(())
+    if ready {
+        let _ = pipe.write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}\n");
+    }
+    Ok(reply)
 }
 
 pub fn run_proxy(inst: &Instance) -> i32 {
@@ -139,13 +193,7 @@ pub fn run_proxy(inst: &Instance) -> i32 {
         }
     };
     let shared = Arc::new((
-        Mutex::new(ProxyShared {
-            pipe: Some(first_pipe.clone()),
-            init_line: None,
-            pending_ids: Vec::new(),
-            stdin_closed: false,
-            failed: false,
-        }),
+        Mutex::new(ProxyShared::new(first_pipe.clone())),
         Condvar::new(),
     ));
     let out_lock = Arc::new(Mutex::new(()));
@@ -163,13 +211,12 @@ pub fn run_proxy(inst: &Instance) -> i32 {
                 loop {
                     line.clear();
                     match br.read_line(&mut line) {
-                        Ok(0) | Err(_) => break,
+                        Err(_) => break,
+                        // Nothing, or an answer the master did not live to finish.
+                        Ok(_) if !line.ends_with('\n') => break,
                         Ok(_) => {
                             if let Some(id) = response_id_of(&line) {
-                                let mut s = r_shared.0.lock().unwrap();
-                                if let Some(pos) = s.pending_ids.iter().position(|x| x == &id) {
-                                    s.pending_ids.remove(pos);
-                                }
+                                r_shared.0.lock().unwrap().answered(&id);
                             }
                             let _og = r_out.lock().unwrap();
                             let mut out = std::io::stdout().lock();
@@ -179,13 +226,13 @@ pub fn run_proxy(inst: &Instance) -> i32 {
                         }
                     }
                 }
-                let (lost, init_line) = {
+                let ((lost, greeting), init_line) = {
                     let mut s = r_shared.0.lock().unwrap();
                     if s.stdin_closed {
                         return;
                     }
                     s.pipe = None;
-                    (std::mem::take(&mut s.pending_ids), s.init_line.clone())
+                    (s.take_lost(), s.init_line.clone())
                 };
                 crate::log!("proxy: master closed the pipe; failing {} pending call(s) and reconnecting", lost.len());
                 if !lost.is_empty() {
@@ -207,11 +254,21 @@ pub fn run_proxy(inst: &Instance) -> i32 {
                     match connect_or_spawn(&r_inst) {
                         Ok(p) => {
                             let ok = match &init_line {
-                                Some(init) => replay_initialize(&p, init),
-                                None => Ok(()),
+                                Some(init) => replay_initialize(&p, init, !greeting),
+                                None => Ok(String::new()),
                             };
                             match ok {
-                                Ok(()) => break Some(Arc::new(p)),
+                                Ok(reply) => {
+                                    if greeting {
+                                        r_shared.0.lock().unwrap().init_answered = true;
+                                        let _og = r_out.lock().unwrap();
+                                        let mut out = std::io::stdout().lock();
+                                        if out.write_all(reply.as_bytes()).and_then(|_| out.flush()).is_err() {
+                                            return;
+                                        }
+                                    }
+                                    break Some(Arc::new(p));
+                                }
                                 Err(e) => {
                                     crate::log!("proxy reconnect replay failed: {e}");
                                     p.close_now();
@@ -250,28 +307,26 @@ pub fn run_proxy(inst: &Instance) -> i32 {
 
     let stdin = std::io::stdin();
     let mut br = BufReader::with_capacity(1 << 16, stdin.lock());
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        match br.read_line(&mut line) {
+        match br.read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
-                let (is_init, req_id) = parse_client_line(&line);
+                // The master gets the bytes as they are and refuses those that are no text.
+                let text = String::from_utf8_lossy(&line);
+                let (is_init, req_id) = parse_client_line(&text);
                 let mut prev_pipe: Option<Arc<Pipe>> = None;
                 for attempt in 0..2 {
                     let target_pipe = {
                         let mut s = shared.0.lock().unwrap();
                         if attempt == 0 {
-                            if is_init {
-                                s.init_line = Some(line.clone());
-                            }
-                            if let Some(id) = &req_id {
-                                s.pending_ids.push(id.clone());
-                            }
+                            s.asked(&text, is_init, req_id.as_ref());
                         }
                         let wait_until = Instant::now() + Duration::from_secs(20);
                         loop {
-                            if s.failed {
+                            // A pipe that came and went while this thread waited took the request with it.
+                            if s.failed || req_id.as_ref().is_some_and(|id| !s.pending_ids.contains(id)) {
                                 break None;
                             }
                             if let Some(p) = &s.pipe
@@ -287,24 +342,23 @@ pub fn run_proxy(inst: &Instance) -> i32 {
                         }
                     };
                     let Some(p) = target_pipe else {
-                        if let Some(id) = &req_id {
+                        if let Some(id) = &req_id
+                            && shared.0.lock().unwrap().withdraw(id)
+                        {
                             let _og = out_lock.lock().unwrap();
                             let mut out = std::io::stdout().lock();
                             let _ = out.write_all(restart_error_line(id).as_bytes()).and_then(|_| out.flush());
                         }
                         break;
                     };
-                    if p.write_all(line.as_bytes()).is_ok() {
+                    if p.write_all(&line).is_ok() {
                         break;
                     }
-                    // Pipe broke mid-write; wait for reader thread to reconnect if request wasn't failed yet.
+                    // The reader answers every request of a broken pipe, so sending one again would answer it twice.
+                    if req_id.is_some() {
+                        break;
+                    }
                     prev_pipe = Some(p);
-                    let still_pending = req_id.as_ref().is_none_or(|id| {
-                        shared.0.lock().unwrap().pending_ids.iter().any(|x| x == id)
-                    });
-                    if !still_pending {
-                        break;
-                    }
                 }
             }
         }
@@ -348,89 +402,210 @@ pub fn cleanup_old_binaries() {
 }
 
 /// Gracefully stop any running master of `inst` (without killing stdio proxies or Chrome's
-/// native-host) and start a fresh fully-detached master (breakaway / WMI), returning its PID.
+/// native-host) and start a fresh fully-detached master, returning its PID.
+#[cfg(windows)]
+pub fn restart_master(inst: &Instance) -> Result<u32, String> {
+    cleanup_old_binaries();
+    // Held from before the old master leaves, or the proxies it drops would start the next one.
+    let guard = SpawnGuard::acquire(inst, GUARD_WAIT)?;
+    let name = inst.pipe();
+    let mut old_pid = None;
+    match Pipe::connect(&name, Duration::from_millis(500)) {
+        Ok(p) => {
+            let pid = p.server_pid().map_err(|e| format!("pipe server pid: {e}"))?;
+            let old = OldMaster::open(pid);
+            request_shutdown(p);
+            if !old.wait_gone(&name, OLD_EXIT_WAIT) {
+                return Err(format!("the old master (pid {pid}) is still running {}s after the shutdown request; not restarted", OLD_EXIT_WAIT.as_secs()));
+            }
+            old_pid = Some(pid);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("connect {name}: {e}")),
+    }
+    let pipe = spawn_and_connect(inst, &guard, Instant::now() + CONNECT_LIMIT)?;
+    verify_server(&pipe)?;
+    let pid = status_pid(&pipe)?;
+    drop(guard);
+    if old_pid == Some(pid) {
+        return Err(format!("the old master (pid {pid}) still answers; not restarted"));
+    }
+    Ok(pid)
+}
+
+/// Gracefully stop any running master of `inst` (without killing stdio proxies or Chrome's
+/// native-host) and start a fresh fully-detached master, returning its PID.
+#[cfg(unix)]
 pub fn restart_master(inst: &Instance) -> Result<u32, String> {
     cleanup_old_binaries();
     let name = inst.pipe();
     if let Ok(p) = Pipe::connect(&name, Duration::from_millis(500)) {
         let old_pid = p.server_pid().ok();
-        let req = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"cua/shutdown\",\"params\":{}}\n";
-        let _ = p.write_all(req);
-        let mut br = BufReader::new(&p);
-        let mut line = String::new();
-        let _ = br.read_line(&mut line);
-        p.close_now();
-        drop(p);
+        request_shutdown(p);
         if let Some(pid) = old_pid {
-            #[cfg(windows)]
-            {
-                use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
-                if let Ok(h) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) } {
-                    unsafe {
-                        let _ = WaitForSingleObject(h, 5_000);
-                        let _ = CloseHandle(h);
-                    }
-                }
-            }
-            #[cfg(unix)]
-            {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while Instant::now() < deadline && crate::win::process_alive(pid) {
-                    std::thread::sleep(Duration::from_millis(30));
-                }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline && crate::win::process_alive(pid) {
+                std::thread::sleep(Duration::from_millis(30));
             }
         } else {
             std::thread::sleep(Duration::from_millis(300));
         }
         std::thread::sleep(Duration::from_millis(120));
     }
-    #[cfg(windows)]
-    {
-        let ready = ReadyEvent::create(inst)?;
-        if !ready.wait(Duration::ZERO) {
-            spawn_master(inst)?;
-            if !ready.wait(Duration::from_secs(15)) {
-                return Err("fresh master did not become ready in 15s; see %LOCALAPPDATA%\\cua-mcp\\logs\\master.log".into());
-            }
-        }
-    }
-    #[cfg(unix)]
-    {
-        if Pipe::connect(&name, Duration::from_millis(100)).is_err() {
-            spawn_master(inst)?;
-        }
+    if Pipe::connect(&name, Duration::from_millis(100)).is_err() {
+        spawn_master(inst)?;
     }
     let pipe = connect_retry(&name, Duration::from_secs(15))?;
     verify_server(&pipe)?;
+    status_pid(&pipe)
+}
+
+/// Ask a master to leave and wait a little for its answer, which a stuck one never gives.
+fn request_shutdown(p: Pipe) {
+    let p = Arc::new(p);
+    let (tx, answered) = std::sync::mpsc::channel::<()>();
+    let talk = p.clone();
+    let talker = std::thread::spawn(move || {
+        let _ = talk.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"cua/shutdown\",\"params\":{}}\n");
+        let _ = BufReader::new(&*talk).read_line(&mut String::new());
+        drop(tx);
+    });
+    let _ = answered.recv_timeout(Duration::from_secs(5));
+    p.close_now();
+    let _ = talker.join();
+}
+
+fn status_pid(pipe: &Pipe) -> Result<u32, String> {
     let _ = pipe.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"cua/status\",\"params\":{}}\n");
-    let mut br = BufReader::new(&pipe);
     let mut line = String::new();
-    br.read_line(&mut line).map_err(|e| format!("read status: {e}"))?;
+    BufReader::new(pipe).read_line(&mut line).map_err(|e| format!("read status: {e}"))?;
     let rep: serde_json::Value = serde_json::from_str(&line).map_err(|e| format!("parse status: {e}"))?;
     Ok(rep["result"]["pid"].as_u64().unwrap_or(0) as u32)
 }
 
+/// A master told to leave, held by handle so that its pid cannot come to mean another process.
+#[cfg(windows)]
+struct OldMaster {
+    pid: u32,
+    /// None: already gone, or not ours to open (elevated).
+    process: Option<HANDLE>,
+}
+
+#[cfg(windows)]
+impl OldMaster {
+    fn open(pid: u32) -> OldMaster {
+        OldMaster { pid, process: unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok() }
+    }
+
+    fn wait_gone(&self, pipe: &str, limit: Duration) -> bool {
+        if let Some(h) = self.process {
+            return unsafe { WaitForSingleObject(h, millis(limit)) } == WAIT_OBJECT_0;
+        }
+        let deadline = Instant::now() + limit;
+        while Pipe::connect(pipe, Duration::from_millis(100)).is_ok_and(|p| p.server_pid().ok() == Some(self.pid)) {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        true
+    }
+}
+
+#[cfg(windows)]
+impl Drop for OldMaster {
+    fn drop(&mut self) {
+        if let Some(h) = self.process {
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+/// The whole of one `connect_or_spawn`.
+#[cfg(windows)]
+const CONNECT_LIMIT: Duration = Duration::from_secs(30);
+/// How long a proxy waits for the one that is starting the master.
+#[cfg(windows)]
+const GUARD_WAIT: Duration = Duration::from_secs(20);
+#[cfg(windows)]
+const READY_WAIT: Duration = Duration::from_secs(15);
+#[cfg(windows)]
+const OLD_EXIT_WAIT: Duration = Duration::from_secs(10);
+/// How long a server that cannot be identified is taken for one that is exiting.
+#[cfg(windows)]
+const DYING_WAIT: Duration = Duration::from_secs(2);
+#[cfg(windows)]
+const WMI_WAIT: Duration = Duration::from_secs(5);
+
+#[cfg(windows)]
+fn left(until: Instant) -> Duration {
+    until.saturating_duration_since(Instant::now())
+}
+
+#[cfg(windows)]
+pub fn connect_or_spawn(inst: &Instance) -> Result<Pipe, String> {
+    let name = inst.pipe();
+    let until = Instant::now() + CONNECT_LIMIT;
+    let mut dying_until = None;
+    loop {
+        let pipe = match Pipe::connect(&name, left(until).min(Duration::from_secs(5))) {
+            Ok(p) => p,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => connect_or_spawn_guarded(inst, until)?,
+            Err(e) => return Err(format!("connect {name}: {e}")),
+        };
+        match check_server(&pipe) {
+            Ok(()) => return Ok(pipe),
+            Err(ServerError::Wrong(e)) => return Err(e),
+            Err(e @ ServerError::Unreadable(_)) => {
+                let now = Instant::now();
+                if now >= *dying_until.get_or_insert(now + DYING_WAIT) {
+                    return Err(e.to_string());
+                }
+            }
+        }
+        drop(pipe);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// One proxy at a time gets here: the first starts the master, the others find its pipe.
+#[cfg(windows)]
+fn connect_or_spawn_guarded(inst: &Instance, until: Instant) -> Result<Pipe, String> {
+    let name = inst.pipe();
+    let guard = SpawnGuard::acquire(inst, left(until).min(GUARD_WAIT))?;
+    match Pipe::connect(&name, left(until).min(Duration::from_secs(5))) {
+        Ok(p) => Ok(p),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => spawn_and_connect(inst, &guard, until),
+        Err(e) => Err(format!("connect {name}: {e}")),
+    }
+}
+
+/// Start a master and connect to it. The caller holds the guard and saw no pipe.
+#[cfg(windows)]
+fn spawn_and_connect(inst: &Instance, _guard: &SpawnGuard, until: Instant) -> Result<Pipe, String> {
+    let ready = ReadyEvent::create(inst)?;
+    // A master that is still dying keeps the event, and it stays set.
+    ready.reset();
+    spawn_master(inst)?;
+    let wait = left(until).min(READY_WAIT);
+    if !ready.wait(wait) {
+        // A master started by somebody else may have set the event just before it was reset.
+        return Pipe::connect(&inst.pipe(), Duration::from_millis(100))
+            .map_err(|_| format!("master did not become ready in {}s; see %LOCALAPPDATA%\\cua-mcp\\logs\\master.log", wait.as_secs()));
+    }
+    connect_retry(&inst.pipe(), left(until).min(Duration::from_secs(5)))
+}
+
+#[cfg(unix)]
 pub fn connect_or_spawn(inst: &Instance) -> Result<Pipe, String> {
     let name = inst.pipe();
     let pipe = match Pipe::connect(&name, Duration::from_secs(5)) {
         Ok(p) => p,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            #[cfg(windows)]
-            {
-                let ready = ReadyEvent::create(inst)?;
-                if !ready.wait(Duration::ZERO) {
-                    spawn_master(inst)?;
-                    if !ready.wait(Duration::from_secs(15)) {
-                        return Err("master did not become ready in 15s; see %LOCALAPPDATA%\\cua-mcp\\logs\\master.log".into());
-                    }
-                }
-                connect_retry(&name, Duration::from_secs(5))?
-            }
-            #[cfg(unix)]
-            {
-                spawn_master(inst)?;
-                connect_retry(&name, Duration::from_secs(15))?
-            }
+            spawn_master(inst)?;
+            connect_retry(&name, Duration::from_secs(15))?
         }
         Err(e) => return Err(format!("connect {name}: {e}")),
     };
@@ -485,18 +660,87 @@ pub fn same_install_binary(a: &str, b: &str) -> bool {
     matches!((strip(pa), strip(pb)), (Some(na), Some(nb)) if na == nb && !na.is_empty())
 }
 
+/// Why a pipe server was not accepted.
+enum ServerError {
+    /// Its program cannot be read, which passes when the process is on its way out.
+    #[cfg(windows)]
+    Unreadable(String),
+    Wrong(String),
+}
+
+impl std::fmt::Display for ServerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            #[cfg(windows)]
+            ServerError::Unreadable(e) => write!(f, "{e}; that process is exiting or runs elevated"),
+            ServerError::Wrong(e) => f.write_str(e),
+        }
+    }
+}
+
 /// Refuse to talk to a pipe server that is not this same executable (or its in-place `.old` sibling during upgrade).
 pub fn verify_server(p: &Pipe) -> Result<(), String> {
-    let pid = p.server_pid().map_err(|e| format!("pipe server pid: {e}"))?;
-    let path = pipe::process_path(pid).map_err(|e| format!("pipe server {pid} path: {e}"))?;
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    check_server(p).map_err(|e| e.to_string())
+}
+
+fn check_server(p: &Pipe) -> Result<(), ServerError> {
+    let pid = p.server_pid().map_err(|e| ServerError::Wrong(format!("pipe server pid: {e}")))?;
+    let path = pipe::process_path(pid).map_err(|e| unreadable_server(pid, &e))?;
+    let me = std::env::current_exe().map_err(|e| ServerError::Wrong(e.to_string()))?;
     if !same_install_binary(&path, &me.to_string_lossy()) {
-        return Err(format!(
+        return Err(ServerError::Wrong(format!(
             "pipe server is {path} (pid {pid}), not this executable {}; refusing to connect (stop the other master or set CUA_INSTANCE)",
             me.display()
-        ));
+        )));
     }
     Ok(())
+}
+
+fn unreadable_server(pid: u32, e: &std::io::Error) -> ServerError {
+    let msg = format!("pipe server {pid} path: {e}");
+    // ERROR_ACCESS_DENIED, ERROR_GEN_FAILURE, ERROR_INVALID_PARAMETER: a process being torn down, or gone.
+    #[cfg(windows)]
+    if matches!(e.raw_os_error(), Some(5 | 31 | 87)) {
+        return ServerError::Unreadable(msg);
+    }
+    ServerError::Wrong(msg)
+}
+
+#[cfg(windows)]
+fn millis(t: Duration) -> u32 {
+    t.as_millis().min(u32::MAX as u128) as u32
+}
+
+/// Held by the one process that may start or replace the master of an instance. The mutex belongs to
+/// the thread that took it, so it is dropped there too (the raw handle keeps it from being sent).
+#[cfg(windows)]
+struct SpawnGuard(HANDLE);
+
+#[cfg(windows)]
+impl SpawnGuard {
+    fn acquire(inst: &Instance, limit: Duration) -> Result<SpawnGuard, String> {
+        let sec = UserOnly::new()?;
+        let h = unsafe { CreateMutexW(Some(&sec.sa), false, &HSTRING::from(inst.spawn_mutex())) }.map_err(|e| format!("spawn guard: {e}"))?;
+        let got = unsafe { WaitForSingleObject(h, millis(limit)) };
+        // Abandoned: its last owner died while starting the master, and the pipe is checked next anyway.
+        if got == WAIT_OBJECT_0 || got == WAIT_ABANDONED {
+            return Ok(SpawnGuard(h));
+        }
+        unsafe {
+            let _ = CloseHandle(h);
+        }
+        Err(format!("another process has been starting the master for over {}s", limit.as_secs()))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -512,7 +756,13 @@ impl ReadyEvent {
     }
 
     fn wait(&self, t: Duration) -> bool {
-        unsafe { WaitForSingleObject(self.0, t.as_millis().min(u32::MAX as u128) as u32) == WAIT_OBJECT_0 }
+        unsafe { WaitForSingleObject(self.0, millis(t)) == WAIT_OBJECT_0 }
+    }
+
+    fn reset(&self) {
+        unsafe {
+            let _ = ResetEvent(self.0);
+        }
     }
 
     fn set(&self) {
@@ -565,25 +815,40 @@ pub fn spawn_master(inst: &Instance) -> Result<(), String> {
     if let Some(e) = encode_env(vars) {
         cmd.push_str(&format!(" --env {e}"));
     }
-    let dir = crate::config::data_dir();
+    let dir = crate::config::data_dir().to_string_lossy().into_owned();
     let mut flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_UNICODE_ENVIRONMENT | BELOW_NORMAL_PRIORITY_CLASS;
     let jailed = in_job();
+    let mut wmi_err = String::new();
+    let mut wmi_slow = false;
     if jailed {
+        // Breakaway leaves only the innermost job; a job around it still kills the master with its client.
+        match wmi_create_within(&cmd, &dir, WMI_WAIT) {
+            Ok(Some(pid)) => {
+                crate::log!("spawned master pid {pid} through WMI (in_job=true)");
+                return Ok(());
+            }
+            Ok(None) => {
+                crate::log!("no answer from WMI within {}s; trying job breakaway", WMI_WAIT.as_secs());
+                wmi_slow = true;
+            }
+            Err(e) => {
+                crate::log!("WMI did not start the master ({e}); trying job breakaway");
+                wmi_err = format!(" (WMI: {e})");
+            }
+        }
         flags |= CREATE_BREAKAWAY_FROM_JOB;
     }
-    match create_process(&cmd, &dir.to_string_lossy(), flags) {
-        Ok(pid) => {
-            crate::log!("spawned master pid {pid} (in_job={jailed})");
-            Ok(())
+    let pid = match create_process(&cmd, &dir, flags) {
+        Ok(pid) => pid,
+        Err(e) if wmi_slow => {
+            // The caller waits for the ready event, which the master that WMI still starts will set.
+            crate::log!("job breakaway refused ({e}); waiting for WMI");
+            return Ok(());
         }
-        Err(e) if jailed => {
-            crate::log!("breakaway refused ({e}); starting master through WMI");
-            let pid = wmi_create(&cmd, &dir.to_string_lossy())?;
-            crate::log!("spawned master pid {pid} via WMI");
-            Ok(())
-        }
-        Err(e) => Err(format!("start master: {e}")),
-    }
+        Err(e) => return Err(format!("start master: {e}{wmi_err}")),
+    };
+    crate::log!("spawned master pid {pid} directly (in_job={jailed}, breakaway={jailed})");
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -657,11 +922,51 @@ fn create_process(cmd: &str, dir: &str, flags: PROCESS_CREATION_FLAGS) -> Result
     run(None)
 }
 
+/// `wmi_create` on its own thread; None after `limit`, as a stuck WMI service answers no call. A
+/// master it still starts later finds the pipe owned and exits.
 #[cfg(windows)]
+fn wmi_create_within(cmd: &str, dir: &str, limit: Duration) -> Result<Option<u32>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (cmd, dir) = (cmd.to_string(), dir.to_string());
+    std::thread::Builder::new()
+        .name("wmi-create".into())
+        .spawn(move || {
+            let _ = tx.send(wmi_create(&cmd, &dir));
+        })
+        .map_err(|e| format!("no thread for WMI: {e}"))?;
+    match rx.recv_timeout(limit) {
+        Ok(started) => started.map(Some),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(e) => Err(format!("WMI thread: {e}")),
+    }
+}
+
+/// COM on the current thread, left when dropped.
+#[cfg(windows)]
+struct ComThread(bool);
+
+#[cfg(windows)]
+impl ComThread {
+    fn enter() -> ComThread {
+        ComThread(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ComThread {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
 /// Start a process through WMI: its parent is WmiPrvSE, so the caller's job cannot hold it.
+#[cfg(windows)]
 pub fn wmi_create(cmd: &str, dir: &str) -> Result<u32, String> {
+    // Declared first, so it is dropped after every COM object below.
+    let _com = ComThread::enter();
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let loc: IWbemLocator = CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER).map_err(|e| format!("WbemLocator: {e}"))?;
         let svc = loc
             .ConnectServer(&BSTR::from("ROOT\\CIMV2"), &BSTR::new(), &BSTR::new(), &BSTR::new(), 0, &BSTR::new(), None::<&IWbemContext>)
@@ -787,6 +1092,7 @@ pub fn run_master(inst: &Instance, build: impl FnOnce(Config) -> Arc<Engine>) ->
             return 0;
         }
     };
+    crate::log::init_trace();
     #[cfg(windows)]
     let ready = match ReadyEvent::create(inst) {
         Ok(r) => r,
@@ -853,10 +1159,10 @@ fn serve_client(conn: Arc<Pipe>, engine: Arc<Engine>, state: Arc<MasterState>) {
     let sess = Session::new(engine, Arc::new(PipeOut(conn.clone())));
     crate::log!("client pid {pid} connected as session {}", sess.id);
     let mut reader = BufReader::with_capacity(1 << 16, &*conn);
-    let mut line = String::new();
+    let mut line = Vec::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        match reader.read_until(b'\n', &mut line) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
                 *state.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
@@ -970,6 +1276,98 @@ const IDLE_TICK: Duration = Duration::from_secs(15);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    fn test_instance(name: &str) -> Instance {
+        Instance { name: format!("cua-test-{name}-{}", std::process::id()) }
+    }
+
+    #[test]
+    fn only_an_unanswered_initialize_waits_for_the_next_master() {
+        let mut s = ProxyShared { pipe: None, init_line: None, init_answered: false, pending_ids: Vec::new(), stdin_closed: false, failed: false };
+        let ask = |s: &mut ProxyShared, line: &str| {
+            let (is_init, id) = parse_client_line(line);
+            s.asked(line, is_init, id.as_ref());
+        };
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let call = |id: u32| format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{}}}}"#);
+        let id = |n: u32| serde_json::json!(n);
+
+        ask(&mut s, init);
+        ask(&mut s, &call(2));
+        assert_eq!(s.take_lost(), (vec![id(2)], true), "the client still waits for its greeting");
+        s.init_answered = true;
+        assert_eq!(s.take_lost(), (vec![], false));
+
+        // A client may count anew after the greeting.
+        ask(&mut s, &call(1));
+        ask(&mut s, &call(3));
+        assert_eq!(s.take_lost(), (vec![id(1), id(3)], false), "a call gets the restart error, not the answer to initialize");
+        assert!(restart_error_line(&id(1)).contains("-32000"));
+
+        ask(&mut s, init);
+        s.answered(&id(7));
+        assert!(!s.init_answered);
+        s.answered(&id(1));
+        assert!(s.init_answered && s.pending_ids.is_empty());
+        ask(&mut s, &call(1));
+        s.answered(&id(1));
+        ask(&mut s, &call(1));
+        assert_eq!(s.take_lost(), (vec![id(1)], false));
+
+        ask(&mut s, init);
+        assert_eq!(s.take_lost(), (vec![], true), "a new greeting waits again");
+
+        ask(&mut s, &call(4));
+        assert!(s.withdraw(&id(4)) && !s.withdraw(&id(4)), "one answer to each request");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_spawn_guard_lets_one_holder_in_at_a_time() {
+        let inst = test_instance("guard");
+        let held = SpawnGuard::acquire(&inst, Duration::ZERO).unwrap();
+        let other = inst.clone();
+        let refused = std::thread::spawn(move || SpawnGuard::acquire(&other, Duration::from_millis(100)).err()).join().unwrap();
+        assert!(refused.is_some_and(|e| e.contains("starting the master")), "a second holder must time out");
+        let unrelated = test_instance("guard-other");
+        std::thread::spawn(move || SpawnGuard::acquire(&unrelated, Duration::ZERO).map(drop)).join().unwrap().unwrap();
+        drop(held);
+        std::thread::spawn(move || SpawnGuard::acquire(&inst, Duration::ZERO).map(drop)).join().unwrap().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_spawn_guard_whose_holder_died_can_be_taken() {
+        let inst = test_instance("abandoned");
+        let dead = inst.clone();
+        std::thread::spawn(move || std::mem::forget(SpawnGuard::acquire(&dead, Duration::ZERO).unwrap())).join().unwrap();
+        drop(SpawnGuard::acquire(&inst, Duration::from_secs(2)).unwrap());
+        std::thread::spawn(move || SpawnGuard::acquire(&inst, Duration::ZERO).map(drop)).join().unwrap().unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_set_ready_event_is_cleared_before_the_next_master() {
+        let inst = test_instance("ready");
+        let dying = ReadyEvent::create(&inst).unwrap();
+        dying.set();
+        let ready = ReadyEvent::create(&inst).unwrap();
+        assert!(ready.wait(Duration::ZERO), "the event outlives its master while a handle is open");
+        ready.reset();
+        assert!(!ready.wait(Duration::ZERO));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_a_server_that_may_be_exiting_is_worth_another_try() {
+        for code in [5, 31, 87] {
+            let e = unreadable_server(7, &std::io::Error::from_raw_os_error(code));
+            assert!(matches!(e, ServerError::Unreadable(_)), "{code}");
+            assert!(e.to_string().contains("pipe server 7 path") && e.to_string().contains("exiting or runs elevated"), "{e}");
+        }
+        assert!(matches!(unreadable_server(7, &std::io::Error::from_raw_os_error(8)), ServerError::Wrong(_)));
+    }
 
     #[test]
     fn env_survives_the_command_line() {

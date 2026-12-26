@@ -14,6 +14,7 @@ use windows::Win32::UI::Accessibility::{TreeScope_Descendants, UIA_ControlTypePr
 use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
 use windows::core::{HSTRING, PCWSTR, PWSTR};
 
+use super::isolate_env::descendant_pids;
 use super::{DesktopDriver, ensure_mta, events, input, isolate_env, users_desktop};
 use crate::engine::{Kind, TargetInfo, is_app_id};
 use crate::win;
@@ -440,22 +441,6 @@ pub(super) fn cleanup_isolated_package_in_session(pkg_root: &str) {
     }
 }
 
-fn descendant_pids(root: u32, links: &[(u32, u32)]) -> HashSet<u32> {
-    let mut tree = HashSet::new();
-    tree.insert(root);
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &(pid, ppid) in links {
-            if pid != 0 && tree.contains(&ppid) && tree.insert(pid) {
-                changed = true;
-            }
-        }
-    }
-    tree.remove(&root);
-    tree
-}
-
 fn exe_stem(path_or_name: &str) -> String {
     let name = win::exe_name(path_or_name).to_ascii_lowercase();
     name.strip_suffix(".exe").unwrap_or(&name).to_string()
@@ -533,7 +518,7 @@ fn wait_window(pid: u32, exe: &str, before_wins: &HashSet<isize>, isolated: bool
         let links = win::processes_with_parents();
         let pid_alive = links.iter().any(|&(p, _)| p == pid);
 
-        let desc = descendant_pids(pid, &links);
+        let desc: HashSet<u32> = descendant_pids(pid, &links).into_iter().collect();
         let mut target_pids = desc.clone();
         target_pids.insert(pid);
         if let Some(frame) = win::uwp_frame_for_pids(&target_pids) {
@@ -614,7 +599,7 @@ fn restart_after_stub(restarts: u32, tree: &[TreeWindow]) -> bool {
 }
 
 fn tree_windows(pid: u32) -> Vec<TreeWindow> {
-    let mut pids = descendant_pids(pid, &win::processes_with_parents());
+    let mut pids: HashSet<u32> = descendant_pids(pid, &win::processes_with_parents()).into_iter().collect();
     pids.insert(pid);
     win::windows_of_any(&pids)
         .into_iter()
@@ -719,11 +704,7 @@ mod tests {
     fn descendant_pids_walks_multi_process_launch_trees_even_after_root_exits() {
         let links = [(47348, 14428), (50000, 47348), (9999, 100), (14428, 30704)];
         let desc = descendant_pids(14428, &links);
-        assert!(desc.contains(&47348));
-        assert!(desc.contains(&50000));
-        assert!(!desc.contains(&14428));
-        assert!(!desc.contains(&30704));
-        assert!(!desc.contains(&9999));
+        assert_eq!(desc, [47348, 50000], "nearest first, without the root, its parent or strangers");
 
         // Root PID already exited (absent from links as a child) — orphaned child still matches.
         let exited_links = [(47348, 14428), (50000, 47348)];

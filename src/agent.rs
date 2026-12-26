@@ -514,6 +514,17 @@ fn settle_call(link: &Link, handle: &str, timeout: Duration) {
     let _ = link.call("settle", json!({"h": handle, "ms": timeout.as_millis() as u64}), timeout + Duration::from_secs(30));
 }
 
+/// Window handles belong to the agent's session, so only the agent can tell whose process one is.
+fn window_pid_call(link: &Link, handle: &str) -> Result<u32, String> {
+    match link.call("window_pid", json!({"h": handle}), Duration::from_secs(5)) {
+        Ok(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).ok_or_else(|| format!("session agent reply to window_pid: {v}")),
+        Err(e) if unknown_method(&e, "window_pid") => {
+            Err("the session agent is an older build that cannot name the window's process; pass url=\"127.0.0.1:<port>\", or attach_cdp without target_id to find every app".into())
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// The frame's BGRA pixels come raw after the reply line; an older agent sends them as PNG.
 fn capture_call(link: &Link, handle: &str) -> Result<Frame, String> {
     match link.call_bytes("capture_raw", json!({"h": handle}), CALL_TIMEOUT) {
@@ -674,6 +685,10 @@ impl Driver for AgentDriver {
 
     fn alive(&self, handle: &str) -> bool {
         window_alive(LINKS.current(self.mode), handle, Duration::from_secs(5), apps_die_with_agent(self.mode))
+    }
+
+    fn window_pid(&self, handle: &str) -> Result<u32, String> {
+        window_pid_call(&*LINKS.current(self.mode).ok_or("the isolated session is not running")?, handle)
     }
 
     fn capture(&self, handle: &str) -> Result<Frame, String> {
@@ -1063,6 +1078,7 @@ fn handle_driver(d: &dyn Driver, m: &str, p: &Value) -> Result<Value, String> {
     let val = |v: Result<Value, serde_json::Error>| v.map_err(|e| e.to_string());
     match m {
         "alive" => Ok(json!(d.alive(h()?))),
+        "window_pid" => Ok(json!(d.window_pid(h()?)?)),
         "list" => val(serde_json::to_value(d.list(p["filter"].as_str())?)),
         "launch" => val(serde_json::to_value(d.launch(p["app"].as_str().unwrap_or(""), p["args"].as_str().unwrap_or(""))?)),
         "snapshot" => val(serde_json::to_value(d.snapshot(h()?, p["all"].as_bool().unwrap_or(false))?)),
@@ -1304,6 +1320,9 @@ mod tests {
         fn capture(&self, _: &str) -> Result<Frame, String> {
             Ok(self.frame.clone())
         }
+        fn window_pid(&self, h: &str) -> Result<u32, String> {
+            if h == "w1" { Ok(4242) } else { Err("window is gone".into()) }
+        }
     }
 
     /// A master's link to an agent serving `d` at the other end of a pipe of its own.
@@ -1311,10 +1330,10 @@ mod tests {
         wired_with(d, handle_driver)
     }
 
-    /// An agent of an older build: it knows neither `region_hash` nor `perform_settle`.
+    /// An agent of an older build: it knows neither `region_hash` nor `perform_settle` nor `window_pid`.
     fn older_agent(d: &dyn Driver, m: &str, p: &Value) -> Result<Value, String> {
         match m {
-            "region_hash" | "perform_settle" => Err(format!("unknown agent method '{m}'")),
+            "region_hash" | "perform_settle" | "window_pid" => Err(format!("unknown agent method '{m}'")),
             _ => handle_driver(d, m, p),
         }
     }
@@ -1400,6 +1419,18 @@ mod tests {
         assert_eq!(wait, Ok(json!(true)), "the reply after the pixels is read whole");
         assert_eq!(capture_call(&link, "w1"), Ok(frame));
         link.pipe.close_now();
+    }
+
+    #[test]
+    fn the_agent_names_the_process_of_its_window_and_an_older_one_is_told_apart() {
+        let link = wired(painted(odd_frame()));
+        assert_eq!(window_pid_call(&link, "w1"), Ok(4242));
+        assert_eq!(window_pid_call(&link, "w2"), Err("window is gone".into()));
+        link.pipe.close_now();
+        let old = wired_old(painted(odd_frame()));
+        let err = window_pid_call(&old, "w1").unwrap_err();
+        assert!(err.contains("older build") && err.contains("127.0.0.1:<port>"), "{err}");
+        old.pipe.close_now();
     }
 
     #[test]

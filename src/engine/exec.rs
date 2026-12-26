@@ -1635,13 +1635,50 @@ impl Engine {
             return Err(format!("aborted: target '{id}' was closed during user confirmation"));
         }
         self.lease(session, id)?;
-        let cur_host = d.page_host(h).unwrap_or_default();
+        let cur_host = d.page_scope(h).unwrap_or_default();
         if !cur_host.trim().eq_ignore_ascii_case(approved_host.trim()) {
             return Err(format!(
                 "aborted: page host changed during user confirmation (approved '{approved_host}', now '{cur_host}')"
             ));
         }
         Ok(())
+    }
+
+    /// Permission to run JavaScript on a live page; the scope the script must be bound to.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn authorize_eval<'a>(
+        &self,
+        session: u64,
+        elicit: Option<&Session>,
+        id: &str,
+        info: &TargetInfo,
+        d: &dyn Driver,
+        op_lock: &'a Mutex<()>,
+        guard: &mut Option<std::sync::MutexGuard<'a, ()>>,
+    ) -> Result<String, String> {
+        let h = info.handle.as_str();
+        let scope = d.page_scope(h).filter(|s| !s.is_empty()).ok_or("eval blocked: the page's URL names no site or app to allow")?;
+        if self.eval_allowed(&scope) {
+            return Ok(scope);
+        }
+        let app_page = crate::net::is_app_scope(&scope);
+        if app_page && info.kind != Kind::AppCdp {
+            return Err(format!("eval blocked: {scope} is not an http(s) page; allow it via: cua-mcp eval allow {scope}"));
+        }
+        let hint = format!("(or allow JS eval on this {} via: cua-mcp eval allow {scope})", if app_page { "app page" } else { "domain" });
+        let grant = super::auth::grant_place(info.kind, &scope, h);
+        let place = if app_page {
+            let port = h.split_once(':').map_or(h, |(port, _)| port);
+            let title = model::clip(&info.title, 60).replace('"', "'");
+            format!("{scope}, page \"{title}\" of the desktop app on 127.0.0.1:{port}")
+        } else {
+            scope.clone()
+        };
+        let msg = format!("Allow the agent to execute page JavaScript with your signed-in permissions on {place}?");
+        let sess = elicit.ok_or_else(|| format!("eval blocked {hint}"))?;
+        self.confirm_host(sess, &self.eval_grants, &grant, &msg, op_lock, guard).map_err(|e| format!("eval blocked: {e} {hint}"))?;
+        self.reverify_after_elicit(session, id, d, h, &scope)?;
+        Ok(scope)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1737,19 +1774,10 @@ impl Engine {
                 if !is_browser {
                     return Err("eval runs on browser/CDP targets (t*, u*, c*) only".into());
                 }
-                let host = if info.kind == Kind::Tab {
+                let scope = if info.kind == Kind::Tab {
                     None
                 } else {
-                    let host = d.page_host(h).filter(|s| !s.is_empty()).ok_or("eval requires an HTTP(S) host on live targets")?;
-                    if !self.eval_allowed(&host) {
-                        let hint = format!("(or allow JS eval on this domain via: cua-mcp eval allow {host})");
-                        let msg = format!("Allow the agent to execute page JavaScript with your signed-in permissions on {host}?");
-                        let sess = elicit.ok_or_else(|| format!("eval blocked {hint}"))?;
-                        self.confirm_host(sess, &self.eval_grants, &host, &msg, locks.op_lock, &mut locks.lock_guard)
-                            .map_err(|e| format!("eval blocked: {e} {hint}"))?;
-                        self.reverify_after_elicit(session, id, d, h, &host)?;
-                    }
-                    Some(host)
+                    Some(self.authorize_eval(session, elicit, id, info, d, locks.op_lock, &mut locks.lock_guard)?)
                 };
                 let wait = step.timeout_ms.unwrap_or(DEFAULT_EXPECT_MS);
                 let before = match &step.expect {
@@ -1757,7 +1785,7 @@ impl Engine {
                     _ => None,
                 };
                 let timeout = Duration::from_millis(step.timeout_ms.filter(|n| *n > 0).unwrap_or(15_000));
-                let value = d.eval_page(h, code, host.as_deref(), timeout)?;
+                let value = d.eval_page(h, code, scope.as_deref(), timeout)?;
                 if let Some(expect) = &step.expect {
                     let met = if let Some((r, hash)) = before {
                         Self::wait_pixel_changed(d, h, r, hash, Duration::from_millis(wait))?
@@ -1978,7 +2006,8 @@ impl Engine {
         // activeElement), plus CAPTCHA confirmation.
         let mut captcha_action = false;
         if is_browser {
-            let host = d.page_host(h).unwrap_or_default();
+            let host = d.page_scope(h).unwrap_or_default();
+            let place = super::auth::grant_place(info.kind, &host, h);
             let host_norm = host.trim().to_ascii_lowercase();
             if let Some(ref approved) = pw_granted_host
                 && *approved != host_norm
@@ -1994,7 +2023,7 @@ impl Engine {
                 DAction::Type { into, text, .. } => {
                     if into.is_none() && d.has_file_chooser(h) {
                         upload_files = Some(crate::web::parse_upload_paths(text)?);
-                    } else if into.is_some() || recording || !self.password_already_allowed(elicit, &host) {
+                    } else if into.is_some() || recording || !self.password_already_allowed(elicit, &place) {
                         match d.input_kind(h, into.as_deref()) {
                             InputKind::File => upload_files = Some(crate::web::parse_upload_paths(text)?),
                             InputKind::Password => is_pw = true,
@@ -2003,7 +2032,7 @@ impl Engine {
                     }
                 }
                 DAction::Key { .. } | DAction::KeyDown { .. }
-                    if (recording || !self.password_already_allowed(elicit, &host)) && d.input_kind(h, None) == InputKind::Password =>
+                    if (recording || !self.password_already_allowed(elicit, &place)) && d.input_kind(h, None) == InputKind::Password =>
                 {
                     is_pw = true;
                 }
@@ -2016,8 +2045,9 @@ impl Engine {
                 sensitive_input = true;
             }
             if let Some(files) = upload_files {
-                let host_label = if host.trim().is_empty() { info.app.clone() } else { host.clone() };
-                let host_key = host_label.trim().to_ascii_lowercase();
+                let host_label = if host.trim().is_empty() || crate::net::is_app_scope(&host) { info.app.clone() } else { host.clone() };
+                // Pages of different apps may have the same address.
+                let host_key = if host_label == host { host_label.trim().to_ascii_lowercase() } else { format!("{place} {host_label}").to_ascii_lowercase() };
                 if !self.upload_files_allowed(&files) {
                     let dir_hint = std::path::Path::new(&files[0])
                         .parent()
@@ -2062,7 +2092,7 @@ impl Engine {
                 }
             }
             if is_pw && pw_granted_host.as_deref() != Some(host_norm.as_str()) {
-                if self.require_auth_grant(elicit, &host, AuthScope::Password, Some((locks.op_lock, &mut locks.lock_guard)))? {
+                if self.require_auth_grant(elicit, &place, AuthScope::Password, Some((locks.op_lock, &mut locks.lock_guard)))? {
                     self.reverify_after_elicit(session, id, d, h, &host)?;
                 }
                 pw_granted_host = Some(host_norm);
@@ -2104,15 +2134,16 @@ impl Engine {
             Action::Key { chords } => {
                 for (idx, chord) in chords.iter().enumerate() {
                     if idx > 0 && is_browser {
-                        let cur_host = d.page_host(h).unwrap_or_default();
+                        let cur_host = d.page_scope(h).unwrap_or_default();
                         let cur_norm = cur_host.trim().to_ascii_lowercase();
-                        let already_allowed = self.password_already_allowed(elicit, &cur_host)
+                        let place = super::auth::grant_place(info.kind, &cur_host, h);
+                        let already_allowed = self.password_already_allowed(elicit, &place)
                             || pw_granted_host.as_deref() == Some(cur_norm.as_str());
                         if (recording || !already_allowed) && d.input_kind(h, None) == InputKind::Password {
                             sensitive_input = true;
                             if !already_allowed {
                                 let elicited = self
-                                    .require_auth_grant(elicit, &cur_host, AuthScope::Password, Some((locks.op_lock, &mut locks.lock_guard)))
+                                    .require_auth_grant(elicit, &place, AuthScope::Password, Some((locks.op_lock, &mut locks.lock_guard)))
                                     .map_err(|e| format!("{AFTER_PERFORM_PREFIX}{e}"))?;
                                 if elicited {
                                     self.reverify_after_elicit(session, id, d, h, &cur_host)

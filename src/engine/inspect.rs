@@ -367,6 +367,8 @@ impl Engine {
                 Err(e) if info.kind == Kind::User && (e.contains("BACKGROUND_TAB") || e.contains("background tabs")) => {
                     mirror_err = Some(e);
                 }
+                // A second capture of a stuck tab would only wait out the same timeout again.
+                Err(e) if e.contains("no answer in") || e.contains("timed out") => return Err(e),
                 Err(_) => {}
             }
         }
@@ -394,6 +396,7 @@ impl Engine {
                         let label = crate::net::host_of(&sess.url).unwrap_or_else(|| "unknown".into());
                         return Err(format!("refused to mirror background tab after navigation to non-allowlisted host ({label}) or origin mismatch; check session_sync_allowlist"));
                     }
+                    crate::log!("vision: {id} rendered through the mirror: {e}");
                     let web = self.driver(Kind::Tab)?;
                     let f = web.render_session(permit, &sess)?;
                     rendered_via_mirror = Some(host);
@@ -458,7 +461,7 @@ impl Engine {
             "block" => {
                 let url = arg_str(args, "url").map(str::trim).filter(|s| !s.is_empty());
                 let filter = arg_str(args, "filter").map(str::trim).filter(|s| !s.is_empty());
-                if url.is_some() || filter.is_some() {
+                if !lists_rules(url, filter) {
                     self.lease(sess.id, id)?;
                 }
                 d.net_block(&info.handle, url, filter).map(ToolOutput::text)
@@ -479,7 +482,7 @@ impl Engine {
                     }
                     None => None,
                 };
-                if url.is_some() || filter.is_some_and(|f| !f.eq_ignore_ascii_case("list")) {
+                if !lists_rules(url, filter) {
                     self.lease(sess.id, id)?;
                 }
                 let spec = super::NetMockSpec { url, method, status, headers, body, filter };
@@ -623,4 +626,9 @@ fn filter_text_by_find(full: &str, needle: &str) -> String {
     } else {
         out.join("\n")
     }
+}
+
+/// Whether a `net` block or mock call only shows the rules.
+fn lists_rules(url: Option<&str>, filter: Option<&str>) -> bool {
+    filter.map_or(url.is_none(), |f| f.eq_ignore_ascii_case("list"))
 }

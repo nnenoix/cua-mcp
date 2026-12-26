@@ -303,7 +303,7 @@ impl Config {
         if self.net_same_origin && tab_host.is_some_and(|t| normalize_host(t) == host) {
             return true;
         }
-        host_matches_list(&host, &self.net_allowlist, false)
+        host_matches_list(&host, &self.net_allowlist, true)
     }
 
     /// Strict opt-in allowlist for mirroring user cookies/storage into the hidden agent browser.
@@ -436,6 +436,52 @@ pub fn effective_host_burst_limit_from_disk(dir: &std::path::Path) -> usize {
         .unwrap_or(3)
 }
 
+fn read_config_map(path: &std::path::Path) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(serde_json::Map::new()),
+        Err(e) => return Err(format!("read {}: {e}", path.display())),
+    };
+    if raw.trim().is_empty() {
+        return Ok(serde_json::Map::new());
+    }
+    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    val.as_object().cloned().ok_or_else(|| format!("parse {}: root must be a JSON object", path.display()))
+}
+
+fn write_config_map(path: &std::path::Path, root: serde_json::Map<String, serde_json::Value>) -> Result<(), String> {
+    let out = serde_json::to_string_pretty(&serde_json::Value::Object(root)).map_err(|e| format!("serialize config: {e}"))?;
+    std::fs::write(path, format!("{out}\n")).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
+fn valid_allowlist_entry(clean: &str) -> bool {
+    if clean.is_empty() || clean.bytes().any(|b| b <= 0x20 || b == 0x7F || b"/\\?#@[]".contains(&b)) {
+        return false;
+    }
+    if clean == "*" || clean.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    if let Some((scheme, rest)) = clean.split_once(':') {
+        let valid_scheme = !scheme.is_empty()
+            && scheme.as_bytes()[0].is_ascii_alphabetic()
+            && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b));
+        let is_port = !rest.is_empty() && rest.len() <= 5 && rest.bytes().all(|b| b.is_ascii_digit());
+        if !valid_scheme || is_port || rest.contains(':') {
+            return false;
+        }
+        return rest.is_empty() || valid_host_pattern(rest);
+    }
+    valid_host_pattern(clean)
+}
+
+fn valid_host_pattern(h: &str) -> bool {
+    let bare = h.strip_prefix("*.").or_else(|| h.strip_prefix('.')).unwrap_or(h);
+    !bare.is_empty()
+        && !bare.starts_with('-')
+        && !bare.ends_with('-')
+        && bare.bytes().all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+}
+
 /// Persist `workers_limit` (`1..=12`) in `<dir>/config.json`, preserving all other keys.
 pub fn update_workers_limit(dir: &std::path::Path, n: usize) -> Result<usize, String> {
     if !(1..=12).contains(&n) {
@@ -443,30 +489,21 @@ pub fn update_workers_limit(dir: &std::path::Path, n: usize) -> Result<usize, St
     }
     let _ = std::fs::create_dir_all(dir);
     let path = dir.join("config.json");
-    let mut root: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let mut root = read_config_map(&path)?;
     root.insert("workers_limit".into(), serde_json::json!(n));
-    let out = serde_json::to_string_pretty(&serde_json::Value::Object(root)).map_err(|e| format!("serialize config: {e}"))?;
-    std::fs::write(&path, format!("{out}\n")).map_err(|e| format!("write {}: {e}", path.display()))?;
+    write_config_map(&path, root)?;
     Ok(n)
 }
 
 /// Add or remove a domain from a domain allowlist key in `<dir>/config.json`, preserving other keys.
 pub fn update_host_allowlist(dir: &std::path::Path, key: &str, domain: &str, add: bool) -> Result<Vec<String>, String> {
     let clean = normalize_host(domain);
-    if clean.is_empty() || clean.contains('/') || clean.contains(' ') {
+    if !valid_allowlist_entry(&clean) {
         return Err(format!("invalid domain '{domain}' (pass a hostname like arena.ai)"));
     }
     let _ = std::fs::create_dir_all(dir);
     let path = dir.join("config.json");
-    let mut root: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let mut root = read_config_map(&path)?;
     let mut list: Vec<String> = root
         .get(key)
         .and_then(|v| v.as_array())
@@ -480,8 +517,7 @@ pub fn update_host_allowlist(dir: &std::path::Path, key: &str, domain: &str, add
         list.retain(|d| normalize_host(d) != clean);
     }
     root.insert(key.into(), serde_json::json!(list));
-    let out = serde_json::to_string_pretty(&serde_json::Value::Object(root)).map_err(|e| format!("serialize config: {e}"))?;
-    std::fs::write(&path, format!("{out}\n")).map_err(|e| format!("write {}: {e}", path.display()))?;
+    write_config_map(&path, root)?;
     Ok(list)
 }
 
@@ -519,11 +555,7 @@ pub fn update_upload_allowlist(dir: &std::path::Path, folder: &str, add: bool) -
     let clean_low = clean.replace('/', "\\").trim_end_matches('\\').to_ascii_lowercase();
     let _ = std::fs::create_dir_all(dir);
     let path = dir.join("config.json");
-    let mut root: serde_json::Map<String, serde_json::Value> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
+    let mut root = read_config_map(&path)?;
     let mut list: Vec<String> = root
         .get("upload_allowlist")
         .and_then(|v| v.as_array())
@@ -537,8 +569,7 @@ pub fn update_upload_allowlist(dir: &std::path::Path, folder: &str, add: bool) -
         list.retain(|d| !d.replace('/', "\\").trim_end_matches('\\').eq_ignore_ascii_case(&clean_low));
     }
     root.insert("upload_allowlist".into(), serde_json::json!(list));
-    let out = serde_json::to_string_pretty(&serde_json::Value::Object(root)).map_err(|e| format!("serialize config: {e}"))?;
-    std::fs::write(&path, format!("{out}\n")).map_err(|e| format!("write {}: {e}", path.display()))?;
+    write_config_map(&path, root)?;
     Ok(list)
 }
 
@@ -677,6 +708,18 @@ mod tests {
         let raw: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap()).unwrap();
         assert_eq!(raw["hud"], false);
         assert_eq!(raw["workers_limit"], 8);
+
+        for bad in ["foo.com:443?x=1", "foo.com:443", "foo.com?x=1", "foo.com#h", "user@foo.com", "https://foo.com"] {
+            assert!(update_auth_allowlist(&dir, bad, true).is_err(), "{bad} must be rejected");
+        }
+        for good in ["*.arena.ai", "[::1]", "app:obsidian.md", "file:local", "data:"] {
+            assert!(update_host_allowlist(&dir, "eval_allowlist", good, true).is_ok(), "{good} must be accepted");
+        }
+
+        std::fs::write(dir.join("config.json"), "{broken json").unwrap();
+        assert!(update_workers_limit(&dir, 4).is_err());
+        assert!(update_auth_allowlist(&dir, "arena.ai", true).is_err());
+        assert_eq!(std::fs::read_to_string(dir.join("config.json")).unwrap(), "{broken json");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -38,6 +38,7 @@ pub mod menu;
 pub mod vfocus;
 mod actions;
 mod click_guard;
+mod pe;
 mod launch;
 mod uia;
 
@@ -248,6 +249,10 @@ fn focus_of(h: HWND) -> Option<HWND> {
 impl Driver for DesktopDriver {
     fn alive(&self, handle: &str) -> bool {
         win::hwnd_from(handle).is_some()
+    }
+
+    fn window_pid(&self, handle: &str) -> Result<u32, String> {
+        Some(win::content_pid(hwnd(handle)?)).filter(|&p| p != 0).ok_or_else(|| "window is gone".into())
     }
 
     fn take_note(&self, handle: &str) -> Option<String> {

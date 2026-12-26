@@ -5,6 +5,7 @@
 //! while still supporting real keyboard/mouse/drag/hotkey input and full pixel capture.
 
 pub mod isolate_env;
+mod pe;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};

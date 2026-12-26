@@ -37,12 +37,8 @@ impl WebDriver {
         Ok(())
     }
 
-    /// Fire-and-forget mouseMoved ahead of a discrete mousePressed/mouseReleased on live tabs so
-    /// Blink's 1 Hz background-tab BeginMainFrame throttle does not stall each move for 1000 ms.
+    /// Fire-and-forget mouseMoved: the awaited press or release after it flushes Blink's queue, throttled to 1 Hz in background tabs.
     fn mouse_moved_pipelined(&self, target: &str, pos: (f64, f64), btn: (&str, i64, i64), mods: Mods) -> Result<(), String> {
-        if !matches!(self.mode, WebMode::LiveCdp) {
-            return self.mouse(target, "mouseMoved", pos, btn, mods);
-        }
         let (cdp, sid, ps) = self.attach(target)?;
         let (x, y) = pos;
         let (button, buttons, count) = btn;
@@ -148,8 +144,8 @@ impl WebDriver {
         pts
     }
 
-    /// Move the pointer to `to`; on live user tabs or stealth mode, interpolate a short curved pointer path
-    /// from the last mouse position so hover/pointer-event listeners observe a continuous trajectory.
+    /// Move the pointer to `to` ahead of a press; on live user tabs or stealth mode, interpolate a short curved
+    /// pointer path from the last mouse position so pointer-event listeners observe a continuous trajectory.
     fn glide_mouse(&self, target: &str, to: (f64, f64), mods: Mods) -> Result<(), String> {
         if !self.is_live() && !self.cfg.stealth {
             return self.mouse(target, "mouseMoved", to, ("none", 0, 0), mods);
@@ -287,6 +283,11 @@ impl WebDriver {
             }
         }
         Ok(())
+    }
+
+    /// `edge` moves (first after the press, last before the release) are awaited: a native drag starts while the page handles them.
+    fn drag_moved(&self, target: &str, pos: (f64, f64), btn: (&str, i64, i64), mods: Mods, edge: bool) -> Result<(), String> {
+        if edge { self.mouse(target, "mouseMoved", pos, btn, mods) } else { self.mouse_moved_pipelined(target, pos, btn, mods) }
     }
 
     /// Build drag trajectory points `(pos, delay_ms)` + final release position + pre-release settle.
@@ -439,6 +440,9 @@ impl WebDriver {
             for (idx, ((ix, iy), delay)) in moves.iter().enumerate() {
                 let d = if idx + 1 == moves.len() { release_settle_ms } else { *delay };
                 push_ev(&mut events, "mouseMoved", *ix, *iy, b, bs, 0, d);
+                if idx == 0 || idx + 1 == moves.len() {
+                    sync_last(&mut events);
+                }
             }
             push_ev(&mut events, "mouseReleased", end_pos.0, end_pos.1, b, 0, 1, 0);
             let planned_ms: u64 = press_delay + release_settle_ms + moves.iter().map(|m| m.1).sum::<u64>();
@@ -457,8 +461,9 @@ impl WebDriver {
             if ps.data.lock().unwrap_or_else(|e| e.into_inner()).dialog.is_some() {
                 return Ok(());
             }
-            self.mouse_moved_pipelined(target, (*ix, *iy), (b, bs, 0), mods)?;
-            let d = if idx + 1 == moves.len() { release_settle_ms } else { *delay };
+            let last = idx + 1 == moves.len();
+            self.drag_moved(target, (*ix, *iy), (b, bs, 0), mods, idx == 0 || last)?;
+            let d = if last { release_settle_ms } else { *delay };
             if d > 0 {
                 std::thread::sleep(Duration::from_millis(d));
             }
@@ -483,7 +488,8 @@ impl WebDriver {
         let ps = self.page_state(target)?;
         let segs = (pts.len() - 1) as u64;
         let per_seg_ms = duration_ms.map(|ms| (ms / segs).max(8));
-        let mut moves: Vec<((f64, f64), u64)> = Vec::new();
+        // (point, delay, corner): Chrome merges moves a busy page has not taken yet, so the corners are awaited.
+        let mut moves: Vec<((f64, f64), u64, bool)> = Vec::new();
         for pair in pts.windows(2) {
             let ((x1, y1), (x2, y2)) = (pair[0], pair[1]);
             let dist = (x2 - x1).hypot(y2 - y1);
@@ -491,7 +497,7 @@ impl WebDriver {
             let delay = per_seg_ms.map(|ms| (ms / sub as u64).max(3)).unwrap_or(4);
             for k in 1..=sub {
                 let t = k as f64 / sub as f64;
-                moves.push(((x1 + (x2 - x1) * t, y1 + (y2 - y1) * t), delay));
+                moves.push(((x1 + (x2 - x1) * t, y1 + (y2 - y1) * t), delay, k == sub));
             }
         }
         let start = pts[0];
@@ -511,11 +517,17 @@ impl WebDriver {
             };
             push_ev(&mut events, "mouseMoved", start.0, start.1, "none", 0, 0, 0);
             push_ev(&mut events, "mousePressed", start.0, start.1, b, bs, 1, 6);
-            for ((ix, iy), delay) in &moves {
+            let mut synced = 0;
+            for (idx, ((ix, iy), delay, corner)) in moves.iter().enumerate() {
                 push_ev(&mut events, "mouseMoved", *ix, *iy, b, bs, 0, *delay);
+                if idx == 0 || *corner {
+                    sync_last(&mut events);
+                    synced += 1;
+                }
             }
             push_ev(&mut events, "mouseReleased", end.0, end.1, b, 0, 1, 0);
-            let planned_ms: u64 = 12 + moves.iter().map(|m| m.1).sum::<u64>();
+            // An inactive tab answers an awaited move about once a second.
+            let planned_ms: u64 = 12 + moves.iter().map(|m| m.1).sum::<u64>() + synced * 1000;
             let timeout = T_CALL.max(Duration::from_millis(planned_ms + 15_000));
             if self.mouse_batch(target, events, end, timeout)? {
                 self.hud_at(target, end.0, end.1, true, "штрих", last_rect);
@@ -525,11 +537,11 @@ impl WebDriver {
         self.mouse_moved_pipelined(target, start, ("none", 0, 0), mods)?;
         self.mouse(target, "mousePressed", start, (b, bs, 1), mods)?;
         std::thread::sleep(Duration::from_millis(6));
-        for ((ix, iy), delay) in moves {
+        for (idx, (pos, delay, corner)) in moves.into_iter().enumerate() {
             if ps.data.lock().unwrap_or_else(|e| e.into_inner()).dialog.is_some() {
                 return Ok(());
             }
-            self.mouse_moved_pipelined(target, (ix, iy), (b, bs, 0), mods)?;
+            self.drag_moved(target, pos, (b, bs, 0), mods, idx == 0 || corner)?;
             if delay > 0 {
                 std::thread::sleep(Duration::from_millis(delay));
             }
@@ -584,7 +596,7 @@ impl WebDriver {
                 return Ok(());
             }
         }
-        self.mouse_moved_pipelined(target, (x, y), (b, held | bs, 0), mods)?;
+        self.drag_moved(target, (x, y), (b, held | bs, 0), mods, true)?;
         self.mouse(target, "mouseReleased", (x, y), (b, held, 1), mods)
     }
 
@@ -1156,9 +1168,139 @@ fn format_scroll_note(b: ScrollInfo, a: ScrollInfo, cdx: f64, cdy: f64) -> Strin
     }
 }
 
+/// Have the extension await the last move of a `Cua.mouseBatch`: a busy page merges the ones that are not.
+fn sync_last(events: &mut [Value]) {
+    if let Some(ev) = events.last_mut() {
+        ev["sync"] = Value::from(true);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ScrollInfo, format_scroll_note};
+    use std::sync::Arc;
+    use std::thread::JoinHandle;
+
+    use super::super::Browser;
+    use super::*;
+    use crate::config::Config;
+
+    /// Tab "7" of a stealth driver over a loopback CDP peer, which returns the mouse events it got up
+    /// to the release and leaves those that `answers` turns down without a reply.
+    fn tab(mode: WebMode, mut answers: impl FnMut(&Value) -> bool + Send + 'static) -> (Arc<WebDriver>, JoinHandle<Vec<Value>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap().0;
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut events = Vec::new();
+            loop {
+                ws.get_ref().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let msg = ws.read().unwrap();
+                let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                let mut kind = req["params"]["type"].as_str().unwrap_or("").to_string();
+                let result = match req["method"].as_str().unwrap() {
+                    "Runtime.evaluate" => json!({"result": {"value": {"dpr": 1, "vw": 1280, "vh": 800}}}),
+                    "Input.dispatchMouseEvent" => {
+                        events.push(req["params"].clone());
+                        if !answers(&req["params"]) { continue; }
+                        if kind == "mouseMoved" {
+                            ws.get_ref().set_read_timeout(Some(Duration::from_millis(60))).unwrap();
+                            assert!(ws.read().is_err(), "the driver went on before the reply to {}", req["params"]);
+                        }
+                        json!({})
+                    }
+                    "Cua.mouseBatch" => {
+                        events.extend(req["params"]["events"].as_array().unwrap().iter().cloned());
+                        kind = events.last().unwrap()["type"].as_str().unwrap().to_string();
+                        json!({})
+                    }
+                    other => panic!("unexpected {other}"),
+                };
+                ws.send(tungstenite::Message::text(json!({"id": req["id"], "result": result}).to_string())).unwrap();
+                if kind == "mouseReleased" { return events; }
+            }
+        });
+        let d = WebDriver::with(Config { stealth: true, ..Config::default() }, mode);
+        let cdp = Cdp::connect(port, "/test", Duration::from_secs(5)).unwrap();
+        cdp.add_page("s", "7").data.lock().unwrap().context = Some(1);
+        d.sessions.lock().unwrap().insert("7".into(), "s".into());
+        *d.browser.lock().unwrap() = Some(Browser { chrome: None, cdp, keepalive: None });
+        (d, peer)
+    }
+
+    fn kinds(events: &[Value]) -> Vec<&str> {
+        events.iter().map(|e| e["type"].as_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn a_stealth_click_does_not_wait_for_its_pointer_moves() {
+        for mode in [WebMode::Agent, WebMode::LiveCdp, WebMode::AppCdp { port: 1, ws_path: "/test".into() }] {
+            let (d, peer) = tab(mode, |e| e["type"] != "mouseMoved");
+            let start = Instant::now();
+            d.click("7", &Pointer::Pixel(400.0, 300.0), Button::Left, 1, Mods::default()).unwrap();
+            let took = start.elapsed();
+            assert!(took < Duration::from_secs(1), "{took:?}");
+            let events = peer.join().unwrap();
+            let (moves, rest) = events.split_at(events.len() - 2);
+            assert!(moves.len() > 1 && moves.iter().all(|e| e["type"] == "mouseMoved"), "{events:?}");
+            assert_eq!(kinds(rest), ["mousePressed", "mouseReleased"]);
+        }
+    }
+
+    #[test]
+    fn a_drag_waits_only_for_its_first_and_last_moves() {
+        let mut after_press = false;
+        let (d, peer) = tab(WebMode::Agent, move |e| match e["type"].as_str() {
+            Some("mousePressed") => { after_press = true; true }
+            Some("mouseMoved") => std::mem::take(&mut after_press) || e["x"] == 300.0,
+            _ => true,
+        });
+        d.drag("7", &Pointer::Pixel(100.0, 200.0), &Pointer::Pixel(300.0, 200.0), Button::Left, Mods::default(), None, false).unwrap();
+        let events = peer.join().unwrap();
+        let kinds = kinds(&events);
+        assert_eq!(kinds[..2], ["mouseMoved", "mousePressed"]);
+        assert!(kinds.len() > 5 && kinds[2..kinds.len() - 1].iter().all(|k| *k == "mouseMoved"), "{kinds:?}");
+        assert_eq!(kinds.last(), Some(&"mouseReleased"));
+    }
+
+    #[test]
+    fn a_stroke_waits_for_every_corner() {
+        let corners = [(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (100.0, 200.0)];
+        let mut after_press = false;
+        let (d, peer) = tab(WebMode::Agent, move |e| match e["type"].as_str() {
+            Some("mousePressed") => { after_press = true; true }
+            // The peer checks that nothing arrives before it answers a move.
+            Some("mouseMoved") => std::mem::take(&mut after_press) || corners[1..].iter().any(|c| e["x"] == c.0 && e["y"] == c.1),
+            _ => true,
+        });
+        d.drag_path("7", &corners, Button::Left, Mods::default(), None).unwrap();
+        let events = peer.join().unwrap();
+        for c in &corners[1..] {
+            assert!(events.iter().any(|e| e["type"] == "mouseMoved" && e["x"] == c.0 && e["y"] == c.1), "{c:?}");
+        }
+        assert_eq!(kinds(&events).last(), Some(&"mouseReleased"));
+    }
+
+    #[test]
+    fn a_drag_sent_to_the_extension_in_one_batch_marks_the_moves_to_wait_for() {
+        let synced = |events: &[Value]| -> Vec<(f64, f64)> {
+            let press = events.iter().position(|e| e["type"] == "mousePressed").unwrap();
+            let marked = events.iter().enumerate().filter(|(_, e)| e["sync"] == true);
+            marked.inspect(|(i, e)| assert!(*i > press && e["type"] == "mouseMoved", "{e}")).map(|(_, e)| (e["x"].as_f64().unwrap(), e["y"].as_f64().unwrap())).collect()
+        };
+        let (d, peer) = tab(WebMode::LiveBridge(1), |_| true);
+        d.drag("7", &Pointer::Pixel(100.0, 200.0), &Pointer::Pixel(300.0, 200.0), Button::Left, Mods::default(), None, false).unwrap();
+        let events = peer.join().unwrap();
+        let first = events.iter().skip_while(|e| e["type"] != "mousePressed").nth(1).unwrap();
+        assert_eq!(synced(&events), [(first["x"].as_f64().unwrap(), first["y"].as_f64().unwrap()), (300.0, 200.0)]);
+        assert!(events.iter().filter(|e| e["type"] == "mouseMoved").count() > 4, "{events:?}");
+
+        let corners = [(100.0, 100.0), (200.0, 100.0), (200.0, 200.0), (100.0, 200.0)];
+        let (d, peer) = tab(WebMode::LiveBridge(1), |_| true);
+        d.drag_path("7", &corners, Button::Left, Mods::default(), None).unwrap();
+        let marked = synced(&peer.join().unwrap());
+        assert_eq!(marked[1..], corners[1..]);
+    }
 
     #[test]
     fn format_scroll_note_reports_movement_edges_and_lazy_load() {

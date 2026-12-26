@@ -28,6 +28,37 @@ pub(super) fn is_local_host(host: &str) -> bool {
     h == "localhost" || h == "127.0.0.1" || h == "::1"
 }
 
+/// A web host matches as `config::host_in_allowlist` does; a non-HTTP scope needs its own entry or `*`.
+fn scope_in_allowlist(scope: &str, list: &[String]) -> bool {
+    if !crate::net::is_app_scope(scope) {
+        return crate::config::host_in_allowlist(scope, list);
+    }
+    list.iter().map(|e| e.trim()).any(|e| e == "*" || e.eq_ignore_ascii_case(scope.trim()))
+}
+
+/// What a permission given by the user is bound to. Many apps share a scope such as `file:local`, so an answer about
+/// one also names the app: the CDP port in its `<port>:<page>` handle with the process that owns the port, or the
+/// profile of the user's browser.
+pub(super) fn grant_place(kind: super::Kind, scope: &str, handle: &str) -> String {
+    if !crate::net::is_app_scope(scope) {
+        return scope.to_string();
+    }
+    match (kind, crate::web::bridge_profile(handle)) {
+        (super::Kind::AppCdp, _) => {
+            let port = handle.split_once(':').map_or(handle, |(port, _)| port);
+            let owner = port.parse().ok().and_then(crate::web::app_cdp::listener_pid).map_or(String::new(), |pid| format!("/{pid}"));
+            format!("{scope} {port}{owner}")
+        }
+        (super::Kind::User, Some(profile)) => format!("{scope} profile p{profile}"),
+        _ => format!("{scope} {handle}"),
+    }
+}
+
+/// The scope in a `grant_place`; scopes hold no spaces.
+fn place_scope(place: &str) -> &str {
+    place.trim().split(' ').next().unwrap_or_default()
+}
+
 /// Release the target `op_lock` while waiting on user confirmation (`without_slot`), preventing
 /// worker-pool deadlock when other calls queue on the same target.
 pub(super) fn elicit_unlocked<'a>(
@@ -47,13 +78,13 @@ pub(super) fn elicit_unlocked<'a>(
 }
 
 impl Engine {
-    pub(super) fn eval_allowed(&self, host: &str) -> bool {
-        if crate::net::is_loopback_host(host) { return true; }
+    pub(super) fn eval_allowed(&self, scope: &str) -> bool {
+        if !crate::net::is_app_scope(scope) && crate::net::is_loopback_host(scope) { return true; }
         if self.watch_config {
             let list = crate::config::eval_env().unwrap_or_else(|| crate::config::read_string_list(&self.data_dir, "eval_allowlist"));
-            return crate::config::host_in_allowlist(host, &list);
+            return scope_in_allowlist(scope, &list);
         }
-        crate::config::host_in_allowlist(host, &self.cfg.eval_allowlist)
+        scope_in_allowlist(scope, &self.cfg.eval_allowlist)
     }
 
     pub(super) fn authorize_url<'a>(
@@ -174,10 +205,10 @@ impl Engine {
                 cache.0 = mtime;
             }
             if mtime.is_some() {
-                return crate::config::host_in_allowlist(host, &cache.1);
+                return scope_in_allowlist(host, &cache.1);
             }
         }
-        self.cfg.auth_allowed(host)
+        scope_in_allowlist(host, &self.cfg.auth_allowlist)
     }
 
     pub(super) fn upload_files_allowed(&self, files: &[String]) -> bool {
@@ -220,7 +251,7 @@ impl Engine {
         if host_key.is_empty() {
             return false;
         }
-        if is_local_host(&host_key) || self.auth_host_allowed(&host_key) {
+        if is_local_host(&host_key) || self.auth_host_allowed(place_scope(&host_key)) {
             return true;
         }
         let Some(sess) = elicit else { return false };
@@ -274,11 +305,11 @@ impl Engine {
                 )),
             };
         }
-        if scope == AuthScope::Password && !host_key.is_empty() && self.auth_host_allowed(&host_key) {
+        if scope == AuthScope::Password && !host_key.is_empty() && self.auth_host_allowed(place_scope(&host_key)) {
             return Ok(false);
         }
         let allow_hint = if scope == AuthScope::Password && !host_key.is_empty() {
-            format!(" (or allow this domain via: cua-mcp auth allow {host_key})")
+            format!(" (or allow this domain via: cua-mcp auth allow {})", place_scope(&host_key))
         } else {
             String::new()
         };

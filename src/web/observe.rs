@@ -6,18 +6,24 @@ use base64::Engine as _;
 use serde_json::{Value, json};
 
 use super::captcha::is_captcha_hint;
-use super::cdp::PageState;
-use super::{T_CALL, View, WebDriver, WebMode, js_str};
-use crate::engine::Frame;
+use super::cdp::{Cdp, PageState};
+use super::nav::timed_out;
+use super::{T_CALL, T_SETUP, View, WebDriver, WebMode, js_str};
+use crate::engine::{Frame, Kind};
 use crate::model::{Flags, RawElement, RawSnapshot, Rect, Role};
 
 fn capture_timeout(live: bool) -> Duration {
-    if live { Duration::from_millis(1500) } else { Duration::from_secs(20) }
+    // An inactive tab draws about once a second; the extension asks again until it does.
+    if live { Duration::from_secs(4) } else { Duration::from_secs(20) }
 }
 
 pub(super) fn cdp_clip_scale(cw: f64, ch: f64, dpr: f64, max_side: u32) -> f64 {
     let dpr = if dpr.is_finite() && dpr > 0.0 { dpr } else { 1.0 };
     1.0_f64.min(max_side.max(1) as f64 / (cw.max(ch).max(1.0) * dpr))
+}
+
+fn outside(vw: f64, vh: f64, dpr: f64) -> String {
+    format!("region is outside the {}x{} target", (vw * dpr).round() as u32, (vh * dpr).round() as u32)
 }
 
 fn element_rows(snapshot: &Value) -> impl Iterator<Item = &Vec<Value>> {
@@ -57,7 +63,7 @@ impl WebDriver {
             }
             ep
         };
-        let Ok(ctx) = self.context(&cdp, &sid, &ps) else { return };
+        let Ok(ctx) = self.context(&cdp, &sid, &ps, T_SETUP) else { return };
         // On LiveBridge (Native Messaging 1 MB limit + multi-hop IPC), keep the DOM walk budget tight
         // and record the epoch even on timeout so giant SPAs never stall every snapshot.
         let doc_timeout = if matches!(self.mode, WebMode::LiveBridge(_)) {
@@ -319,6 +325,40 @@ impl WebDriver {
         Ok(fp)
     }
 
+    /// Marks a timed-out call on a tab of the user's Chrome, the only kind with a mirror to render it.
+    fn background_tab(&self, e: String) -> String {
+        if self.kind() == Kind::User && timed_out(&e) { format!("BACKGROUND_TAB: {e}") } else { e }
+    }
+
+    /// The visual viewport of a page that tells it. A tab of the user's that gives no answer will not draw either.
+    fn read_viewport(&self, cdp: &Cdp, sid: &str) -> Result<Option<(f64, f64, f64, f64)>, String> {
+        match cdp.call(Some(sid), "Page.getLayoutMetrics", json!({}), Duration::from_secs(3)) {
+            Ok(m) => self.visual_viewport(&m),
+            Err(e) => match self.background_tab(e) {
+                e if e.starts_with("BACKGROUND_TAB:") => Err(e),
+                _ => Ok(None),
+            },
+        }
+    }
+
+    /// The size of what `capture` returns, given the viewport without scrollbars: only a live tab is shot without them.
+    fn frame_size(&self, vw: f64, vh: f64, view: Option<&super::View>) -> (f64, f64) {
+        match view {
+            Some(v) if !self.is_live() && vw >= 1.0 && vh >= 1.0 => (vw.max(v.vw), vh.max(v.vh)),
+            _ => (vw, vh),
+        }
+    }
+
+    /// `(page_x, page_y, width, height)` of the visual viewport in CSS pixels without scrollbars, if it is usable.
+    fn visual_viewport(&self, metrics: &Value) -> Result<Option<(f64, f64, f64, f64)>, String> {
+        let vp = &metrics["cssVisualViewport"];
+        let (Some(w), Some(h)) = (vp["clientWidth"].as_f64(), vp["clientHeight"].as_f64()) else { return Ok(None) };
+        if w >= 1.0 && h >= 1.0 {
+            return Ok(Some((vp["pageX"].as_f64().unwrap_or(0.0).max(0.0), vp["pageY"].as_f64().unwrap_or(0.0).max(0.0), w, h)));
+        }
+        if self.kind() == Kind::User { Err("BACKGROUND_TAB: viewport is 0x0".into()) } else { Ok(None) }
+    }
+
     pub(super) fn capture(&self, handle: &str) -> Result<Frame, String> {
         let t0 = Instant::now();
         let (cdp, sid, _) = self.attach(handle)?;
@@ -326,14 +366,8 @@ impl WebDriver {
         // Chromium's offscreen compositor path, capturing inactive tabs even in occluded or
         // minimized windows without opening a second window or stealing focus.
         let params = if self.is_live()
-            && let Ok(m) = cdp.call(Some(&sid), "Page.getLayoutMetrics", json!({}), Duration::from_secs(3))
-            && let Some(vp) = m.get("cssVisualViewport")
-            && let (Some(w), Some(h)) = (vp["clientWidth"].as_f64(), vp["clientHeight"].as_f64())
-            && w >= 1.0
-            && h >= 1.0
+            && let Some((x, y, w, h)) = self.read_viewport(&cdp, &sid)?
         {
-            let x = vp["pageX"].as_f64().unwrap_or(0.0).max(0.0);
-            let y = vp["pageY"].as_f64().unwrap_or(0.0).max(0.0);
             json!({
                 "format": "png",
                 "fromSurface": true,
@@ -346,13 +380,7 @@ impl WebDriver {
         let timeout = capture_timeout(self.is_live());
         let r = cdp
             .call(Some(&sid), "Page.captureScreenshot", params, timeout)
-            .map_err(|e| {
-                if self.is_live() && (e.contains("no answer in") || e.contains("timed out")) {
-                    format!("BACKGROUND_TAB: {e}")
-                } else {
-                    e
-                }
-            })?;
+            .map_err(|e| self.background_tab(e))?;
         let b64 = r["data"].as_str().ok_or("no screenshot data")?;
         let png = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
         let frame = crate::vision::decode_png(&png)?;
@@ -366,29 +394,17 @@ impl WebDriver {
     pub(super) fn capture_region(&self, handle: &str, region: crate::vision::Region) -> Result<(Frame, u32, u32), String> {
         let t0 = Instant::now();
         let (cdp, sid, _) = self.attach(handle)?;
-        let dpr = self.view(handle).ok().map_or(1.0, |v| v.dpr);
-        let (page_x, page_y, vw, vh) = cdp
-            .call(Some(&sid), "Page.getLayoutMetrics", json!({}), Duration::from_secs(3))
-            .ok()
-            .and_then(|m| {
-                let vp = m.get("cssVisualViewport")?;
-                let w = vp["clientWidth"].as_f64()?;
-                let h = vp["clientHeight"].as_f64()?;
-                (w >= 1.0 && h >= 1.0).then_some((
-                    vp["pageX"].as_f64().unwrap_or(0.0).max(0.0),
-                    vp["pageY"].as_f64().unwrap_or(0.0).max(0.0),
-                    w,
-                    h,
-                ))
-            })
-            .unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let view = self.view(handle).ok();
+        let dpr = view.as_ref().map_or(1.0, |v| v.dpr);
+        let (page_x, page_y, vw, vh) = self.read_viewport(&cdp, &sid)?.unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let (vw, vh) = self.frame_size(vw, vh, view.as_ref());
         let mut cx = (region.x as f64 / dpr).max(0.0);
         let mut cy = (region.y as f64 / dpr).max(0.0);
         let mut cw = (region.w as f64 / dpr).max(1.0);
         let mut ch = (region.h as f64 / dpr).max(1.0);
         if vw >= 1.0 && vh >= 1.0 {
             if cx >= vw || cy >= vh {
-                return Ok((self.capture(handle)?, 0, 0));
+                return Err(outside(vw, vh, dpr));
             }
             cw = cw.min((vw - cx).max(1.0));
             ch = ch.min((vh - cy).max(1.0));
@@ -404,13 +420,7 @@ impl WebDriver {
         let timeout = capture_timeout(self.is_live());
         let r = cdp
             .call(Some(&sid), "Page.captureScreenshot", params, timeout)
-            .map_err(|e| {
-                if self.is_live() && (e.contains("no answer in") || e.contains("timed out")) {
-                    format!("BACKGROUND_TAB: {e}")
-                } else {
-                    e
-                }
-            })?;
+            .map_err(|e| self.background_tab(e))?;
         let b64 = r["data"].as_str().ok_or("no screenshot data")?;
         let png = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|e| e.to_string())?;
         let frame = crate::vision::decode_png(&png)?;
@@ -437,24 +447,23 @@ impl WebDriver {
     ) -> Result<crate::engine::EncodedCrop, String> {
         let t0 = Instant::now();
         let (cdp, sid, _) = self.attach(handle)?;
-        let dpr = self.view(handle).ok().map_or(1.0, |v| v.dpr);
-        let metrics = cdp.call(Some(&sid), "Page.getLayoutMetrics", json!({}), Duration::from_secs(3))?;
-        let vp = metrics.get("cssVisualViewport").ok_or("no cssVisualViewport")?;
-        let vw = vp["clientWidth"].as_f64().filter(|w| *w >= 1.0).ok_or("bad viewport width")?;
-        let vh = vp["clientHeight"].as_f64().filter(|h| *h >= 1.0).ok_or("bad viewport height")?;
-        let page_x = vp["pageX"].as_f64().unwrap_or(0.0).max(0.0);
-        let page_y = vp["pageY"].as_f64().unwrap_or(0.0).max(0.0);
+        let view = self.view(handle).ok();
+        let dpr = view.as_ref().map_or(1.0, |v| v.dpr);
+        let metrics = cdp
+            .call(Some(&sid), "Page.getLayoutMetrics", json!({}), Duration::from_secs(3))
+            .map_err(|e| self.background_tab(e))?;
+        let (page_x, page_y, vw, vh) = self.visual_viewport(&metrics)?.ok_or("no usable viewport")?;
         let (cx, cy, cw, ch) = match region {
             Some(r) => {
+                let (vw, vh) = self.frame_size(vw, vh, view.as_ref());
                 let rx = (r.x as f64 / dpr).floor().max(0.0);
                 let ry = (r.y as f64 / dpr).floor().max(0.0);
                 if rx >= vw || ry >= vh {
-                    (0.0, 0.0, vw, vh)
-                } else {
-                    let rw = (r.w as f64 / dpr).ceil().max(1.0).min((vw - rx).max(1.0));
-                    let rh = (r.h as f64 / dpr).ceil().max(1.0).min((vh - ry).max(1.0));
-                    (rx, ry, rw, rh)
+                    return Err(outside(vw, vh, dpr));
                 }
+                let rw = (r.w as f64 / dpr).ceil().max(1.0).min((vw - rx).max(1.0));
+                let rh = (r.h as f64 / dpr).ceil().max(1.0).min((vh - ry).max(1.0));
+                (rx, ry, rw, rh)
             }
             None => (0.0, 0.0, vw, vh),
         };
@@ -469,13 +478,7 @@ impl WebDriver {
         let timeout = capture_timeout(self.is_live());
         let r = cdp
             .call(Some(&sid), "Page.captureScreenshot", params, timeout)
-            .map_err(|e| {
-                if self.is_live() && (e.contains("no answer in") || e.contains("timed out")) {
-                    format!("BACKGROUND_TAB: {e}")
-                } else {
-                    e
-                }
-            })?;
+            .map_err(|e| self.background_tab(e))?;
         let b64 = r["data"].as_str().ok_or("no screenshot data")?.to_string();
         let bytes = base64::engine::general_purpose::STANDARD.decode(&b64).map_err(|e| e.to_string())?;
         let (out_w, out_h) = jpeg_dimensions(&bytes).ok_or("could not parse jpeg dimensions")?;
@@ -602,8 +605,84 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Flags, element_rows, jpeg_dimensions, snapshot_elements};
+    use super::{Flags, WebDriver, WebMode, element_rows, jpeg_dimensions, snapshot_elements};
+    use crate::config::Config;
     use serde_json::json;
+
+    #[test]
+    fn only_the_users_tabs_are_sent_to_the_mirror() {
+        let metrics = |w: f64, h: f64| json!({"cssVisualViewport": {"clientWidth": w, "clientHeight": h, "pageX": -3.0, "pageY": 40.0}});
+        let late = "Page.captureScreenshot: no answer in 1500ms";
+        for (mode, user) in [(WebMode::Agent, false), (WebMode::AppCdp { port: 1, ws_path: "/test".into() }, false), (WebMode::LiveCdp, true)] {
+            let d = WebDriver::with(Config::default(), mode);
+            assert_eq!(d.visual_viewport(&metrics(800.0, 600.0)), Ok(Some((0.0, 40.0, 800.0, 600.0))));
+            assert_eq!(d.visual_viewport(&json!({})), Ok(None));
+            let empty = if user { Err("BACKGROUND_TAB: viewport is 0x0".to_string()) } else { Ok(None) };
+            assert_eq!(d.visual_viewport(&metrics(0.0, 0.0)), empty);
+            assert_eq!(d.background_tab(late.into()), if user { format!("BACKGROUND_TAB: {late}") } else { late.into() });
+            assert_eq!(d.background_tab("no screenshot data".into()), "no screenshot data");
+        }
+    }
+
+    /// A page of 800x600 at a ratio of 2 with a scrollbar 15 wide, or one that gives no answer about its layout. Returns the clips it was asked for.
+    fn page(mode: WebMode, drawn: bool) -> (std::sync::Arc<WebDriver>, std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>) {
+        let clips = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = clips.clone();
+        let d = super::super::peer_driver(mode, move |req, _| {
+            Some(match req["method"].as_str().unwrap() {
+                "Target.attachToTarget" => Ok(json!({"sessionId": "s1"})),
+                "Page.getFrameTree" => Ok(json!({"frameTree": {"frame": {"id": "main", "url": "https://a.test/"}}})),
+                "Page.createIsolatedWorld" => Ok(json!({"executionContextId": 1})),
+                "Runtime.evaluate" => Ok(json!({"result": {"value": {"dpr": 2, "vw": 815, "vh": 600}}})),
+                "Page.getLayoutMetrics" if !drawn => Err("timed out after 3000ms"),
+                "Page.getLayoutMetrics" => Ok(json!({"cssVisualViewport": {"clientWidth": 800, "clientHeight": 600, "pageX": 0, "pageY": 100}})),
+                "Page.captureScreenshot" => {
+                    log.lock().unwrap().push(req["params"]["clip"].clone());
+                    Err("no frame")
+                }
+                _ => Ok(json!({})),
+            })
+        });
+        (d, clips)
+    }
+
+    #[test]
+    fn a_region_outside_the_page_is_refused_the_same_way_everywhere() {
+        let region = |x, y, w, h| crate::vision::Region { x, y, w, h };
+        let app = || WebMode::AppCdp { port: 1, ws_path: "/test".into() };
+        // Only the frame of an agent's own tab shows the scrollbar.
+        for (mode, width) in [(WebMode::Agent, 1630), (app(), 1600), (WebMode::LiveCdp, 1600)] {
+            let (d, clips) = page(mode, true);
+            for r in [region(width, 0, 10, 10), region(0, 1200, 10, 10), region(5000, 5000, 10, 10)] {
+                let want = format!("region is outside the {width}x1200 target");
+                assert_eq!(d.capture_region("7", r).err().unwrap(), want);
+                assert_eq!(d.capture_crop_encoded("7", Some(r), 512).err().unwrap(), want);
+            }
+            assert!(clips.lock().unwrap().is_empty(), "nothing was shot");
+            // The edge pixel is inside, and a region that hangs over is cut.
+            for r in [region(width - 2, 1198, 100, 100), region(width - 2, 1198, 2, 2)] {
+                assert!(d.capture_region("7", r).err().unwrap().contains("no frame"));
+                assert!(d.capture_crop_encoded("7", Some(r), 512).err().unwrap().contains("no frame"));
+            }
+            for clip in clips.lock().unwrap().iter() {
+                assert_eq!([&clip["x"], &clip["y"], &clip["width"], &clip["height"]].map(|v| v.as_f64().unwrap()), [f64::from(width) / 2.0 - 1.0, 699.0, 1.0, 1.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_users_tab_without_a_layout_goes_to_the_mirror_and_another_page_is_still_shot() {
+        let region = crate::vision::Region { x: 0, y: 0, w: 10, h: 10 };
+        let (d, clips) = page(WebMode::LiveCdp, false);
+        for e in [d.capture("7").err(), d.capture_region("7", region).err(), d.capture_crop_encoded("7", None, 512).err()] {
+            let e = e.unwrap();
+            assert!(e.starts_with("BACKGROUND_TAB:"), "{e}");
+        }
+        assert!(clips.lock().unwrap().is_empty());
+        let (d, clips) = page(WebMode::AppCdp { port: 1, ws_path: "/test".into() }, false);
+        assert!(d.capture_region("7", region).err().unwrap().contains("no frame"));
+        assert_eq!(clips.lock().unwrap().len(), 1);
+    }
 
     #[test]
     fn snapshot_rows_borrow_the_payload_and_skip_malformed_entries() {
@@ -640,6 +719,6 @@ fn crop_scale_counts_device_pixels_once() {
         assert_eq!(cdp_clip_scale(400., 300., dpr, 1280), 1.);
     }
     assert_eq!(cdp_clip_scale(512., 300., f64::NAN, 256), 0.5);
-    assert_eq!(capture_timeout(true), Duration::from_millis(1500));
+    assert_eq!(capture_timeout(true), Duration::from_secs(4));
     assert_eq!(capture_timeout(false), Duration::from_secs(20));
 }

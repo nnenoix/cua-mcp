@@ -57,6 +57,7 @@ pub fn parse_cdp_port(spec: &str) -> Result<u16, String> {
     let host_clean = host.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
     let is_loopback = host_clean == "localhost" || host_clean.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback());
     if !is_loopback {
+        let host = host.rsplit('@').next().unwrap_or(host);
         return Err(format!("refused non-loopback CDP host '{host}'; only 127.0.0.1/localhost is allowed"));
     }
     let p: u16 = port_s.parse().map_err(|_| format!("invalid port in '{spec}'"))?;
@@ -288,18 +289,26 @@ pub fn endpoint_from_port_file(file: &Path, exe: &str) -> Option<DiscoveredEndpo
     probe_loopback(port, exe).ok().filter(|ep| ep.ws_path == ws_path)
 }
 
-/// Endpoints of `(exe, command line)` processes: each source probed once, each port listed once.
-fn endpoints_of(procs: impl IntoIterator<Item = (String, String)>, iso_root: &Path) -> Vec<DiscoveredEndpoint> {
-    let mut sources = HashSet::new();
-    let candidates: Vec<(PortSource, String)> = procs
+/// Port files of every isolated profile: they find an app whose command line cannot be read.
+fn profile_port_files(iso_root: &Path) -> Vec<(PortSource, String)> {
+    let mut files: Vec<(String, PathBuf)> = std::fs::read_dir(iso_root)
         .into_iter()
-        .filter_map(|(exe, cmd)| Some((port_source(&exe, &cmd, iso_root)?, exe)))
-        .filter(|(src, _)| sources.insert(src.clone()))
+        .flatten()
+        .flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().join("user-data").join(DEVTOOLS_ACTIVE_PORT)))
+        .filter(|(_, file)| file.is_file())
         .collect();
-    let mut ports = BTreeSet::new();
+    files.sort();
+    files.into_iter().map(|(app, file)| (PortSource::File(file), app)).collect()
+}
+
+/// Live endpoints of `candidates` in their order, found on demand: each source probed once, each port given once.
+fn live_endpoints(candidates: impl IntoIterator<Item = (PortSource, String)>, iso_root: &Path) -> impl Iterator<Item = DiscoveredEndpoint> {
+    let (mut sources, mut ports) = (HashSet::new(), BTreeSet::new());
     candidates
         .into_iter()
-        .filter_map(|(src, exe)| match src {
+        .filter(move |(src, _)| sources.insert(src.clone()))
+        .filter_map(move |(src, exe)| match src {
             PortSource::Fixed(p) => probe_loopback(p, &exe).ok(),
             PortSource::File(f) => {
                 let dir_ok = f.parent().is_some_and(|dir| is_canonically_inside(dir, iso_root));
@@ -307,15 +316,121 @@ fn endpoints_of(procs: impl IntoIterator<Item = (String, String)>, iso_root: &Pa
                 (dir_ok && file_ok).then(|| endpoint_from_port_file(&f, &exe)).flatten()
             }
         })
-        .filter(|ep| ports.insert(ep.port))
-        .collect()
+        .filter(move |ep| ports.insert(ep.port))
 }
 
-/// Scan running local processes (every session) for loopback CDP debug flags and probe each source.
+/// Endpoints of `(exe, command line)` processes, then of the isolated profiles.
+fn endpoints_of(procs: impl IntoIterator<Item = (String, String)>, iso_root: &Path) -> Vec<DiscoveredEndpoint> {
+    let from_procs = procs.into_iter().filter_map(|(exe, cmd)| Some((port_source(&exe, &cmd, iso_root)?, exe)));
+    live_endpoints(from_procs.chain(profile_port_files(iso_root)), iso_root).collect()
+}
+
+fn iso_root() -> PathBuf {
+    crate::desktop::isolate_env::profiles_root(&crate::config::data_dir_path())
+}
+
+/// Scan running local processes (every session) for loopback CDP debug flags, then our isolated profiles, and probe each source.
 pub fn discover_endpoints() -> Vec<DiscoveredEndpoint> {
-    let iso_root = crate::desktop::isolate_env::profiles_root(&crate::config::data_dir_path());
     let procs = crate::win::running_processes().into_iter().filter_map(|(pid, exe)| Some((exe, crate::win::command_line(pid)?)));
-    endpoints_of(procs, &iso_root)
+    endpoints_of(procs, &iso_root())
+}
+
+/// The app a WebView2 process draws for, by its command line.
+fn webview_host(cmdline: &str) -> Option<String> {
+    let args = cmdline_args(cmdline);
+    switch_value(&args, "webview-exe-name").filter(|v| !v.is_empty()).map(str::to_lowercase)
+}
+
+/// Whether a WebView2 process, by the `host` it names, is a part of the app `exe` that lies at `file`.
+fn draws_for(host: Option<String>, exe: &str, file: &str) -> bool {
+    // A Chromium app draws its own windows, so without a name the process is not taken for its part.
+    host.map_or_else(|| !crate::desktop::isolate_env::is_chromium_app(if file.is_empty() { exe } else { file }), |host| host == exe)
+}
+
+/// Processes that may hold the DevTools port of the window of `pid`: it, its ancestors of the same app, its descendants
+/// of the same app, then the rest of that app. Another app it merely started (a browser from a terminal) is not one of
+/// them. `webview_of` tells whether a WebView2 process is a part of its parent.
+fn app_processes(pid: u32, exes: &HashMap<u32, String>, links: &[(u32, u32)], webview_of: impl Fn(u32, u32) -> bool) -> Vec<u32> {
+    let same_app = |child: u32, parent: u32| match (exes.get(&child), exes.get(&parent)) {
+        (Some(c), Some(p)) => {
+            c == p
+                || matches!((c.as_str(), p.as_str()), ("steamwebhelper.exe", "steam.exe") | ("steamwebhelper", "steam"))
+                || c == "msedgewebview2.exe" && webview_of(child, parent)
+        }
+        _ => false,
+    };
+    let mut out = vec![pid];
+    let mut child = pid;
+    while let Some(&(_, parent)) = links.iter().find(|(p, _)| *p == child)
+        && !out.contains(&parent)
+        && same_app(child, parent)
+    {
+        out.push(parent);
+        child = parent;
+    }
+    let own: Vec<(u32, u32)> = links.iter().copied().filter(|&(child, parent)| same_app(child, parent)).collect();
+    for root in [pid, child] {
+        for p in crate::desktop::isolate_env::descendant_pids(root, &own) {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// The process listening on `port` of 127.0.0.1; None when Windows does not tell.
+#[cfg(windows)]
+pub(crate) fn listener_pid(port: u16) -> Option<u32> {
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetExtendedTcpTable(table: *mut core::ffi::c_void, size: *mut u32, sorted: i32, family: u32, class: u32, reserved: u32) -> u32;
+    }
+    const AF_INET: u32 = 2;
+    const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
+    const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
+    /// state, local address, local port, remote address, remote port, pid
+    const ROW: usize = 6;
+    let loopback = u32::from_ne_bytes([127, 0, 0, 1]);
+    let mut table: Vec<u32> = Vec::new();
+    // The table can grow between two calls.
+    for _ in 0..5 {
+        let mut size = (table.len() * 4) as u32;
+        match unsafe { GetExtendedTcpTable(table.as_mut_ptr().cast(), &mut size, 0, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0) } {
+            0 => {
+                let (&rows, table) = table.split_first()?;
+                let on_port = |r: &&[u32]| u16::from_be(r[2] as u16) == port && (r[1] == loopback || r[1] == 0);
+                let mut found: Vec<&[u32]> = table.chunks_exact(ROW).take(rows as usize).filter(on_port).collect();
+                // The exact address wins over the wildcard one.
+                found.sort_by_key(|r| r[1] == 0);
+                return found.first().map(|r| r[5]);
+            }
+            ERROR_INSUFFICIENT_BUFFER => table = vec![0; size.div_ceil(4) as usize + ROW * 8],
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+pub(crate) fn listener_pid(_port: u16) -> Option<u32> {
+    None
+}
+
+/// The live endpoint of the app that owns process `pid`. A fixed port of its command line may be held by another app, so the listener must be one of its processes.
+fn process_endpoint(pid: u32) -> Option<DiscoveredEndpoint> {
+    let iso_root = iso_root();
+    let exes: HashMap<u32, String> = crate::win::running_processes().into_iter().collect();
+    let webview_of = |view: u32, app: u32| {
+        let host = crate::win::command_line(view).and_then(|c| webview_host(&c));
+        exes.get(&app).is_some_and(|exe| draws_for(host, exe, &crate::win::process_path(app)))
+    };
+    let pids = app_processes(pid, &exes, &crate::win::processes_with_parents(), webview_of);
+    let sources = pids.iter().filter_map(|p| {
+        let exe = exes.get(p)?;
+        Some((port_source(exe, &crate::win::command_line(*p)?, &iso_root)?, exe.clone()))
+    });
+    live_endpoints(sources, &iso_root).find(|ep| listener_pid(ep.port).is_none_or(|p| pids.contains(&p)))
 }
 
 /// Multi-endpoint CDP driver for attached local Electron/CEF desktop applications.
@@ -404,6 +519,14 @@ impl AppCdpDriver {
             return Err(errs.join("; "));
         }
         Ok(out)
+    }
+
+    /// Attach only the app that owns process `pid` (of a window).
+    pub fn attach_process(&self, pid: u32) -> Result<Vec<TargetInfo>, String> {
+        let ep = process_endpoint(pid).ok_or(
+            "its app exposes no loopback CDP port; start it with target isolate (Chromium/Electron apps get a port there) or with --remote-debugging-port=<port> (Steam: -cef-enable-debugging)",
+        )?;
+        self.attach_endpoint(&ep).map_err(|e| format!("127.0.0.1:{}: {e}", ep.port))
     }
 }
 
@@ -514,6 +637,11 @@ impl Driver for AppCdpDriver {
     fn page_host(&self, handle: &str) -> Option<String> {
         let (port, tid) = Self::split(handle).ok()?;
         self.drv_for(port).ok()?.page_host(tid)
+    }
+
+    fn page_scope(&self, handle: &str) -> Option<String> {
+        let (port, tid) = Self::split(handle).ok()?;
+        self.drv_for(port).ok()?.page_scope(tid)
     }
 
     fn locator(&self, handle: &str, key: &str) -> Option<String> {
@@ -713,6 +841,93 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!((found[0].port, found[0].ws_path.as_str(), found[0].source_exe.as_str()), (port, "/devtools/browser/g1", "code.exe"));
         assert_eq!(port_source("code.exe", &renderer, &iso), None, "a child process has no debugging port");
+    }
+
+    #[test]
+    fn isolated_profiles_are_scanned_when_no_process_names_them() {
+        let data = scratch("profile scan");
+        let iso = crate::desktop::isolate_env::profiles_root(&data);
+        assert!(endpoints_of(Vec::new(), &iso).is_empty(), "no profile yet");
+        let port_file = |app: &str, port: u16, guid: &str| {
+            let profile = iso.join(app).join("user-data");
+            std::fs::create_dir_all(&profile).unwrap();
+            std::fs::write(profile.join(DEVTOOLS_ACTIVE_PORT), format!("{port}\n/devtools/browser/{guid}\n")).unwrap();
+        };
+        let (a, b) = (fake_devtools("a1", 1), fake_devtools("b1", 2));
+        port_file("slack", b, "b1");
+        port_file("obsidian", a, "a1");
+        port_file("code", closed_port(), "old");
+        port_file("notion", b, "reused");
+        std::fs::create_dir_all(iso.join("telegram").join("workdir")).unwrap();
+        std::fs::write(iso.join("stray.txt"), "x").unwrap();
+        let found: Vec<(u16, String)> = endpoints_of(Vec::new(), &iso).into_iter().map(|ep| (ep.port, ep.source_exe)).collect();
+        assert_eq!(found, [(a, "obsidian".to_string()), (b, "slack".to_string())], "dead and reused ports are refused");
+    }
+
+    #[test]
+    fn a_windows_app_is_its_process_same_app_ancestors_and_descendants() {
+        let exes: HashMap<u32, String> = [
+            (1, "explorer.exe"), (10, "code.exe"), (11, "code.exe"), (12, "code.exe"), (13, "node.exe"), (14, "electron.exe"),
+            (20, "steam.exe"), (21, "steamwebhelper.exe"), (22, "steamwebhelper.exe"), (30, "game.exe"),
+            (40, "teams.exe"), (41, "msedgewebview2.exe"), (42, "msedgewebview2.exe"),
+        ].map(|(p, e)| (p, e.to_string())).into();
+        let links = [(10, 1), (11, 10), (12, 11), (13, 11), (14, 13), (20, 1), (21, 20), (22, 21), (30, 20), (40, 1), (41, 40), (42, 41), (0, 0), (1, 999)];
+        let of = |pid| app_processes(pid, &exes, &links, |view, app| (view, app) == (41, 40));
+        assert_eq!(of(11), [11, 10, 12], "itself, the launcher of the same exe, then its own children, not what they started");
+        assert_eq!(of(21), [21, 20, 22], "Steam draws its windows in a helper of another name");
+        assert_eq!(of(30), [30], "a game is not Steam");
+        assert_eq!(of(20), [20, 21, 22]);
+        assert_eq!(of(40), [40, 41, 42], "a WebView2 app");
+        assert_eq!(of(42), [42, 41, 40]);
+    }
+
+    #[test]
+    fn helpers_beside_the_one_with_the_window_belong_to_the_app() {
+        let exes: HashMap<u32, String> =
+            [(1, "explorer.exe"), (20, "steam.exe"), (21, "steamwebhelper.exe"), (22, "steamwebhelper.exe"), (23, "game.exe"), (24, "steamwebhelper.exe")]
+                .map(|(p, e)| (p, e.to_string()))
+                .into();
+        let links = [(20, 1), (21, 20), (22, 20), (23, 20), (24, 21)];
+        let of = |pid| app_processes(pid, &exes, &links, |_, _| false);
+        assert_eq!(of(21), [21, 20, 24, 22], "the port is on 22, the window on 21");
+        assert_eq!(of(22), [22, 20, 21, 24]);
+        assert_eq!(of(23), [23]);
+    }
+
+    #[test]
+    fn a_webview_belongs_only_to_the_app_it_draws_for() {
+        let exes: HashMap<u32, String> = [(1, "code.exe"), (2, "msedgewebview2.exe"), (3, "msedgewebview2.exe"), (4, "notes.exe"), (5, "msedgewebview2.exe"), (6, "ms-teams.exe"), (7, "msedgewebview2.exe")]
+            .map(|(p, e)| (p, e.to_string()))
+            .into();
+        let links = [(2, 1), (3, 2), (4, 1), (5, 4), (7, 6)];
+        let cmds: HashMap<u32, &str> = [
+            (7, r#""C:\Edge\msedgewebview2.exe" --embedded-browser-webview=1 --webview-exe-name=ms-Teams.exe --webview-exe-version=1"#),
+        ].into();
+        let of = |pid| app_processes(pid, &exes, &links, |view, app| draws_for(cmds.get(&view).and_then(|c| webview_host(c)), &exes[&app], ""));
+        assert_eq!(of(2), [2, 3], "nothing says that it is a part of the editor");
+        assert_eq!(of(1), [1]);
+        assert_eq!(of(5), [5, 4], "an app of its own that shows a WebView2");
+        assert_eq!(of(6), [6, 7]);
+        assert_eq!(of(7), [7, 6]);
+        let foreign = |pid| app_processes(pid, &exes, &links, |_, app| draws_for(Some("other.exe".into()), &exes[&app], ""));
+        assert_eq!((foreign(5), foreign(7)), (vec![5], vec![7]), "a parent id Windows gave out again");
+        assert_eq!(of(1), [1], "the shell is not the apps started from it");
+        assert_eq!(of(777), [777], "a process that is gone");
+        assert_eq!(of(0), [0], "the idle process is its own parent");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_listener_of_a_loopback_port_is_found() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        assert_eq!(listener_pid(port), Some(std::process::id()));
+    }
+
+    #[test]
+    fn a_process_without_a_debugging_port_is_refused() {
+        let e = AppCdpDriver::new(Config::default()).attach_process(std::process::id()).unwrap_err();
+        assert!(e.contains("no loopback CDP port"), "{e}");
     }
 
     #[test]

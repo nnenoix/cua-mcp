@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::win;
+use super::pe::Pe;
 
 /// Single-instance Chromium / Electron executables that honor `--user-data-dir`.
 const CHROMIUM_APPS: &[&str] = &[
@@ -65,26 +66,75 @@ pub fn profiles_root(data_dir: &Path) -> PathBuf {
     data_dir.join("iso-profiles")
 }
 
-pub fn is_chromium_app(exe_name: &str) -> bool {
-    let lower = exe_name.to_ascii_lowercase();
-    CHROMIUM_APPS.contains(&lower.as_str())
+/// A Chromium browser or an Electron app, by what the file exports and imports. A name alone decides for a file that
+/// cannot be read and for browsers, whose launchers hold no engine.
+pub fn is_chromium_app(exe: &str) -> bool {
+    let (path, name) = (Path::new(exe), win::exe_name(exe).to_ascii_lowercase());
+    let known = CHROMIUM_APPS.contains(&name.as_str());
+    if known && BROWSER_FAMILY.contains(&name.as_str()) {
+        return true;
+    }
+    match Pe::open(path) {
+        Some(pe) => is_engine(pe, known) || squirrel_apps(path).iter().filter_map(|e| Pe::open(e)).any(|pe| is_engine(pe, known)),
+        None => known,
+    }
 }
 
-/// Split `args` into tokens respecting double quotes and stopping before an unquoted `--` separator.
+/// The main executable of Chromium or Electron, the ones sure to take `--user-data-dir` and `--remote-debugging-port`.
+/// All of Chromium's tools export `GetHandleVerifier`, and Firefox and Qt WebEngine use its sandbox too; only Electron
+/// adds libuv (in a `node.dll` before version 4), and only a browser links its `chrome_elf.dll`. A CEF program parses
+/// its arguments its own way, so it has to be `known`.
+fn is_engine(mut pe: Pe, known: bool) -> bool {
+    let dlls = pe.imports();
+    let links = |name: &str| dlls.iter().any(|d| d == name);
+    if links("libcef.dll") {
+        return known;
+    }
+    let electron = pe.exports("uv_run") || links("node.dll");
+    let browser = pe.exports("IsSandboxedProcess") && dlls.iter().any(|d| d.ends_with("_elf.dll"));
+    (electron || browser) && pe.exports("GetHandleVerifier")
+}
+
+/// Squirrel installs the app into `app-<version>` beside `Update.exe`; the exe next to them only starts it.
+fn squirrel_apps(exe: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (exe.parent(), exe.file_name()) else { return Vec::new() };
+    if !dir.join("Update.exe").is_file() {
+        return Vec::new();
+    }
+    let versions = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    versions.filter(|e| e.file_name().to_string_lossy().starts_with("app-")).map(|e| e.path().join(name)).collect()
+}
+
+/// Split `args` into tokens respecting Windows `\"` escaping, double quotes, and an unquoted `--` separator.
 fn flag_tokens(args: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut quoted = false;
     let mut open = false;
     let mut has_quote = false;
+    let mut backslashes = 0usize;
     for c in args.chars() {
         match c {
+            '\\' => {
+                backslashes += 1;
+                open = true;
+            }
             '"' => {
-                quoted = !quoted;
+                cur.extend(std::iter::repeat_n('\\', backslashes / 2));
                 open = true;
                 has_quote = true;
+                if backslashes.is_multiple_of(2) {
+                    quoted = !quoted;
+                } else {
+                    cur.push('"');
+                }
+                backslashes = 0;
             }
             c if c.is_whitespace() && !quoted => {
+                if backslashes > 0 {
+                    cur.extend(std::iter::repeat_n('\\', backslashes));
+                    backslashes = 0;
+                }
                 if open {
                     if !has_quote && cur == "--" {
                         return out;
@@ -95,10 +145,17 @@ fn flag_tokens(args: &str) -> Vec<String> {
                 }
             }
             c => {
+                if backslashes > 0 {
+                    cur.extend(std::iter::repeat_n('\\', backslashes));
+                    backslashes = 0;
+                }
                 cur.push(c);
                 open = true;
             }
         }
+    }
+    if backslashes > 0 {
+        cur.extend(std::iter::repeat_n('\\', backslashes));
     }
     if open && (has_quote || cur != "--") {
         out.push(cur);
@@ -154,7 +211,7 @@ pub fn plan(exe: &str, args: &str, another_instance_running: bool, data_dir: &Pa
     let name = win::exe_name(exe);
     let lower = name.to_ascii_lowercase();
     let root = profiles_root(data_dir).join(slug_of(&name));
-    let chromium = is_chromium_app(&lower);
+    let chromium = is_chromium_app(exe);
     let custom_profile = has_profile_flag(args);
 
     let mut out_args = args.to_string();
@@ -221,6 +278,22 @@ pub fn plan(exe: &str, args: &str, another_instance_running: bool, data_dir: &Pa
     };
 
     IsolatedPlan { args: out_args, env, browser_profile, dirs, note, devtools_port_file }
+}
+
+/// Processes started by `root` and by their children, nearest first.
+pub fn descendant_pids(root: u32, links: &[(u32, u32)]) -> Vec<u32> {
+    let mut tree = vec![root];
+    let mut at = 0;
+    while at < tree.len() {
+        for &(pid, ppid) in links {
+            if pid != 0 && ppid == tree[at] && !tree.contains(&pid) {
+                tree.push(pid);
+            }
+        }
+        at += 1;
+    }
+    tree.remove(0);
+    tree
 }
 
 fn check_other_instance(want: &str, procs: &[(u32, String)], links: &[(u32, u32)], own_pids: &mut HashSet<u32>) -> bool {
@@ -330,6 +403,7 @@ pub fn env_block(overrides: &[(String, String)]) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::pe;
     use super::*;
 
     #[test]
@@ -421,6 +495,89 @@ mod tests {
         }
     }
 
+    fn electron() -> Vec<u8> {
+        pe::synthetic(&["GetHandleVerifier", "IsSandboxedProcess", "napi_create_function", "uv_run"], &["KERNEL32.dll", "ffmpeg.dll"], &[], true)
+    }
+
+    /// An app folder with these files.
+    fn app_dir(name: &str, files: &[(&str, Vec<u8>)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("cua-iso-kind-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for (file, bytes) in files {
+            let p = dir.join(file);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, bytes).unwrap();
+        }
+        dir
+    }
+
+    fn detected(dir: &Path, exe: &str) -> bool {
+        is_chromium_app(&dir.join(exe).to_string_lossy())
+    }
+
+    #[test]
+    fn an_engine_is_known_by_its_own_exports_and_imports() {
+        let both = ["GetHandleVerifier", "IsSandboxedProcess"];
+        for (what, exports, imports, delayed, want) in [
+            ("Electron", &["GetHandleVerifier", "IsSandboxedProcess", "uv_run"][..], &["KERNEL32.dll"][..], &[][..], true),
+            ("Electron before 4", &both, &["node.dll", "KERNEL32.dll"], &[], true),
+            ("Chrome", &both, &["chrome_elf.dll", "KERNEL32.dll"], &[], true),
+            ("Edge", &both, &["msedge_elf.dll"], &[], true),
+            ("Firefox", &both, &["mozglue.dll"], &[], false),
+            ("QtWebEngineProcess", &both, &["Qt6WebEngineCore.dll"], &[], false),
+            ("chrome_proxy", &["GetHandleVerifier"], &["KERNEL32.dll"], &[], false),
+            ("Node.js", &["napi_create_function", "uv_run"], &["KERNEL32.dll"], &[], false),
+            ("a .NET service beside an Electron app", &["CLRJitAttachState", "DotNetRuntimeInfo"], &["KERNEL32.dll"], &[], false),
+            ("a CEF program", &both, &["libcef.dll"], &[], false),
+            ("a CEF program with its own elf", &both, &["chrome_elf.dll", "LIBCEF.dll"], &[], false),
+            ("a CEF program that loads it late", &both, &["chrome_elf.dll"], &["libcef.dll"], false),
+            ("a plain program", &[], &["KERNEL32.dll"], &[], false),
+        ] {
+            for wide in [true, false] {
+                let dir = app_dir("engine", &[
+                    ("My App.exe", pe::synthetic(exports, imports, delayed, wide)),
+                    ("chrome_100_percent.pak", vec![1]), ("v8_context_snapshot.bin", vec![1]), ("libcef.dll", vec![1]), ("resources/app.asar", vec![1]),
+                ]);
+                assert_eq!(detected(&dir, "My App.exe"), want, "{what}");
+                assert!(!detected(&dir, "missing.exe") && !detected(&dir, "resources/app.asar"));
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+        }
+        assert!(!is_chromium_app("Tool.exe") && is_chromium_app("Code.exe") && is_chromium_app(r"C:\none\Discord.exe"), "a bare name goes by the table");
+    }
+
+    #[test]
+    fn a_readable_file_is_not_judged_by_its_name() {
+        let plain = || pe::synthetic(&[], &["mscoree.dll"], &[], true);
+        let cef = || pe::synthetic(&["GetHandleVerifier"], &["libcef.dll"], &[], true);
+        let dir = app_dir("names", &[
+            ("claude.exe", plain()), ("code.exe", electron()), ("spotify.exe", cef()), ("other.exe", cef()), ("opera.exe", plain()), ("cursor.exe", b"#!/bin/sh".to_vec()),
+        ]);
+        assert!(!detected(&dir, "claude.exe"), "a command line tool with the name of the app");
+        assert!(detected(&dir, "code.exe"));
+        assert!(detected(&dir, "spotify.exe") && !detected(&dir, "other.exe"), "a CEF app known to take the flags");
+        assert!(detected(&dir, "opera.exe"), "a launcher of a browser");
+        assert!(detected(&dir, "cursor.exe") && detected(&dir, "slack.exe"), "nothing to read");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_squirrel_stub_counts_as_the_app_it_starts() {
+        let stub = || pe::synthetic(&[], &["KERNEL32.dll"], &[], true);
+        let dir = app_dir("squirrel", &[("Chat.exe", stub()), ("app-1.2.3/Chat.exe", electron()), ("Other.exe", stub())]);
+        assert!(!detected(&dir, "Chat.exe"), "without Update.exe the folder is no Squirrel install");
+        std::fs::write(dir.join("Update.exe"), stub()).unwrap();
+        assert!(detected(&dir, "Chat.exe"));
+        assert!(!detected(&dir, "Other.exe") && !detected(&dir, "Update.exe"));
+
+        let data = Path::new(r"C:\data\cua");
+        let p = plan(&dir.join("Chat.exe").to_string_lossy(), "", false, data);
+        assert!(p.args.contains("--user-data-dir=") && p.args.contains("--remote-debugging-port=0"), "{}", p.args);
+        assert_eq!(p.devtools_port_file, Some(profiles_root(data).join("chat").join("user-data").join("DevToolsActivePort")));
+        assert!(p.browser_profile.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn launch_note_adds_the_cdp_port_to_the_isolation_note() {
         let dir = Path::new(r"C:\data");
@@ -456,6 +613,7 @@ mod tests {
             r#""C:\proj\user-data-dir\notes.md""#,
             r#""C:\proj\remote-debugging-guide.md""#,
             r#""C:\proj\--new-window.txt""#,
+            r#""C:\proj\" --user-data-dir=D:\x"#,
             r"-- --user-data-dir=D:\x --remote-debugging-port=9222 --new-window",
         ] {
             let p = plan(code, args, false, dir);
@@ -464,6 +622,9 @@ mod tests {
             assert!(p.args.contains("--new-window"), "{args} -> {}", p.args);
             assert!(p.devtools_port_file.is_some(), "{args}");
         }
+        // Even backslashes (`\\"`) close the quote, so a real `--user-data-dir` afterwards IS honored.
+        let explicit = plan(code, r#""C:\proj\\" --user-data-dir=D:\x"#, false, dir);
+        assert_eq!(explicit.args.matches("--user-data-dir=").count(), 1, "{}", explicit.args);
         // Quoted path with embedded `-workdir` must not suppress Telegram workdir isolation.
         let tg = plan(r"C:\Tools\Telegram.exe", r#""C:\my -workdir\file.txt""#, false, dir);
         assert!(tg.args.contains("-workdir "), "{}", tg.args);

@@ -33,6 +33,10 @@ use crate::model::{RawSnapshot, Rect};
 
 const AGENT_JS: &str = include_str!("agent.js");
 const T_CALL: Duration = Duration::from_secs(15);
+/// Limit for each call that prepares a tab (domains, frame tree, isolated world).
+const T_SETUP: Duration = Duration::from_secs(5);
+/// How long the other steps of the same operation fail at once after a tab did not answer its setup.
+const STALL_COOLDOWN: Duration = Duration::from_secs(2);
 const NAV_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long the user has to click Allow when cua-mcp connects to their Chrome.
 const USER_ALLOW_WAIT: Duration = Duration::from_secs(60);
@@ -95,6 +99,21 @@ pub struct WebDriver {
     archived: Mutex<HashMap<String, cdp::ArchivedPage>>,
     /// Per-target concise feedback from the last `perform` call (e.g. scroll position telemetry).
     action_notes: Mutex<HashMap<String, String>>,
+    /// Tabs that did not answer their setup calls, and when.
+    stalled: Mutex<HashMap<String, Instant>>,
+}
+
+fn dialog_error(d: &cdp::Dialog) -> String {
+    format!("a page dialog is open ({}: {}); click its OK or Cancel element first", d.kind, d.message)
+}
+
+/// A call made to prepare a page. An open alert blocks the page until it is answered; that is not a stall.
+fn setup_call(cdp: &Cdp, sid: &str, ps: &PageState, method: &str, params: Value, limit: Duration) -> Result<Value, String> {
+    let dialog = || ps.data.lock().unwrap_or_else(|e| e.into_inner()).dialog.clone();
+    match cdp.call_unless(Some(sid), method, params, limit, || dialog().is_some() || crate::workers::is_cancelled())? {
+        Some(r) => Ok(r),
+        None => Err(dialog().map_or("request cancelled".into(), |d| dialog_error(&d))),
+    }
 }
 
 fn eval_value(mut reply: Value) -> Value {
@@ -182,6 +201,7 @@ impl WebDriver {
             mirrors: Mutex::new(HashSet::new()),
             archived: Mutex::new(HashMap::new()),
             action_notes: Mutex::new(HashMap::new()),
+            stalled: Mutex::new(HashMap::new()),
         });
         if matches!(mode, WebMode::LiveBridge(_)) && cfg.bridge_detach_secs > 0 {
             let weak = Arc::downgrade(&d);
@@ -207,15 +227,20 @@ impl WebDriver {
         self.archived.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
         self.last_use.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
         self.action_notes.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
+        self.stalled.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
         let sid = self.sessions.lock().unwrap_or_else(|e| e.into_inner()).remove(handle);
-        if let (Some(sid), Some(cdp)) = (&sid, closed_on) {
+        if let Some(cdp) = closed_on {
             // A successful close need not be followed by a separate detach event.
-            cdp.forget_session(sid);
-        } else if let Some(sid) = sid {
+            if let Some(sid) = &sid { cdp.forget_session(sid); }
+            cdp.take_detached(handle);
+        } else {
             let cdp = self.browser.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|b| b.cdp.clone());
-            if let Some(cdp) = cdp.filter(|c| c.page(&sid).is_some()) {
-                let _ = cdp.call(None, "Target.detachFromTarget", json!({"sessionId": sid}), T_CALL);
-                cdp.forget_session(&sid);
+            if let Some(cdp) = cdp {
+                if let Some(sid) = sid.filter(|s| cdp.page(s).is_some()) {
+                    let _ = cdp.call(None, "Target.detachFromTarget", json!({"sessionId": sid}), T_CALL);
+                    cdp.forget_session(&sid);
+                }
+                cdp.take_detached(handle);
             }
         }
         // Only the map and this call may hold the lock. A waiting attach must keep the same mutex.
@@ -223,6 +248,10 @@ impl WebDriver {
         if Arc::strong_count(&tlock) == 2 {
             locks.remove(handle);
         }
+    }
+
+    fn keep_history(&self, tid: &str, snap: cdp::ArchivedPage) {
+        cdp::keep_page(&mut self.archived.lock().unwrap_or_else(|e| e.into_inner()), tid, snap);
     }
 
     fn target_lock(&self, tid: &str) -> Arc<Mutex<()>> {
@@ -278,15 +307,7 @@ impl WebDriver {
                         let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
                         (d.context, d.archive())
                     };
-                    {
-                        let mut arch = self.archived.lock().unwrap_or_else(|e| e.into_inner());
-                        if arch.len() >= 64
-                            && let Some(old_k) = arch.keys().next().cloned()
-                        {
-                            arch.remove(&old_k);
-                        }
-                        arch.insert(tid.clone(), snap);
-                    }
+                    self.keep_history(&tid, snap);
                     if let Some(ctx) = ctx {
                         let _ = cdp.call(
                             Some(&sid),
@@ -340,7 +361,7 @@ impl WebDriver {
     /// Connect to the user's browser by tunneling full CDP through the connected MV3 extension.
     pub fn user_bridge(cfg: Config) -> Result<Arc<WebDriver>, String> {
         let link = bridge::current().ok_or("MV3 bridge disconnected")?;
-        let d = WebDriver::with(cfg, WebMode::LiveBridge(link.link_id));
+        let d = WebDriver::with(cfg, WebMode::LiveBridge(link.link_id()));
         d.cdp()?;
         Ok(d)
     }
@@ -408,8 +429,20 @@ impl WebDriver {
         } else {
             false
         };
-        *g = None;
-        self.sessions.lock().unwrap().clear();
+        let lost = g.take();
+        let sessions = std::mem::take(&mut *self.sessions.lock().unwrap());
+        if let Some(old) = lost.filter(|_| matches!(self.mode, WebMode::LiveBridge(_))) {
+            // The tabs outlive the extension worker, and so do their console and network logs.
+            for (tid, sid) in sessions {
+                if let Some(ps) = old.cdp.page(&sid) {
+                    self.keep_history(&tid, ps.data.lock().unwrap_or_else(|e| e.into_inner()).archive());
+                }
+            }
+            // Last, as the old reader may still move a page there.
+            for (tid, page) in old.cdp.take_all_detached() {
+                self.keep_history(&tid, page);
+            }
+        }
         match self.mode {
             WebMode::LiveBridge(id) => {
                 let link = bridge::link_by_id(id).filter(|l| l.supports_cdp()).ok_or("MV3 CDP bridge is not connected")?;
@@ -533,6 +566,9 @@ impl WebDriver {
         let cdp = self.cdp()?;
         let tlock = self.target_lock(target);
         let _tg = tlock.lock().unwrap();
+        if self.stalled.lock().unwrap().get(target).is_some_and(|t| t.elapsed() < STALL_COOLDOWN) {
+            return Err(format!("page is not responding: no answer in {}ms", T_SETUP.as_millis()));
+        }
         self.last_use.lock().unwrap().insert(target.to_string(), Instant::now());
         if let Some(sid) = self.sessions.lock().unwrap().get(target).cloned()
             && let Some(ps) = cdp.page(&sid)
@@ -541,16 +577,20 @@ impl WebDriver {
                 }
         let r = cdp
             .call(None, "Target.attachToTarget", json!({"targetId": target, "flatten": true}), T_CALL)
-            .map_err(|e| if e.contains("No target with given id") { cdp::TAB_CLOSED.to_string() } else { e })?;
+            .map_err(|e| if e.contains("No target with given id") { cdp::TAB_CLOSED.to_string() } else { e })
+            .inspect_err(|e| self.note_stall(target, e))?;
         let sid = r["sessionId"].as_str().ok_or("attach: no session")?.to_string();
-        let ps = cdp.add_page(&sid, target);
+        // Before the page exists: one detached right away leaves an empty archive there.
         let saved = self.archived.lock().unwrap_or_else(|e| e.into_inner()).remove(target);
+        let saved = cdp.take_detached(target).or(saved);
+        let ps = cdp.add_page(&sid, target);
         let had_history = saved.is_some();
         if let Some(saved) = saved {
             ps.data.lock().unwrap_or_else(|e| e.into_inner()).restore(saved);
         }
         // Until setup succeeds, no entry in sessions owns this debugger attachment.
-        let rollback = |_: &String| {
+        let rollback = |e: &String| {
+            self.note_stall(target, e);
             let _ = cdp.send_pipelined(None, "Target.detachFromTarget", json!({"sessionId": sid}));
             cdp.forget_session(&sid);
             self.last_use.lock().unwrap().remove(target);
@@ -559,7 +599,7 @@ impl WebDriver {
                 self.archived.lock().unwrap_or_else(|e| e.into_inner()).insert(target.into(), history);
             }
         };
-        cdp.call(Some(&sid), "Page.enable", json!({}), T_CALL).inspect_err(rollback)?;
+        cdp.call(Some(&sid), "Page.enable", json!({}), T_SETUP).inspect_err(rollback)?;
         // Keep Runtime.enable lazy by default on both agent (t*) and user (u*) tabs to avoid the V8
         // console/Error.stack CDP anti-bot detection; Runtime.enable activates on observe mode=console.
         let _ = cdp.send_pipelined(Some(&sid), "Network.enable", json!({"maxTotalBufferSize": 25_000_000, "maxResourceBufferSize": 10_000_000}));
@@ -615,19 +655,53 @@ impl WebDriver {
             "Target.setAutoAttach",
             json!({"autoAttach": true, "waitForDebuggerOnStart": false, "flatten": true}),
         );
-        let ft = cdp.call(Some(&sid), "Page.getFrameTree", json!({}), T_CALL).inspect_err(rollback)?;
+        let ft = setup_call(&cdp, &sid, &ps, "Page.getFrameTree", json!({}), T_SETUP).inspect_err(rollback)?;
         {
             let mut d = ps.data.lock().unwrap();
-            d.main_frame = ft["frameTree"]["frame"]["id"].as_str().unwrap_or("").to_string();
-            d.url = ft["frameTree"]["frame"]["url"].as_str().unwrap_or("").to_string();
+            // A navigation event that got here first is newer than this answer.
+            if d.main_frame.is_empty() {
+                d.main_frame = ft["frameTree"]["frame"]["id"].as_str().unwrap_or("").to_string();
+                d.url = ft["frameTree"]["frame"]["url"].as_str().unwrap_or("").to_string();
+            }
             d.runtime_enabled = false;
+        }
+        if had_history {
+            self.sync_fetch_interception(&cdp, &sid, &ps, T_SETUP).inspect_err(rollback)?;
+            let metrics = ps.data.lock().unwrap().metrics.clone();
+            if let Some(m) = metrics {
+                let touch = json!({"enabled": m["mobile"]});
+                let _ = cdp.send_pipelined(Some(&sid), "Emulation.setDeviceMetricsOverride", m);
+                let _ = cdp.send_pipelined(Some(&sid), "Emulation.setTouchEmulationEnabled", touch);
+            }
         }
         self.sessions.lock().unwrap().insert(target.to_string(), sid.clone());
         Ok((cdp, sid, ps))
     }
 
-    /// The isolated world with the agent installed; recreated after navigations.
-    fn context(&self, cdp: &Cdp, sid: &str, ps: &PageState) -> Result<i64, String> {
+    fn note_stall(&self, target: &str, e: &str) {
+        if nav::timed_out(e) {
+            self.stalled.lock().unwrap().insert(target.to_string(), Instant::now());
+        }
+    }
+
+    /// Give up a debugger session whose page does not answer; the next operation attaches afresh.
+    fn drop_stalled(&self, cdp: &Cdp, sid: &str, ps: &PageState) {
+        let target = ps.data.lock().unwrap_or_else(|e| e.into_inner()).target_id.clone();
+        let tlock = self.target_lock(&target);
+        let _tg = tlock.lock().unwrap_or_else(|e| e.into_inner());
+        // Another caller may have given this session up already and attached anew.
+        if self.sessions.lock().unwrap().get(&target).is_none_or(|s| s != sid) { return; }
+        self.stalled.lock().unwrap().insert(target.clone(), Instant::now());
+        // Readers take the history of a tab without a session, so it has to be there first.
+        self.keep_history(&target, ps.data.lock().unwrap_or_else(|e| e.into_inner()).archive());
+        self.sessions.lock().unwrap().remove(&target);
+        let _ = cdp.send_pipelined(None, "Target.detachFromTarget", json!({"sessionId": sid}));
+        cdp.forget_session(sid);
+    }
+
+    /// The isolated world with the agent installed; recreated after navigations. `limit` bounds
+    /// each setup call: a full `T_SETUP` without an answer also drops the session.
+    fn context(&self, cdp: &Cdp, sid: &str, ps: &PageState, limit: Duration) -> Result<i64, String> {
         for _ in 0..2 {
             let (frame, epoch) = {
                 let d = ps.data.lock().unwrap();
@@ -635,7 +709,11 @@ impl WebDriver {
                 if let Some(c) = d.context { return Ok(c); }
                 (d.main_frame.clone(), d.contexts_epoch)
             };
-            let installed = self.install_context(cdp, sid, frame);
+            let installed = self.install_context(cdp, sid, ps, frame, limit);
+            if limit >= T_SETUP && installed.as_ref().is_err_and(|e| nav::timed_out(e)) {
+                self.drop_stalled(cdp, sid, ps);
+                return installed;
+            }
             let mut d = ps.data.lock().unwrap();
             if d.closed { return Err(cdp::TAB_CLOSED.into()); }
             // Navigation can invalidate the world while Runtime.evaluate is still in flight.
@@ -647,16 +725,17 @@ impl WebDriver {
         Err("page navigated during agent installation".into())
     }
 
-    fn install_context(&self, cdp: &Cdp, sid: &str, frame: String) -> Result<i64, String> {
+    fn install_context(&self, cdp: &Cdp, sid: &str, ps: &PageState, frame: String, limit: Duration) -> Result<i64, String> {
+        let call = |method: &str, params: Value| setup_call(cdp, sid, ps, method, params, limit);
         let frame = if frame.is_empty() {
-            let ft = cdp.call(Some(sid), "Page.getFrameTree", json!({}), T_CALL)?;
+            let ft = call("Page.getFrameTree", json!({}))?;
             ft["frameTree"]["frame"]["id"].as_str().unwrap_or("").to_string()
         } else {
             frame
         };
-        let r = cdp.call(Some(sid), "Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "", "grantUniveralAccess": true}), T_CALL)?;
+        let r = call("Page.createIsolatedWorld", json!({"frameId": frame, "worldName": "", "grantUniveralAccess": true}))?;
         let ctx = r["executionContextId"].as_i64().ok_or("no isolated world")?;
-        let r = cdp.call(Some(sid), "Runtime.evaluate", json!({"expression": AGENT_JS, "contextId": ctx, "returnByValue": true}), T_CALL)?;
+        let r = call("Runtime.evaluate", json!({"expression": AGENT_JS, "contextId": ctx, "returnByValue": true}))?;
         if let Some(ex) = r.get("exceptionDetails") {
             return Err(format!("page agent failed: {}", ex["exception"]["description"].as_str().unwrap_or("?")));
         }
@@ -677,9 +756,9 @@ impl WebDriver {
         let mut last_err = String::new();
         for _ in 0..4 {
             if let Some(d) = ps.data.lock().unwrap().dialog.clone() {
-                return Err(format!("a page dialog is open ({}: {}); click its OK or Cancel element first", d.kind, d.message));
+                return Err(dialog_error(&d));
             }
-            let ctx = self.context(&cdp, &sid, &ps)?;
+            let ctx = self.context(&cdp, &sid, &ps, T_SETUP)?;
             let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(200));
             match cdp.call(Some(&sid), "Runtime.evaluate", json!({"expression": expr, "contextId": ctx, "returnByValue": true, "awaitPromise": await_promise}), left) {
                 Ok(r) => {
@@ -694,6 +773,7 @@ impl WebDriver {
                     }
                     return Ok(eval_value(r));
                 }
+                Err(e) if nav::timed_out(&e) => return Err(e),
                 Err(e) if (e.contains("context") || e.contains("navigated")) && !ps.data.lock().unwrap().closed => {
                     ps.data.lock().unwrap().context = None;
                     // A navigation is replacing the document: wait for it to load.
@@ -868,7 +948,7 @@ impl WebDriver {
         let (cdp, _, ps) = self.attach(target)?;
         for _ in 0..2 {
             if let Some(d) = ps.data.lock().unwrap().dialog.clone() {
-                return Err(format!("a page dialog is open ({}: {}); click its OK or Cancel element first", d.kind, d.message));
+                return Err(dialog_error(&d));
             }
             let (child_sid, ctx) = self.subframe_context(&cdp, &ps, frame_id)?;
             match cdp.call(
@@ -892,6 +972,7 @@ impl WebDriver {
                     }
                     return Ok(eval_value(r));
                 }
+                Err(e) if nav::timed_out(&e) => return Err(e),
                 Err(e) if e.contains("context") || e.contains("navigated") => {
                     if let Some(sf) = ps.data.lock().unwrap().subframes.get_mut(frame_id)
                         && sf.session_id == child_sid
@@ -960,13 +1041,15 @@ impl WebDriver {
         Ok(self.attach(target)?.2)
     }
 
-    fn sync_fetch_interception(&self, cdp: &Cdp, sid: &str, ps: &PageState) -> Result<(), String> {
+    fn sync_fetch_interception(&self, cdp: &Cdp, sid: &str, ps: &PageState, limit: Duration) -> Result<(), String> {
         let (active, patterns, was_enabled) = {
             let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
             let active = !d.fetch_blocks.is_empty() || !d.fetch_mocks.is_empty();
             let patterns = if !active {
                 Vec::new()
-            } else if d.fetch_mocks.is_empty() && d.fetch_blocks.iter().all(|b| b.url_pattern.is_none() && b.resource_type.is_some()) {
+            } else if d.fetch_mocks.is_empty()
+                && d.fetch_blocks.iter().all(|b| b.url_pattern.is_none() && b.resource_type.as_deref().is_some_and(|t| cdp::FETCH_FILTERS.contains(&t)))
+            {
                 d.fetch_blocks
                     .iter()
                     .filter_map(|b| b.resource_type.as_deref().map(|rt| json!({"urlPattern": "*", "resourceType": rt})))
@@ -977,13 +1060,28 @@ impl WebDriver {
             (active, patterns, d.fetch_enabled)
         };
         if active {
-            cdp.call(Some(sid), "Fetch.enable", json!({"patterns": patterns}), T_CALL)?;
+            cdp.call(Some(sid), "Fetch.enable", json!({"patterns": patterns}), limit)?;
             ps.data.lock().unwrap_or_else(|e| e.into_inner()).fetch_enabled = true;
         } else if was_enabled {
-            let _ = cdp.call(Some(sid), "Fetch.disable", json!({}), T_CALL);
+            let _ = cdp.call(Some(sid), "Fetch.disable", json!({}), limit);
             ps.data.lock().unwrap_or_else(|e| e.into_inner()).fetch_enabled = false;
         }
         Ok(())
+    }
+
+    /// Change the interception rules of a page. A change the browser refuses is taken back, or it would fail
+    /// every later one and every new session of the tab.
+    fn change_fetch_rules(&self, cdp: &Cdp, sid: &str, ps: &PageState, change: impl FnOnce(&mut cdp::PageData)) -> Result<(), String> {
+        let before = {
+            let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+            let before = (d.fetch_blocks.clone(), d.fetch_mocks.clone());
+            change(&mut d);
+            before
+        };
+        self.sync_fetch_interception(cdp, sid, ps, T_CALL).inspect_err(|_| {
+            let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+            (d.fetch_blocks, d.fetch_mocks) = before;
+        })
     }
 }
 
@@ -1229,8 +1327,7 @@ impl Driver for WebDriver {
         let clear = filter.is_some_and(|f| matches!(f.to_ascii_lowercase().as_str(), "clear" | "off" | "none"))
             || url.is_some_and(|u| matches!(u.to_ascii_lowercase().as_str(), "clear" | "off" | "none"));
         if clear {
-            ps.data.lock().unwrap_or_else(|e| e.into_inner()).fetch_blocks.clear();
-            self.sync_fetch_interception(&cdp, &sid, &ps)?;
+            self.change_fetch_rules(&cdp, &sid, &ps, |d| d.fetch_blocks.clear())?;
             let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
             return Ok(format!(
                 "block rules cleared (blocked {} requests so far; {} mock rules active)",
@@ -1238,7 +1335,7 @@ impl Driver for WebDriver {
                 d.fetch_mocks.len()
             ));
         }
-        if url.is_none() && filter.is_none() {
+        if url.is_none() && filter.is_none() || filter.is_some_and(|f| f.eq_ignore_ascii_case("list")) {
             let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
             if d.fetch_blocks.is_empty() {
                 return Ok(format!("0 block rules active (blocked {} requests)", d.fetch_blocked_count));
@@ -1254,31 +1351,27 @@ impl Driver for WebDriver {
             }
             return Ok(out);
         }
+        let mut rules = Vec::new();
+        if let Some(f) = filter {
+            for tok in f.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                rules.push(if tok.contains(['*', '/', '.']) {
+                    cdp::BlockRule { url_pattern: Some(tok.to_string()), resource_type: None }
+                } else {
+                    cdp::BlockRule { url_pattern: url.map(str::to_string), resource_type: Some(cdp::resource_type(tok)?.to_string()) }
+                });
+            }
+        } else if let Some(u) = url {
+            rules.push(cdp::BlockRule { url_pattern: Some(u.to_string()), resource_type: None });
+        }
         let mut added = 0usize;
-        {
-            let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
-            let mut add_rule = |rule: cdp::BlockRule| {
+        self.change_fetch_rules(&cdp, &sid, &ps, |d| {
+            for rule in rules {
                 if !d.fetch_blocks.contains(&rule) {
                     d.fetch_blocks.push(rule);
                     added += 1;
                 }
-            };
-            if let Some(f) = filter {
-                for tok in f.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    if tok.contains('*') || tok.contains('/') || tok.contains('.') {
-                        add_rule(cdp::BlockRule { url_pattern: Some(tok.to_string()), resource_type: None });
-                    } else {
-                        add_rule(cdp::BlockRule {
-                            url_pattern: url.map(str::to_string),
-                            resource_type: Some(cdp::normalize_resource_type(tok)),
-                        });
-                    }
-                }
-            } else if let Some(u) = url {
-                add_rule(cdp::BlockRule { url_pattern: Some(u.to_string()), resource_type: None });
             }
-        }
-        self.sync_fetch_interception(&cdp, &sid, &ps)?;
+        })?;
         let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
         Ok(format!(
             "block rules updated (+{added}, {} active; blocked {} requests)",
@@ -1294,8 +1387,7 @@ impl Driver for WebDriver {
         let clear = filter.is_some_and(|f| matches!(f.to_ascii_lowercase().as_str(), "clear" | "off" | "none"))
             || url.is_some_and(|u| matches!(u.to_ascii_lowercase().as_str(), "clear" | "off" | "none"));
         if clear {
-            ps.data.lock().unwrap_or_else(|e| e.into_inner()).fetch_mocks.clear();
-            self.sync_fetch_interception(&cdp, &sid, &ps)?;
+            self.change_fetch_rules(&cdp, &sid, &ps, |d| d.fetch_mocks.clear())?;
             let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
             return Ok(format!(
                 "mock rules cleared (mocked {} requests so far; {} block rules active)",
@@ -1329,9 +1421,11 @@ impl Driver for WebDriver {
             let parsed = parse_fetch_headers(h)?;
             if let Some(obj) = parsed.as_object() {
                 for (k, v) in obj {
-                    if let Some(s) = v.as_str() {
-                        hdr_vec.push((k.clone(), s.to_string()));
+                    let value = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+                    if tungstenite::http::HeaderName::from_bytes(k.as_bytes()).is_err() || value.contains(['\r', '\n', '\0']) {
+                        return Err(format!("mock header '{}' is not a valid HTTP header", k.escape_debug()));
                     }
+                    hdr_vec.push((k.clone(), value));
                 }
             }
         }
@@ -1353,13 +1447,12 @@ impl Driver for WebDriver {
             body_b64,
             body_len: raw_body.len(),
         };
-        let total = {
-            let mut d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total = 0;
+        self.change_fetch_rules(&cdp, &sid, &ps, |d| {
             d.fetch_mocks.retain(|m| !(m.url_pattern == rule.url_pattern && m.method == rule.method));
             d.fetch_mocks.push(rule);
-            d.fetch_mocks.len()
-        };
-        self.sync_fetch_interception(&cdp, &sid, &ps)?;
+            total = d.fetch_mocks.len();
+        })?;
         Ok(format!(
             "mock registered: {} {} -> {} ({}B; {} mock rules active)",
             method.unwrap_or("*").to_ascii_uppercase(),
@@ -1513,6 +1606,15 @@ impl Driver for WebDriver {
         crate::net::host_of(&url)
     }
 
+    fn page_scope(&self, handle: &str) -> Option<String> {
+        if self.kind() == Kind::Tab {
+            return self.page_host(handle);
+        }
+        let ps = self.page_state(handle).ok()?;
+        let url = ps.data.lock().unwrap().url.clone();
+        crate::net::page_scope(&url)
+    }
+
     fn parse(&self, handle: &str, query: &str) -> Result<crate::engine::ParseView, String> {
         self.parse_frames(handle, query)
     }
@@ -1656,8 +1758,8 @@ impl Driver for WebDriver {
         }
         let mut guard = EphemeralGuard { driver: self, cdp: cdp.clone(), ctx_id: ctx_id.clone(), tid: None };
 
-        let vw = if session.vw >= 200 && session.vw <= 4096 { session.vw } else { 1280 };
-        let vh = if session.vh >= 200 && session.vh <= 4096 { session.vh } else { 900 };
+        let side = |n: u32, default: u32| if n == 0 { default } else { n.clamp(200, 4096) };
+        let (vw, vh) = (side(session.vw, 1280), side(session.vh, 800));
         let dpr = if session.dpr.is_finite() && session.dpr >= 0.5 && session.dpr <= 4.0 { session.dpr } else { 1.0 };
 
         let mut p = json!({
@@ -1681,12 +1783,12 @@ impl Driver for WebDriver {
         }
 
         let (cdp, sid, _) = self.attach(&tid)?;
-        let _ = cdp.call(
+        cdp.call(
             Some(&sid),
             "Emulation.setDeviceMetricsOverride",
             json!({"width": vw, "height": vh, "deviceScaleFactor": dpr, "mobile": false}),
             T_CALL,
-        );
+        )?;
         if !session.ua.is_empty() {
             let _ = cdp.call(Some(&sid), "Emulation.setUserAgentOverride", json!({"userAgent": session.ua}), T_CALL);
         }
@@ -1735,6 +1837,18 @@ impl Driver for WebDriver {
         }
         self.navigate(&tid, &session.url)?;
         self.settle(&tid, Duration::from_millis(1200));
+        if session.sx != 0.0 || session.sy != 0.0 {
+            let scroll = format!(
+                "(() => {{ window.scrollTo({{left: {0}, top: {1}, behavior: 'instant'}}); return Math.abs(scrollX - {0}) < 2 && Math.abs(scrollY - {1}) < 2; }})()",
+                session.sx, session.sy
+            );
+            // A page that loads as it scrolls is too short for the first jump.
+            for _ in 0..3 {
+                let there = self.eval(&tid, &scroll, false, Duration::from_secs(3))?.as_bool() == Some(true);
+                self.settle(&tid, Duration::from_millis(400));
+                if there { break; }
+            }
+        }
         if self.page_host(&tid).as_deref() != Some(&target_host) {
             return Err("refused to capture a mirror redirected to another host".into());
         }
@@ -1808,8 +1922,9 @@ impl UserBrowserDriver {
             return Ok(Arc::new(bridge::BridgeDriver::with_link(link)));
         }
         let mut drivers = self.bridge_cdp.lock().unwrap();
-        drivers.retain(|id, _| bridge::is_registered(*id));
-        let d = drivers.entry(link.link_id).or_insert_with(|| WebDriver::with(self.cfg.clone(), WebMode::LiveBridge(link.link_id))).clone();
+        drivers.retain(|id, _| bridge::is_known(*id));
+        let id = link.link_id();
+        let d = drivers.entry(id).or_insert_with(|| WebDriver::with(self.cfg.clone(), WebMode::LiveBridge(id))).clone();
         drop(drivers);
         d.cdp()?;
         Ok(d)
@@ -1872,7 +1987,7 @@ impl UserBrowserDriver {
     fn preferred(&self, wake: bool) -> Result<Arc<dyn Driver>, String> {
         let allow_bridge = self.cfg.user_chrome_dir.is_none();
         let installed = allow_bridge && crate::config::data_dir_path().join("native-host.json").exists();
-        if allow_bridge && let Some(l) = bridge::current() { return self.link_driver(l); }
+        if allow_bridge && let Some(l) = bridge::current().or_else(reconnected_link) { return self.link_driver(l); }
         if let Some(d) = self.existing_cdp() { return Ok(d); }
         #[cfg(windows)]
         if !chrome::user_browser_running(&self.cfg) {
@@ -1901,13 +2016,26 @@ impl UserBrowserDriver {
 
     fn for_handle(&self, handle: &str) -> Result<Arc<dyn Driver>, String> {
         if let Some(id) = bridge_profile(handle) {
-            return self.link_driver(bridge::link_by_id(id).ok_or("profile disconnected")?);
+            return self.link_driver(profile_link(id)?);
         }
         if !handle.is_empty() && handle.bytes().all(|b| b.is_ascii_digit()) {
             return self.link_driver(bridge::current().ok_or("bridge disconnected")?);
         }
         Ok(self.connect_cdp()?)
     }
+}
+
+fn profile_link(id: u32) -> Result<Arc<bridge::BridgeLink>, String> {
+    // Keeps its worker slot: the caller holds the target's lock, and whoever took the slot could wait for it.
+    bridge::await_link(id)
+        .ok_or_else(|| format!("profile disconnected: the cua-mcp extension of p{id} is not connected; retry in a few seconds"))
+}
+
+/// Any profile that comes back right after its worker restarted, so a call in between does not
+/// fall through to the DevTools port and its Allow dialog.
+fn reconnected_link() -> Option<Arc<bridge::BridgeLink>> {
+    let left = bridge::reconnect_grace()?;
+    bridge::wait_connected(left).then(bridge::current)?
 }
 
 pub(crate) fn bridge_profile(handle: &str) -> Option<u32> {
@@ -1919,11 +2047,11 @@ fn tab_handle(handle: &str) -> &str {
 }
 
 fn scoped(mut tab: TargetInfo, link: &bridge::BridgeLink, label: bool) -> TargetInfo {
-    tab.handle = format!("b{}:{}", link.link_id, tab.handle);
+    tab.handle = format!("b{}:{}", link.link_id(), tab.handle);
     if label {
         tab.title = match link.profile() {
-            Some((dir, _)) => format!("[p{} {dir}] {}", link.link_id, tab.title),
-            None => format!("[p{}] {}", link.link_id, tab.title),
+            Some((dir, _)) => format!("[p{} {dir}] {}", link.link_id(), tab.title),
+            None => format!("[p{}] {}", link.link_id(), tab.title),
         };
     }
     tab
@@ -1934,9 +2062,15 @@ impl Driver for UserBrowserDriver {
         self.preferred(true).map(drop)
     }
     fn list(&self, filter: Option<&str>) -> Result<Vec<TargetInfo>, String> {
-        let links = bridge::links();
-        if self.cfg.user_chrome_dir.is_some() || links.is_empty() {
+        if self.cfg.user_chrome_dir.is_some() {
             return self.preferred(false)?.list(filter);
+        }
+        let mut links = bridge::links();
+        if links.is_empty() {
+            let driver = self.preferred(false)?;
+            // It may have waited for the bridge, whose tabs are told apart by profile.
+            links = bridge::links();
+            if links.is_empty() { return driver.list(filter); }
         }
         let mut tabs = Vec::new();
         for link in &links {
@@ -1954,10 +2088,7 @@ impl Driver for UserBrowserDriver {
     fn open_url_profile(&self, url: &str, group: Option<&str>, profile: Option<u32>) -> Result<TargetInfo, String> {
         if self.cfg.user_chrome_dir.is_none() {
             if profile.is_none() && !bridge::connected() { self.prepare_user()?; }
-            let link = match profile {
-                Some(id) => Some(bridge::link_by_id(id).ok_or("selected profile disconnected; select another profile")?),
-                None => bridge::current(),
-            };
+            let link = profile.or_else(bridge::default_id).map(profile_link).transpose().map_err(|e| format!("{e}, or select another profile"))?;
             if let Some(link) = link {
                 let info = self.link_driver(link.clone())?.open_url_in_group(url, group)?;
                 return Ok(scoped(info, &link, false));
@@ -1974,13 +2105,14 @@ impl Driver for UserBrowserDriver {
         let drivers: Vec<_> = self.bridge_cdp.lock().unwrap().values().cloned().collect();
         let mut covered = HashSet::new();
         for d in drivers {
-            if let WebMode::LiveBridge(id) = d.mode {
+            // A driver whose link was replaced closes nothing until its next use.
+            if let WebMode::LiveBridge(id) = d.mode && d.is_connected() {
                 covered.insert(id);
+                d.close_tab_group(group);
             }
-            d.close_tab_group(group);
         }
         for link in bridge::links() {
-            if !covered.contains(&link.link_id) {
+            if !covered.contains(&link.link_id()) {
                 let _ = link.call("close_group", json!({"group": group}), Duration::from_secs(3));
             }
         }
@@ -2060,6 +2192,9 @@ impl Driver for UserBrowserDriver {
     fn page_host(&self, handle: &str) -> Option<String> {
         self.for_handle(handle).ok()?.page_host(tab_handle(handle))
     }
+    fn page_scope(&self, handle: &str) -> Option<String> {
+        self.for_handle(handle).ok()?.page_scope(tab_handle(handle))
+    }
     fn locator(&self, handle: &str, key: &str) -> Option<String> {
         self.for_handle(handle).ok()?.locator(tab_handle(handle), key)
     }
@@ -2070,8 +2205,15 @@ impl Driver for UserBrowserDriver {
         self.for_handle(handle).ok()?.mark(tab_handle(handle), action)
     }
     fn alive(&self, handle: &str) -> bool {
-        if bridge_profile(handle).is_some() || handle.bytes().all(|b| b.is_ascii_digit()) {
-            return self.for_handle(handle).is_ok_and(|d| d.alive(tab_handle(handle)));
+        if let Some(id) = bridge_profile(handle) {
+            // Without its worker the profile cannot tell; the tab is presumed open for a while.
+            let ask = |l| self.link_driver(l).is_ok_and(|d| d.alive(tab_handle(handle)));
+            let Some(link) = bridge::link_by_id(id) else { return bridge::reconnecting(id) };
+            return ask(link.clone()) || bridge::reconnecting(id)
+                || (!link.alive() && bridge::link_by_id(id).is_some_and(ask));
+        }
+        if handle.bytes().all(|b| b.is_ascii_digit()) {
+            return self.for_handle(handle).is_ok_and(|d| d.alive(handle));
         }
         self.existing_cdp().is_some_and(|d| d.alive(tab_handle(handle)))
     }
@@ -2128,13 +2270,13 @@ impl Driver for UserBrowserDriver {
         let drivers: Vec<_> = self.bridge_cdp.lock().unwrap().values().cloned().collect();
         let mut covered = HashSet::new();
         for d in drivers {
-            if let WebMode::LiveBridge(id) = d.mode {
+            if let WebMode::LiveBridge(id) = d.mode && d.is_connected() {
                 covered.insert(id);
             }
             d.shutdown();
         }
         for link in bridge::links() {
-            if !covered.contains(&link.link_id) {
+            if !covered.contains(&link.link_id()) {
                 let _ = link.call("cleanup_agent_tabs", json!({}), Duration::from_secs(2));
             }
         }
@@ -2158,6 +2300,36 @@ impl Driver for UserBrowserDriver {
     fn downloads_since(&self, handle: &str, since: u64) -> (u64, Vec<String>) {
         self.for_handle(handle).map(|d| d.downloads_since(tab_handle(handle), since)).unwrap_or_default()
     }
+}
+
+/// A driver whose browser is a loopback CDP peer. `reply` sees each request and may push events ahead of its answer;
+/// None leaves the request without one. The peer ends with the driver.
+#[cfg(test)]
+fn peer_driver(
+    mode: WebMode,
+    mut reply: impl FnMut(&Value, &mut Vec<Value>) -> Option<Result<Value, &'static str>> + Send + 'static,
+) -> Arc<WebDriver> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut ws = tungstenite::accept(listener.accept().unwrap().0).unwrap();
+        while let Ok(msg) = ws.read() {
+            let Ok(req) = serde_json::from_str::<Value>(msg.to_text().unwrap_or("")) else { continue };
+            let mut events = Vec::new();
+            let answer = match reply(&req, &mut events) {
+                Some(Ok(result)) => Some(json!({"id": req["id"], "result": result})),
+                Some(Err(e)) => Some(json!({"id": req["id"], "error": {"message": e}})),
+                None => None,
+            };
+            for m in events.into_iter().chain(answer) {
+                if ws.send(tungstenite::Message::text(m.to_string())).is_err() { return; }
+            }
+        }
+    });
+    let d = WebDriver::with(Config::default(), mode);
+    let cdp = Cdp::connect(port, "/test", Duration::from_secs(5)).unwrap();
+    *d.browser.lock().unwrap() = Some(Browser { chrome: None, cdp, keepalive: None });
+    d
 }
 
 #[cfg(test)]
@@ -2242,7 +2414,7 @@ mod tests {
         let cdp = d.cdp().unwrap();
         let ps = cdp.add_page("s", "7");
         ps.data.lock().unwrap().main_frame = "old".into();
-        assert_eq!(d.context(&cdp, "s", &ps).unwrap(), 2);
+        assert_eq!(d.context(&cdp, "s", &ps, T_SETUP).unwrap(), 2);
         assert_eq!(ps.data.lock().unwrap().context, Some(2));
         done.send(()).unwrap();
         peer.join().unwrap();
@@ -2363,6 +2535,269 @@ mod tests {
             assert_eq!(d.archived.lock().unwrap()["7"].net_seq, 42);
             peer.join().unwrap();
         }
+    }
+
+    #[test]
+    fn a_navigation_during_attach_is_not_undone_by_the_older_frame_tree() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap().0;
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            loop {
+                let msg = ws.read().unwrap();
+                let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                let last = req["method"] == "Page.getFrameTree";
+                let result = match req["method"].as_str().unwrap() {
+                    "Target.attachToTarget" => json!({"sessionId": "s"}),
+                    "Page.getFrameTree" => {
+                        let event = json!({"sessionId": "s", "method": "Page.frameNavigated", "params": {"frame": {"id": "new", "url": "data:text/html,x"}}});
+                        ws.send(tungstenite::Message::text(event.to_string())).unwrap();
+                        json!({"frameTree": {"frame": {"id": "old", "url": "about:blank"}}})
+                    }
+                    _ => json!({}),
+                };
+                ws.send(tungstenite::Message::text(json!({"id": req["id"], "result": result}).to_string())).unwrap();
+                if last { return ws; }
+            }
+        });
+        let d = WebDriver::app_cdp(Config::default(), port, "/test".into()).unwrap();
+        let ps = d.attach("7").unwrap().2;
+        let _ws = peer.join().unwrap();
+        let page = ps.data.lock().unwrap();
+        assert_eq!((page.main_frame.as_str(), page.url.as_str()), ("new", "data:text/html,x"));
+    }
+
+    #[test]
+    fn a_tab_opened_with_its_url_is_ready_without_a_navigation_event() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap().0;
+            stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let mut trees = 0;
+            while trees < 3 {
+                let msg = ws.read().unwrap();
+                let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                let result = match req["method"].as_str().unwrap() {
+                    "Target.attachToTarget" => json!({"sessionId": "s"}),
+                    "Page.getFrameTree" => {
+                        trees += 1;
+                        json!({"frameTree": {"frame": {"id": "main", "url": if trees < 3 { "" } else { "data:text/html,x" }}}})
+                    }
+                    _ => json!({}),
+                };
+                ws.send(tungstenite::Message::text(json!({"id": req["id"], "result": result}).to_string())).unwrap();
+            }
+            ws
+        });
+        let d = WebDriver::app_cdp(Config::default(), port, "/test".into()).unwrap();
+        d.wait_first_document("7", Instant::now() + Duration::from_secs(5)).unwrap();
+        let _ws = peer.join().unwrap();
+        assert_eq!(d.page_state("7").unwrap().data.lock().unwrap().url, "data:text/html,x");
+    }
+
+    #[test]
+    fn a_page_that_ignores_its_setup_costs_one_deadline_and_keeps_its_history() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer = std::thread::spawn(move || {
+            let stream = listener.accept().unwrap().0;
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut ws = tungstenite::accept(stream).unwrap();
+            let (mut attached, mut detached) = (0, 0);
+            while attached < 2 {
+                let msg = ws.read().unwrap();
+                let req: Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+                let result = match req["method"].as_str().unwrap() {
+                    "Target.attachToTarget" => {
+                        attached += 1;
+                        json!({"sessionId": format!("s{attached}")})
+                    }
+                    "Target.detachFromTarget" => {
+                        detached += 1;
+                        json!({})
+                    }
+                    "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "main", "url": "https://a.test/"}}}),
+                    "Page.createIsolatedWorld" => continue,
+                    _ => json!({}),
+                };
+                ws.send(tungstenite::Message::text(json!({"id": req["id"], "result": result}).to_string())).unwrap();
+            }
+            detached
+        });
+        let d = WebDriver::app_cdp(Config::default(), port, "/test".into()).unwrap();
+        d.attach("7").unwrap().2.data.lock().unwrap().push_error("console.error", "boom".into(), true);
+        // A settle on its own short deadline is not a verdict about the page.
+        let start = Instant::now();
+        d.settle("7", Duration::from_millis(200));
+        assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+        assert!(d.sessions.lock().unwrap().contains_key("7"));
+        let start = Instant::now();
+        assert!(nav::timed_out(&d.eval("7", "1", false, T_CALL).unwrap_err()));
+        assert!(start.elapsed() < T_SETUP + Duration::from_secs(2), "{:?}", start.elapsed());
+        let start = Instant::now();
+        assert!(d.eval("7", "1", false, T_CALL).unwrap_err().contains("not responding"));
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(d.archived.lock().unwrap()["7"].format_console().contains("boom"));
+        std::thread::sleep(STALL_COOLDOWN);
+        let _ = d.attach("7");
+        assert_eq!(peer.join().unwrap(), 1);
+    }
+
+    #[test]
+    fn net_rules_are_listed_checked_and_taken_back_when_refused() {
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let (log, refuse) = (seen.clone(), Arc::new(AtomicBool::new(false)));
+        let no = refuse.clone();
+        let d = peer_driver(WebMode::AppCdp { port: 1, ws_path: "/test".into() }, move |req, events| {
+            let method = req["method"].as_str().unwrap();
+            log.lock().unwrap().push((method.into(), req["params"].clone()));
+            Some(Ok(match method {
+                "Target.attachToTarget" => json!({"sessionId": "s1"}),
+                "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "main", "url": "https://a.test/"}}}),
+                "Fetch.enable" if no.load(Ordering::SeqCst) => return Some(Err("refused")),
+                "Test.request" => {
+                    let request = json!({"url": "https://a.test/api", "method": "GET"});
+                    events.push(json!({"sessionId": "s1", "method": "Fetch.requestPaused", "params": {"requestId": "r1", "request": request, "resourceType": "Fetch"}}));
+                    json!({})
+                }
+                _ => json!({}),
+            }))
+        });
+        let mock = |status: u16, headers: &str| {
+            d.net_mock("7", &crate::engine::NetMockSpec { url: Some("*/api"), method: None, status: Some(status), headers: Some(headers), body: None, filter: None })
+        };
+        let patterns = || seen.lock().unwrap().iter().rev().find(|(m, _)| m == "Fetch.enable").unwrap().1["patterns"].clone();
+        assert!(d.net_block("7", None, Some("image")).unwrap().contains("+1, 1 active"));
+        assert_eq!(patterns(), json!([{"urlPattern": "*", "resourceType": "Image"}]));
+        assert!(d.net_block("7", None, Some("font, pictures")).unwrap_err().contains("'pictures'"));
+        refuse.store(true, Ordering::SeqCst);
+        assert!(d.net_block("7", Some("*ads*"), None).is_err() && mock(200, "").is_err() && d.net_block("7", None, Some("manifest")).is_err());
+        refuse.store(false, Ordering::SeqCst);
+        let list = d.net_block("7", None, Some("list")).unwrap();
+        assert!(list.starts_with("1 block rules active") && list.contains("#1 type=Image url=*"), "{list}");
+        assert!(d.net_block("7", None, Some("manifest")).unwrap().contains("+1, 2 active"));
+        assert_eq!(patterns(), json!([{"urlPattern": "*"}]), "Chrome has no filter for this type");
+
+        for headers in [r#"{"X A": "1"}"#, r#"{"": "1"}"#, r#"{"X-A": "a\r\nSet-Cookie: b"}"#, r#"{"Ж": "1"}"#] {
+            assert!(mock(200, headers).unwrap_err().contains("not a valid HTTP header"), "{headers}");
+        }
+        let (cdp, _, _) = d.attach("7").unwrap();
+        for (status, phrase) in [(404, "Not Found"), (520, "Unknown")] {
+            mock(status, r#"{"X-Count": 5}"#).unwrap();
+            cdp.call(None, "Test.request", json!({}), T_SETUP).unwrap();
+            // The answer to the paused request is on the wire before this next call.
+            cdp.call(None, "Test.sync", json!({}), T_SETUP).unwrap();
+            let seen = seen.lock().unwrap();
+            let sent = &seen.iter().rev().find(|(m, _)| m == "Fetch.fulfillRequest").unwrap().1;
+            assert_eq!((sent["responseCode"].as_u64(), sent["responsePhrase"].as_str()), (Some(status as u64), Some(phrase)));
+            assert_eq!(sent["responseHeaders"][0], json!({"name": "X-Count", "value": "5"}));
+        }
+    }
+
+    #[test]
+    fn a_page_the_browser_detached_comes_back_with_its_history_rules_and_size() {
+        let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let (log, mut attached) = (seen.clone(), 0);
+        let d = peer_driver(WebMode::AppCdp { port: 1, ws_path: "/test".into() }, move |req, events| {
+            let method = req["method"].as_str().unwrap();
+            log.lock().unwrap().push((method.into(), req["params"].clone()));
+            Some(Ok(match method {
+                "Target.attachToTarget" => {
+                    attached += 1;
+                    json!({"sessionId": format!("s{attached}")})
+                }
+                "Page.getFrameTree" => json!({"frameTree": {"frame": {"id": "main", "url": "https://a.test/"}}}),
+                "Test.detach" => {
+                    events.push(json!({"method": "Target.detachedFromTarget", "params": {"sessionId": "s1", "targetId": "7"}}));
+                    json!({})
+                }
+                _ => json!({}),
+            }))
+        });
+        let (cdp, sid, ps) = d.attach("7").unwrap();
+        assert_eq!(sid, "s1");
+        {
+            let mut page = ps.data.lock().unwrap();
+            page.push_error("console.error", "boom".into(), true);
+            page.fetch_blocks.push(cdp::BlockRule { url_pattern: Some("*ads*".into()), resource_type: None });
+            page.metrics = Some(json!({"width": 500, "height": 400, "deviceScaleFactor": 1, "mobile": false}));
+        }
+        cdp.call(None, "Test.detach", json!({}), T_SETUP).unwrap();
+        assert!(cdp.page("s1").is_none());
+        seen.lock().unwrap().clear();
+
+        let (cdp, sid, ps) = d.attach("7").unwrap();
+        assert_eq!(sid, "s2");
+        cdp.call(None, "Test.sync", json!({}), T_SETUP).unwrap();
+        let page = ps.data.lock().unwrap();
+        assert!(page.archive().format_console().contains("boom"));
+        assert_eq!((page.fetch_blocks.len(), page.metrics.as_ref().map(|m| m["width"].clone())), (1, Some(json!(500))));
+        let seen = seen.lock().unwrap();
+        assert!(seen.iter().any(|(m, _)| m == "Fetch.enable"), "the rules work in the new session: {seen:?}");
+        assert!(seen.iter().any(|(m, p)| m == "Emulation.setDeviceMetricsOverride" && p["width"] == 500), "{seen:?}");
+        assert!(cdp.take_detached("7").is_none(), "one copy of the history");
+    }
+
+    #[test]
+    fn a_forgotten_tab_leaves_no_detached_history() {
+        let d = peer_driver(WebMode::AppCdp { port: 1, ws_path: "/test".into() }, |req, events| {
+            if req["method"] == "Target.attachToTarget" { return Some(Ok(json!({"sessionId": "s1"}))); }
+            if req["method"] == "Test.detach" {
+                events.push(json!({"method": "Target.detachedFromTarget", "params": {"sessionId": "s1", "targetId": "7"}}));
+            }
+            Some(Ok(json!({})))
+        });
+        let (cdp, _, ps) = d.attach("7").unwrap();
+        ps.data.lock().unwrap().push_error("console.error", "boom".into(), true);
+        cdp.call(None, "Test.detach", json!({}), T_SETUP).unwrap();
+        d.release_target("7", None);
+        assert!(cdp.take_all_detached().is_empty());
+    }
+
+    #[test]
+    fn a_late_verdict_about_an_old_session_spares_the_new_one() {
+        let mut attached = 0;
+        let d = peer_driver(WebMode::AppCdp { port: 1, ws_path: "/test".into() }, move |req, _| {
+            if req["method"] == "Target.attachToTarget" {
+                attached += 1;
+                return Some(Ok(json!({"sessionId": format!("s{attached}")})));
+            }
+            Some(Ok(json!({})))
+        });
+        let (cdp, old, old_page) = d.attach("7").unwrap();
+        old_page.data.lock().unwrap().push_error("console.error", "boom".into(), true);
+        d.drop_stalled(&cdp, &old, &old_page);
+        assert!(!d.sessions.lock().unwrap().contains_key("7") && cdp.page(&old).is_none());
+        assert!(d.archived.lock().unwrap()["7"].format_console().contains("boom"));
+        assert!(d.attach("7").err().unwrap().contains("not responding"));
+
+        d.stalled.lock().unwrap().clear();
+        let (_, new, _) = d.attach("7").unwrap();
+        assert_ne!(old, new);
+        // A second caller that waited on the old session gives up only now.
+        d.drop_stalled(&cdp, &old, &old_page);
+        assert_eq!(d.sessions.lock().unwrap().get("7"), Some(&new));
+        assert!(cdp.page(&new).is_some() && d.attach("7").is_ok(), "no cooldown for a page that answers");
+    }
+
+    #[test]
+    fn restoring_the_rules_of_a_silent_tab_costs_a_setup_deadline() {
+        let d = peer_driver(WebMode::AppCdp { port: 1, ws_path: "/test".into() }, |req, _| match req["method"].as_str().unwrap() {
+            "Target.attachToTarget" => Some(Ok(json!({"sessionId": "s1"}))),
+            "Fetch.enable" => None,
+            _ => Some(Ok(json!({}))),
+        });
+        let mut page = cdp::PageData::default();
+        page.fetch_blocks.push(cdp::BlockRule { url_pattern: Some("*ads*".into()), resource_type: None });
+        d.archived.lock().unwrap().insert("7".into(), page.archive());
+        let start = Instant::now();
+        let _ = d.attach("7");
+        let took = start.elapsed();
+        assert!(took >= T_SETUP && took < T_SETUP + Duration::from_secs(3), "{took:?}");
     }
 
     #[test]

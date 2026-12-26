@@ -12,18 +12,27 @@ let masterConnected = false;
 let currentMasterId = '';
 let lastKnownMasterId = '';
 let reconnectTimer = null;
+let reconnectDelay = 250;
+let heartbeatTimer = null;
 let openedPromise = null;
 let groupChain = Promise.resolve();
+let runningGroup = null;
 let cleanupRunning = null;
 const netByTab = new Map();
 let netSeq = 0;
 const attachedTabs = new Map();
 let attachSeq = 0;
 const tabOpChain = new Map();
+const openShots = new Map();
+const captureChain = new Map();
+const captureTimers = new Set();
+
 const childSessionToTab = new Map();
 const activeTabByWindow = new Map();
 const prevActiveTabByWindow = new Map();
 const groupByTab = new Map();
+const groupEpochByTab = new Map();
+let groupEpochs = 0;
 const attachedGroupByTab = new Map();
 const agentGroupIds = new Set();
 const recentUngroupedTabs = new Map();
@@ -42,6 +51,116 @@ function assertAllowedNavUrl(raw) {
     return u;
   }
   throw new Error('blocked URL scheme: only http://, https://, data:, and about:blank are allowed');
+}
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const late = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label}: timed out after ${ms}ms`)), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+const SETUP_METHOD = /^(\w+\.(enable|disable)|Page\.(getFrameTree|createIsolatedWorld|setInterceptFileChooserDialog|setWebLifecycleState)|Target\.setAutoAttach|Emulation\..+)$/;
+const LONG_METHOD = /^(Page\.(navigate|navigateToHistoryEntry|reload)|Runtime\.(evaluate|callFunctionOn))$/;
+
+// `waitMs` is how long the caller waits. The reply has to leave a little earlier to reach it.
+// Must reach chrome.debugger.sendCommand without awaiting: callers rely on the order of commands.
+function sendCommand(target, method, params, waitMs) {
+  let ms = SETUP_METHOD.test(method) ? 4000 : LONG_METHOD.test(method) ? 65000 : 10000;
+  if (waitMs > 0) ms = SETUP_METHOD.test(method) ? Math.min(ms, waitMs) : waitMs;
+  if (method === 'Page.captureScreenshot') return captureTab(target, params, Math.max((waitMs > 0 ? waitMs : 4000) - 50, 50));
+  return withTimeout(chrome.debugger.sendCommand(target, method, params), Math.max(ms - 50, 50), method);
+}
+
+function shoot(target, params) {
+  const shot = chrome.debugger.sendCommand(target, 'Page.captureScreenshot', params);
+  const open = openShots.get(target.tabId) || new Set();
+  openShots.set(target.tabId, open.add(shot));
+  const done = () => {
+    open.delete(shot);
+    if (open.size === 0 && openShots.get(target.tabId) === open) openShots.delete(target.tabId);
+  };
+  shot.then(done, done);
+  return shot;
+}
+
+function shotsSettled(tabId, ms) {
+  return withTimeout(Promise.allSettled(openShots.get(tabId) || []), ms, 'capture');
+}
+
+// Chrome resizes the page for each capture, so captures with other params must not overlap.
+function captureTab(target, params, ms) {
+  const until = Date.now() + ms;
+  const generation = masterGeneration;
+  const session = attachedTabs.get(target.tabId);
+  const live = () => generation === masterGeneration
+    && !!session
+    && attachedTabs.get(target.tabId) === session
+    && (!target.sessionId || childSessionToTab.get(target.sessionId) === target.tabId);
+  const run = (captureChain.get(target.tabId) || Promise.resolve()).then(() => captureNext(target, params, until, live));
+  const done = run.then(() => {}, () => {});
+  captureChain.set(target.tabId, done);
+  done.then(() => {
+    if (captureChain.get(target.tabId) === done) captureChain.delete(target.tabId);
+  });
+  return run;
+}
+
+// An inactive tab can miss the one frame a capture waits for; asking again makes Chrome draw another.
+async function captureNext(target, params, until, live) {
+  if (!live()) throw new Error('the tab was closed');
+  if (openShots.has(target.tabId)) {
+    await shotsSettled(target.tabId, Math.min(1000, Math.max(until - Date.now(), 50))).catch(() => {
+      throw new Error('BACKGROUND_TAB: Chrome has not drawn this tab since an earlier capture');
+    });
+    if (!live()) throw new Error('the tab was closed');
+  }
+  if (Date.now() >= until) throw new Error('Page.captureScreenshot: timed out behind an earlier capture');
+  let timer = null, pending = 0, settled = false;
+  const stopTimer = () => {
+    if (timer != null) {
+      clearTimeout(timer);
+      captureTimers.delete(timer);
+      timer = null;
+    }
+  };
+  const drawn = new Promise((resolve, reject) => {
+    const ask = () => {
+      stopTimer();
+      if (settled) return;
+      if (!live()) {
+        if (pending === 0) reject(new Error('the tab was closed'));
+        return;
+      }
+      pending++;
+      shoot(target, params).then(
+        (res) => {
+          settled = true;
+          stopTimer();
+          resolve(res);
+        },
+        (e) => {
+          if (--pending === 0 && !settled) {
+            stopTimer();
+            reject(e);
+          }
+        },
+      );
+      if (!settled && live()) {
+        timer = setTimeout(ask, 350);
+        captureTimers.add(timer);
+      }
+    };
+    ask();
+  });
+  try {
+    // Shots still open after the first answer are left to the next capture, which waits for them.
+    return await withTimeout(drawn, Math.max(until - Date.now(), 50), 'Page.captureScreenshot');
+  } finally {
+    settled = true;
+    stopTimer();
+  }
 }
 
 function serializeTabOp(tabId, fn) {
@@ -91,10 +210,108 @@ function groupColorFor(title) {
   return SESSION_GROUP_COLORS[h % SESSION_GROUP_COLORS.length];
 }
 
+let reloadCarryPromise = null;
+function restoreReloadCarryover() {
+  return reloadCarryPromise ??= (async () => {
+    try {
+      const existing = await chrome.storage.session.get(['openedByUs', 'groupState', 'lastMasterId']);
+      const hasSession = existing && (Array.isArray(existing.openedByUs) || existing.groupState || existing.lastMasterId);
+      if (hasSession) {
+        if (chrome.storage.local && typeof chrome.storage.local.remove === 'function') {
+          await chrome.storage.local.remove('reloadCarryover').catch(() => {});
+        }
+        return;
+      }
+      if (!chrome.storage.local || typeof chrome.storage.local.get !== 'function') return;
+      const got = await chrome.storage.local.get('reloadCarryover');
+      const snap = got && got.reloadCarryover;
+      if (!snap) return;
+      if (typeof chrome.storage.local.remove === 'function') {
+        await chrome.storage.local.remove('reloadCarryover').catch(() => {});
+      }
+      if (typeof snap.at !== 'number' || Date.now() - snap.at > 30000) return;
+      const rawOpened = Array.isArray(snap.openedByUs) ? snap.openedByUs : null;
+      let opened = rawOpened;
+      let byId = null;
+      if (chrome.tabs && typeof chrome.tabs.query === 'function') {
+        const live = await chrome.tabs.query({}).catch(() => null);
+        if (Array.isArray(live)) {
+          byId = new Map(live.filter((t) => t && t.id != null).map((t) => [t.id, t.pendingUrl || t.url || '']));
+        }
+      }
+      const urls = snap.urls && typeof snap.urls === 'object' ? snap.urls : null;
+      const keepTab = (id) => !byId || (byId.has(id) && (!urls || urls[id] === undefined || byId.get(id) === urls[id]));
+      if (opened) opened = opened.filter(keepTab);
+      const keepOpened = opened ? new Set(opened) : null;
+      const wasOpened = rawOpened ? new Set(rawOpened) : null;
+      const patch = {};
+      if (opened) patch.openedByUs = opened;
+      if (snap.groupState && typeof snap.groupState === 'object') {
+        const st = snap.groupState;
+        const keepPair = (pair) => Array.isArray(pair) && (!keepOpened || keepOpened.has(pair[0]));
+        const keepAttached = (pair) => Array.isArray(pair)
+          && (wasOpened && wasOpened.has(pair[0]) ? (!keepOpened || keepOpened.has(pair[0])) : keepTab(pair[0]));
+        patch.groupState = {
+          byTab: Array.isArray(st.byTab) ? st.byTab.filter(keepPair) : [],
+          attached: Array.isArray(st.attached) ? st.attached.filter(keepAttached) : [],
+          masters: Array.isArray(st.masters) ? st.masters.filter(keepPair) : [],
+          groupIds: Array.isArray(st.groupIds) ? st.groupIds : [],
+          last: typeof st.last === 'string' ? st.last : '',
+        };
+      }
+      if (typeof snap.lastMasterId === 'string' && snap.lastMasterId) patch.lastMasterId = snap.lastMasterId;
+      if (Object.keys(patch).length > 0) await chrome.storage.session.set(patch);
+    } catch (e) {}
+  })();
+}
+
+async function scheduleExtensionReload() {
+  try {
+    const opened = await getOpenedSet();
+    await loadGroupState();
+    let prevId = lastKnownMasterId || currentMasterId;
+    if (!prevId) {
+      const data = await chrome.storage.session.get('lastMasterId').catch(() => null);
+      if (data && typeof data.lastMasterId === 'string') prevId = data.lastMasterId;
+    }
+    let urls = null;
+    if ((opened.size > 0 || attachedGroupByTab.size > 0) && chrome.tabs && typeof chrome.tabs.query === 'function') {
+      const live = await chrome.tabs.query({}).catch(() => null);
+      if (Array.isArray(live)) {
+        urls = {};
+        for (const t of live) {
+          if (t && t.id != null && (opened.has(t.id) || attachedGroupByTab.has(t.id))) {
+            urls[t.id] = t.pendingUrl || t.url || '';
+          }
+        }
+      }
+    }
+    if (chrome.storage.local && typeof chrome.storage.local.set === 'function') {
+      await chrome.storage.local.set({
+        reloadCarryover: {
+          at: Date.now(),
+          openedByUs: Array.from(opened),
+          urls,
+          lastMasterId: prevId || '',
+          groupState: {
+            byTab: Array.from(groupByTab.entries()),
+            attached: Array.from(attachedGroupByTab.entries()),
+            masters: Array.from(tabMasterId.entries()),
+            groupIds: Array.from(agentGroupIds),
+            last: lastSessionGroup,
+          },
+        },
+      });
+    }
+  } catch (e) {}
+  setTimeout(() => chrome.runtime.reload(), 50);
+}
+
 function loadGroupState() {
   if (groupStatePromise) return groupStatePromise;
   groupStatePromise = (async () => {
     try {
+      await restoreReloadCarryover();
       const data = await chrome.storage.session.get('groupState');
       const st = data && data.groupState;
       if (st && typeof st === 'object') {
@@ -109,6 +326,13 @@ function loadGroupState() {
           for (const pair of st.attached) {
             if (Array.isArray(pair) && Number.isFinite(pair[0]) && typeof pair[1] === 'string' && !attachedGroupByTab.has(pair[0])) {
               attachedGroupByTab.set(pair[0], pair[1]);
+            }
+          }
+        }
+        if (Array.isArray(st.masters)) {
+          for (const pair of st.masters) {
+            if (Array.isArray(pair) && Number.isFinite(pair[0]) && typeof pair[1] === 'string' && !tabMasterId.has(pair[0])) {
+              tabMasterId.set(pair[0], pair[1]);
             }
           }
         }
@@ -133,6 +357,7 @@ function persistGroupState() {
         groupState: {
           byTab: Array.from(groupByTab.entries()),
           attached: Array.from(attachedGroupByTab.entries()),
+          masters: Array.from(tabMasterId.entries()),
           groupIds: Array.from(agentGroupIds),
           last: lastSessionGroup,
         },
@@ -164,14 +389,20 @@ chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
   if (!port) connect();
 });
 
+// chrome.tabGroups.query reads a title as a pattern, and a title taken from a page may hold * or ?.
+async function groupsTitled(title, where = {}) {
+  const groups = await chrome.tabGroups.query(where);
+  return (groups || []).filter((g) => g && g.title === title);
+}
+
 async function pickAgentWindow(groupTitle) {
   const wins = await chrome.windows.getAll({ populate: true, windowTypes: ['normal'] });
   if (!wins || wins.length === 0) return null;
   if (chrome.tabGroups) {
     const want = normalizeGroupTitle(groupTitle);
     try {
-      const exact = await chrome.tabGroups.query({ title: want });
-      if (exact && exact.length > 0) {
+      const exact = await groupsTitled(want);
+      if (exact.length > 0) {
         const hit = wins.find((w) => w.id === exact[0].windowId);
         if (hit) return hit;
       }
@@ -196,51 +427,57 @@ function groupAgentTab(tab, groupTitle) {
   const title = normalizeGroupTitle(groupTitle);
   groupByTab.set(tab.id, title);
   if (title !== FALLBACK_GROUP_TITLE) lastSessionGroup = title;
-  const run = async () => {
+  const epoch = groupEpoch(tab.id);
+  // A removal or a newer grouping request may have superseded this queued operation.
+  const current = () => groupByTab.get(tab.id) === title && groupEpoch(tab.id) === epoch;
+  const run = async (deadline) => {
     try {
       await loadGroupState();
-      // A removal or a newer grouping request may have superseded this queued operation.
-      if (groupByTab.get(tab.id) !== title) return;
+      if (!current()) return;
       persistGroupState();
       const fresh = await chrome.tabs.get(tab.id).catch(() => null);
       if (!fresh || fresh.id == null || fresh.windowId == null) return;
       if (chrome.windows && typeof chrome.windows.get === 'function') {
         const win = await chrome.windows.get(fresh.windowId).catch(() => null);
         if (win && win.type && win.type !== 'normal') {
-          if (groupByTab.get(tab.id) === title) {
+          if (current()) {
             groupByTab.delete(tab.id);
             persistGroupState();
           }
           return;
         }
       }
-      const groups = await chrome.tabGroups.query({ windowId: fresh.windowId, title });
-      if (groupByTab.get(tab.id) !== title) return;
-      if (groups && groups.length > 0) {
+      const groups = await groupsTitled(title, { windowId: fresh.windowId });
+      if (!current() || Date.now() > deadline) return;
+      if (groups.length > 0) {
         const primary = groups[0];
         if (primary && Number.isFinite(primary.id) && primary.id !== -1) {
           agentGroupIds.add(primary.id);
           persistGroupState();
         }
         if (fresh.groupId !== primary.id) {
-          await chrome.tabs.group({ groupId: primary.id, tabIds: [fresh.id] });
+          await groupTabs({ groupId: primary.id, tabIds: [fresh.id] });
+          if (!current()) return;
         }
         // Consolidate duplicate open groups with the same title so emptied duplicates auto-delete.
         if (groups.length > 1 && typeof chrome.tabs.query === 'function') {
           const opened = await getOpenedSet();
           for (let i = 1; i < groups.length; i++) {
+            const asked = groupEpochs;
             const dupTabs = await chrome.tabs.query({ windowId: fresh.windowId, groupId: groups[i].id }).catch(() => []);
-            const movable = (dupTabs || []).filter((t) => t && t.id != null && opened.has(t.id)).map((t) => t.id);
+            const wantGroup = (id) => (groupByTab.has(id) ? groupByTab.get(id) === title : groupEpoch(id) === 0);
+            const movable = (dupTabs || []).filter((t) => t && t.id != null && opened.has(t.id) && wantGroup(t.id) && groupEpoch(t.id) <= asked).map((t) => t.id);
             if (movable.length > 0) {
-              await chrome.tabs.group({ groupId: primary.id, tabIds: movable }).catch(() => {});
+              await groupTabs({ groupId: primary.id, tabIds: movable }).catch(() => {});
             }
           }
         }
       } else {
-        const groupId = await chrome.tabs.group({
+        const groupId = await groupTabs({
           createProperties: { windowId: fresh.windowId },
           tabIds: [fresh.id],
         });
+        if (!current()) return;
         if (Number.isFinite(groupId) && groupId !== -1) {
           agentGroupIds.add(groupId);
           persistGroupState();
@@ -256,8 +493,68 @@ function groupAgentTab(tab, groupTitle) {
       console.warn('[cua] groupAgentTab failed:', e);
     }
   };
-  groupChain = groupChain.then(run, run);
+  const step = async () => {
+    const op = { tabId: tab.id, done: run(Date.now() + GROUP_STEP_MS) };
+    runningGroup = op;
+    // One tab Chrome does not answer for must not hold up the groups of all others.
+    await withTimeout(op.done, GROUP_STEP_MS, 'tab group').catch(() => {});
+    if (runningGroup === op) runningGroup = null;
+  };
+  groupChain = groupChain.then(step, step);
   return groupChain;
+}
+
+const GROUP_STEP_MS = 3000;
+
+function groupsSettled(ms = GROUP_STEP_MS) {
+  return withTimeout(groupChain, ms, 'tab groups').catch(() => {});
+}
+
+// The last ungroupTab of a tab, on one counter for all tabs; 0 when it was never ungrouped.
+function groupEpoch(tabId) {
+  return groupEpochByTab.get(tabId) || 0;
+}
+
+// Chrome may finish a move long after ungroupTab stopped waiting for it: put such a tab back out,
+// unless a newer request has given it a group again.
+async function groupTabs(options) {
+  const before = options.tabIds.map(groupEpoch);
+  const groupId = await chrome.tabs.group(options);
+  for (const [i, id] of options.tabIds.entries()) {
+    if (groupEpoch(id) !== before[i] && !groupByTab.has(id)) await chrome.tabs.ungroup(id).catch(() => {});
+  }
+  return groupId;
+}
+
+async function ungroupTab(tabId) {
+  groupByTab.delete(tabId);
+  groupEpochByTab.set(tabId, ++groupEpochs);
+  // Only an operation on this very tab could put it back into a group.
+  if (runningGroup && runningGroup.tabId === tabId) await withTimeout(runningGroup.done, 1000, 'tab group').catch(() => {});
+  if (typeof chrome.tabs.ungroup === 'function') {
+    await withTimeout(chrome.tabs.ungroup(tabId), 1000, 'ungroup').catch(() => {});
+  }
+}
+
+// An "unsaved changes" question would bring this tab to the front and wait for the user.
+async function disarmUnload(tabId) {
+  if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') return;
+  await withTimeout(chrome.scripting.executeScript({
+    target: { tabId, allFrames: true },
+    injectImmediately: true,
+    func: () => window.addEventListener('beforeunload', (e) => e.stopImmediatePropagation(), true),
+  }), 500, 'disarm unload').catch(() => {});
+}
+
+async function removeTab(tabId, keep) {
+  const removal = chrome.tabs.remove(tabId);
+  try {
+    await withTimeout(removal, 1500, 'close tab');
+  } catch (e) {
+    if (!/timed out/.test(String(e && e.message))) throw e;
+    if (attachedTabs.has(tabId)) await sendCommand({ tabId }, 'Page.handleJavaScriptDialog', { accept: !keep() }, 1000).catch(() => {});
+    await withTimeout(removal, 4000, 'close tab');
+  }
 }
 
 function dropChildSessionsFor(tabId) {
@@ -267,6 +564,7 @@ function dropChildSessionsFor(tabId) {
 }
 
 function clearOverlay(tabId) {
+  if (!chrome.scripting || typeof chrome.scripting.executeScript !== 'function') return;
   chrome.scripting
     .executeScript({
       target: { tabId },
@@ -301,13 +599,17 @@ function disconnectMaster() {
   masterConnected = false;
   masterGeneration++;
   for (const cancel of pendingNavigations) cancel();
+  for (const timer of captureTimers) clearTimeout(timer);
+  captureTimers.clear();
+  openShots.clear();
+  captureChain.clear();
   const entries = Array.from(attachedTabs.entries());
   attachedTabs.clear();
   childSessionToTab.clear();
   for (const [tabId] of entries) {
     clearOverlay(tabId);
     // A reconnect must not attach while the previous master is still detaching this tab.
-    serializeTabOp(tabId, () => chrome.debugger.detach({ tabId })).catch(() => {});
+    serializeTabOp(tabId, () => withTimeout(chrome.debugger.detach({ tabId }), 2000, 'detach debugger')).catch(() => {});
   }
   scheduleOrphanCleanupAlarm();
 }
@@ -315,15 +617,24 @@ function disconnectMaster() {
 async function forgetClosedTab(tabId) {
   const sid = attachedTabs.get(tabId);
   attachedTabs.delete(tabId);
+  openShots.delete(tabId);
+  captureChain.delete(tabId);
   dropChildSessionsFor(tabId);
-  tabMasterId.delete(tabId);
   await unmarkOpened(tabId);
   const changed = groupByTab.delete(tabId) | attachedGroupByTab.delete(tabId);
   if (changed) persistGroupState();
   if (sid) emitDetached(sid);
 }
 
-async function closeAgentTab(tabId, { preserveActive = false, ignoreMissing = false } = {}) {
+// Undo an ungroupTab, unless the tab has been given a group since.
+async function regroup(tabId, title) {
+  if (title === undefined || groupByTab.has(tabId)) return;
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (tab && !groupByTab.has(tabId)) groupAgentTab(tab, title);
+}
+
+// `keep` says whether the reason to close the tab has gone away meanwhile.
+async function closeAgentTab(tabId, { preserveActive = false, ignoreMissing = false, keep = () => false } = {}) {
   const set = await getOpenedSet();
   if (!set.has(tabId)) {
     if (ignoreMissing) return false;
@@ -342,29 +653,30 @@ async function closeAgentTab(tabId, { preserveActive = false, ignoreMissing = fa
         : null;
       if (!win || win.state !== 'minimized') {
         // Keep a tab the user is looking at, but ungroup it so Chrome deletes the Saved Tab Group.
+        if (keep()) return false;
         pendingPopups.delete(tabId);
+        const title = groupByTab.get(tabId);
         const changed = groupByTab.delete(tabId) | attachedGroupByTab.delete(tabId);
         if (changed) persistGroupState();
-        await groupChain.catch(() => {});
-        if (typeof chrome.tabs.ungroup === 'function') {
-          await chrome.tabs.ungroup(tabId).catch(() => {});
-        }
+        await ungroupTab(tabId);
+        if (keep()) await regroup(tabId, title);
         return false;
       }
     }
   }
+  if (keep()) return false;
   pendingPopups.delete(tabId);
   const prevGroup = groupByTab.get(tabId);
-  groupByTab.delete(tabId);
-  await groupChain.catch(() => {});
   // Ungroup before remove so closing the last tab in a window deletes the Saved Tab Group via
   // RemovedLocally instead of triggering WillCloseAllTabs and leaking it as "Closed".
-  if (typeof chrome.tabs.ungroup === 'function') {
-    await chrome.tabs.ungroup(tabId).catch(() => {});
+  await Promise.all([ungroupTab(tabId), disarmUnload(tabId)]);
+  if (keep()) {
+    await regroup(tabId, prevGroup);
+    return false;
   }
   try {
     // Let Chrome detach on close. A rejected removal must leave the session usable for retry.
-    await chrome.tabs.remove(tabId);
+    await removeTab(tabId, keep);
   } catch (e) {
     if (ignoreMissing) {
       const stillThere = await chrome.tabs.get(tabId).catch(() => null);
@@ -373,7 +685,7 @@ async function closeAgentTab(tabId, { preserveActive = false, ignoreMissing = fa
         return false;
       }
     }
-    if (prevGroup !== undefined) groupByTab.set(tabId, prevGroup);
+    await regroup(tabId, prevGroup);
     if (ignoreMissing) return false;
     throw e;
   }
@@ -383,7 +695,7 @@ async function closeAgentTab(tabId, { preserveActive = false, ignoreMissing = fa
 
 async function closeAgentGroup(groupTitle) {
   await loadGroupState();
-  await groupChain.catch(() => {});
+  await groupsSettled();
   const title = normalizeGroupTitle(groupTitle);
   const low = title.toLowerCase();
   const opened = await getOpenedSet();
@@ -395,8 +707,8 @@ async function closeAgentGroup(groupTitle) {
     if (g.toLowerCase() === low && opened.has(tid)) targets.add(tid);
   }
   if (chrome.tabGroups && typeof chrome.tabGroups.query === 'function') {
-    const groups = await chrome.tabGroups.query({ title }).catch(() => []);
-    for (const g of groups || []) {
+    const groups = await groupsTitled(title).catch(() => []);
+    for (const g of groups) {
       const tabs = await chrome.tabs.query({ groupId: g.id }).catch(() => []);
       for (const t of tabs || []) {
         if (t && t.id != null && opened.has(t.id)) targets.add(t.id);
@@ -424,24 +736,42 @@ async function closeAgentGroup(groupTitle) {
   return { closed };
 }
 
-async function cleanupOrphanedAgentTabs(excludeMasterId = null) {
+async function cleanupOrphanedAgentTabs(excludeMasterId = null, closeUnowned = true, expectedGeneration = masterGeneration) {
+  const caller = excludeMasterId ?? currentMasterId;
+  // The alarm cleans up because no master is there; one that comes back decides about its tabs itself.
+  const unattended = excludeMasterId == null && !masterConnected;
+  const generation = expectedGeneration;
+  const reclaimed = () => unattended
+    ? (masterConnected || generation !== masterGeneration)
+    : (generation !== masterGeneration || (excludeMasterId != null && currentMasterId !== excludeMasterId));
+  if (reclaimed()) return { closed: 0 };
   if (cleanupRunning) {
     await cleanupRunning.catch(() => {});
   }
+  if (reclaimed()) return { closed: 0 };
   const run = (async () => {
     await loadGroupState();
-    await groupChain.catch(() => {});
     const opened = await getOpenedSet();
-    const targets = Array.from(opened).filter(
-      (tid) => excludeMasterId == null || tabMasterId.get(tid) !== excludeMasterId
-    );
+    if (reclaimed()) return { closed: 0 };
+    const targets = Array.from(opened).filter((tid) => {
+      const owner = tabMasterId.get(tid);
+      // Another master may have connected, and opened tabs, while this one waited.
+      if (currentMasterId !== caller && owner === currentMasterId) return false;
+      return excludeMasterId == null || (owner ? owner !== excludeMasterId : closeUnowned);
+    });
+    if (targets.length > 0) await groupsSettled();
     let closed = 0;
     for (const tid of targets) {
-      if (await closeAgentTab(tid, { preserveActive: true, ignoreMissing: true })) {
+      if (reclaimed()) return { closed };
+      if (await closeAgentTab(tid, { preserveActive: true, ignoreMissing: true, keep: reclaimed })) {
         closed++;
+      } else if (excludeMasterId != null && opened.has(tid) && (await chrome.tabs.get(tid).catch(() => null))?.active) {
+        // Left open for the user who is looking at it: the next hello must not close it behind them.
+        tabMasterId.set(tid, excludeMasterId);
+        persistGroupState();
       }
     }
-    if (excludeMasterId == null) {
+    if (excludeMasterId == null && generation === masterGeneration && !reclaimed()) {
       let stateChanged = attachedGroupByTab.size > 0 || !!lastSessionGroup;
       attachedGroupByTab.clear();
       lastSessionGroup = '';
@@ -457,12 +787,30 @@ async function cleanupOrphanedAgentTabs(excludeMasterId = null) {
   }
 }
 
+// Set while the state of the previous master is being dropped: what the new one sends next must come after that.
+let masterReady = null;
+
 async function handleMasterHello(masterId) {
   const nextId = typeof masterId === 'string' ? masterId.trim() : '';
+  const generation = masterGeneration;
   masterConnected = true;
   clearOrphanCleanupAlarm();
   if (!nextId) return;
   currentMasterId = nextId;
+  const adopting = adoptMaster(nextId, generation);
+  const ready = masterReady = adopting.then(() => {}, () => {}).then(() => {
+    if (masterReady === ready) masterReady = null;
+  });
+  const changed = await adopting;
+  if (generation !== masterGeneration || currentMasterId !== nextId) return;
+  // Every hello: a worker that died during a cleanup leaves tabs of an earlier master behind.
+  await cleanupOrphanedAgentTabs(nextId, changed, generation);
+}
+
+// True when another master was here before; its tab groups are forgotten then.
+async function adoptMaster(nextId, generation) {
+  await restoreReloadCarryover();
+  if (generation !== masterGeneration || currentMasterId !== nextId) return false;
   let prevId = lastKnownMasterId;
   if (!prevId) {
     try {
@@ -470,19 +818,20 @@ async function handleMasterHello(masterId) {
       if (data && typeof data.lastMasterId === 'string') prevId = data.lastMasterId;
     } catch (e) {}
   }
+  if (generation !== masterGeneration || currentMasterId !== nextId) return false;
   lastKnownMasterId = nextId;
   try {
     await chrome.storage.session.set({ lastMasterId: nextId });
   } catch (e) {}
-  if (prevId && prevId !== nextId) {
-    await loadGroupState();
-    if (attachedGroupByTab.size > 0 || lastSessionGroup) {
-      attachedGroupByTab.clear();
-      lastSessionGroup = '';
-      persistGroupState();
-    }
-    await cleanupOrphanedAgentTabs(nextId);
+  await loadGroupState();
+  if (generation !== masterGeneration || currentMasterId !== nextId) return false;
+  const changed = !!prevId && prevId !== nextId;
+  if (changed && (attachedGroupByTab.size > 0 || lastSessionGroup)) {
+    attachedGroupByTab.clear();
+    lastSessionGroup = '';
+    persistGroupState();
   }
+  return changed;
 }
 
 if (chrome.debugger) {
@@ -509,6 +858,8 @@ if (chrome.debugger) {
     const sid = attachedTabs.get(tabId);
     if (!sid) return;
     attachedTabs.delete(tabId);
+    openShots.delete(tabId);
+    captureChain.delete(tabId);
     dropChildSessionsFor(tabId);
     clearOverlay(tabId);
     emitDetached(sid);
@@ -519,6 +870,7 @@ function getOpenedSet() {
   // A concurrent tab event must not persist a partial set during worker startup.
   return openedPromise ??= (async () => {
     try {
+      await restoreReloadCarryover();
       const { openedByUs } = await chrome.storage.session.get('openedByUs');
       if (Array.isArray(openedByUs)) return new Set(openedByUs);
     } catch (e) {}
@@ -532,15 +884,33 @@ async function persistOpened(set) {
   } catch (e) {}
 }
 
-async function markOpened(tabId) {
-  if (currentMasterId) tabMasterId.set(tabId, currentMasterId);
+async function markOpened(tabId, owner = currentMasterId) {
+  if (owner) tabMasterId.set(tabId, owner);
   const set = await getOpenedSet();
   set.add(tabId);
   await persistOpened(set);
+  heartbeat();
+  await loadGroupState();
+  if (tabMasterId.has(tabId)) persistGroupState();
+}
+
+// Claim the tab that `create` opens. When the master that asked for it left meanwhile, nobody learns of the
+// tab, so it is closed again.
+async function openOwned(create) {
+  const generation = masterGeneration, owner = currentMasterId;
+  const tab = await create();
+  if (!tab || tab.id == null) throw new Error('the browser opened no tab');
+  await markOpened(tab.id, owner);
+  if (generation !== masterGeneration) {
+    await closeAgentTab(tab.id, { ignoreMissing: true }).catch(() => {});
+    throw new Error('master disconnected');
+  }
+  return tab;
 }
 
 async function unmarkOpened(tabId) {
-  tabMasterId.delete(tabId);
+  await loadGroupState();
+  if (tabMasterId.delete(tabId)) persistGroupState();
   const set = await getOpenedSet();
   if (set.delete(tabId)) await persistOpened(set);
 }
@@ -710,6 +1080,12 @@ async function claimAgentGroupPopup(tab, groupId) {
     if (!fresh || !pendingPopups.has(tabId)) return;
     if (isNewTabUrl(fresh.pendingUrl || fresh.url || '')) return;
     if (fresh.groupId != null && fresh.groupId !== -1 && fresh.groupId !== groupId) return;
+    // The user may keep a tab of their own in this group: what it opens is theirs too.
+    const openerId = fresh.openerTabId;
+    if (openerId != null && !opened.has(openerId) && !attachedTabs.has(openerId)) {
+      const opener = await chrome.tabs.get(openerId).catch(() => null);
+      if (!pendingPopups.has(tabId) || (opener && opener.groupId === groupId)) return;
+    }
     await markOpened(tabId);
     if (!pendingPopups.has(tabId)) return;
     if (fresh.active && fresh.windowId != null) {
@@ -774,6 +1150,8 @@ async function handleNonAgentOpenerTab(tab) {
 
 chrome.tabs.onCreated.addListener(async (tab) => {
   if (!tab || tab.id == null) return;
+  // Ctrl+T over an agent tab names that tab as the opener, but no page can open this address: it is the user's.
+  if (isNewTabUrl(tab.pendingUrl || tab.url || '')) return;
   if (tab.openerTabId == null) {
     await handleNonAgentOpenerTab(tab);
     return;
@@ -829,6 +1207,8 @@ chrome.tabs.onCreated.addListener(async (tab) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   pendingPopups.delete(tabId);
   unwatchPendingGroupTab(tabId);
+  openShots.delete(tabId);
+  groupEpochByTab.delete(tabId);
   const sid = attachedTabs.get(tabId);
   attachedTabs.delete(tabId);
   dropChildSessionsFor(tabId);
@@ -869,8 +1249,9 @@ function connect() {
   const connected = port;
   profileKey.then(key => {
     if (connected === port) connected.postMessage({
-      hello: { version: '0.3.10', browser: navigator.userAgent, cdp: !!chrome.debugger, profileKey: key },
+      hello: { version: '0.4.1', browser: navigator.userAgent, cdp: !!chrome.debugger, profileKey: key },
     });
+    getOpenedSet().then((set) => { if (set.size > 0) heartbeat(); });
   });
 }
 
@@ -879,21 +1260,55 @@ function scheduleReconnect() {
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     connect();
-  }, 2000);
+  }, reconnectDelay);
+  reconnectDelay = 2000;
+}
+
+// Port traffic keeps Chrome from suspending this worker while the agent has tabs here.
+function heartbeat() {
+  if (heartbeatTimer) return;
+  heartbeatTimer = setTimeout(async () => {
+    heartbeatTimer = null;
+    if (!port || (attachedTabs.size === 0 && (await getOpenedSet()).size === 0)) return;
+    try {
+      port?.postMessage({ type: 'ping' });
+    } catch (e) {}
+    heartbeat();
+  }, 20000);
 }
 
 chrome.alarms.create('cua-keepalive', { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name === 'cua-keepalive' && !port) connect();
   if (alarm.name === 'cua-orphan-cleanup' && !masterConnected) {
-    cleanupOrphanedAgentTabs(null).catch(() => {});
+    // The alarm that a starting worker sets would otherwise wake it every time for a tab the user keeps open.
+    cleanupOrphanedAgentTabs(null).catch(() => {}).then(() => { if (!masterConnected) clearOrphanCleanupAlarm(); });
   }
 });
-chrome.runtime.onStartup.addListener(() => { if (!port) connect(); });
+chrome.runtime.onStartup.addListener(() => {
+  if (chrome.storage.local && typeof chrome.storage.local.remove === 'function') {
+    chrome.storage.local.remove('reloadCarryover').catch(() => {});
+  }
+  if (!port) connect();
+});
 chrome.runtime.onInstalled.addListener(() => { if (!port) connect(); });
 chrome.windows.onFocusChanged.addListener(() => { if (!port) connect(); });
 
-async function handleCdp(method, params, sessionId) {
+async function attachDebugger(tabId) {
+  const attach = chrome.debugger.attach({ tabId }, '1.3');
+  try {
+    await withTimeout(attach, 4000, 'attach debugger');
+  } catch (e) {
+    // A late success would leave a debugger on the tab that nobody tracks. The tab's queue tells
+    // whether a newer attach has meanwhile made the debugger its own.
+    Promise.resolve(attach).then(() => serializeTabOp(tabId, async () => {
+      if (!attachedTabs.has(tabId)) await withTimeout(chrome.debugger.detach({ tabId }), 2000, 'detach debugger');
+    })).catch(() => {});
+    throw e;
+  }
+}
+
+async function handleCdp(method, params, sessionId, waitMs) {
   if (sessionId) {
     let target;
     if (sessionId.startsWith('tab:')) {
@@ -905,44 +1320,51 @@ async function handleCdp(method, params, sessionId) {
       if (tabId == null || !attachedTabs.has(tabId)) throw new Error('the tab was closed');
       target = { tabId, sessionId };
     }
-    if (method === 'Page.navigate') assertAllowedNavUrl(params.url);
+    if (method === 'Page.navigate') {
+      const url = assertAllowedNavUrl(params.url);
+      if (!target.sessionId && /^data:/i.test(url)) {
+        // Chrome aborts it from chrome.debugger and drops it from chrome.tabs.update.
+        throw new Error('Chrome does not let an extension load a data: URL in an existing tab; open it as a new one with target open_url');
+      }
+    }
     if (method === 'Cua.mouseBatch') {
       const originalSession = attachedTabs.get(target.tabId);
       const events = Array.isArray(params && params.events) ? params.events : [];
-      const hasDiscreteAfter = new Array(events.length).fill(false);
-      let seenDiscrete = false;
-      for (let i = events.length - 1; i >= 0; i--) {
-        hasDiscreteAfter[i] = seenDiscrete;
-        if (events[i] && events[i].type !== 'mouseMoved') seenDiscrete = true;
-      }
-      const pending = [];
+      const live = () => attachedTabs.get(target.tabId) === originalSession
+        && (!target.sessionId || childSessionToTab.get(target.sessionId) === target.tabId);
+      const dispatch = (ev) => {
+        const { type, x, y, button, buttons, clickCount } = ev;
+        const cmd = { type, x, y, button, buttons, clickCount };
+        if (typeof ev.modifiers === 'number' && ev.modifiers !== 0) cmd.modifiers = ev.modifiers;
+        return sendCommand(target, 'Input.dispatchMouseEvent', cmd);
+      };
+      let pressed = null;
+
       for (let i = 0; i < events.length; i++) {
         const ev = events[i];
-        if (attachedTabs.get(target.tabId) !== originalSession ||
-            (target.sessionId && childSessionToTab.get(target.sessionId) !== target.tabId)) {
-          throw new Error('the tab was closed');
-        }
+        if (!live()) throw new Error('the tab was closed');
         const delayMs = typeof ev.delayMs === 'number' ? ev.delayMs : 0;
-        const cmd = {
-          type: ev.type,
-          x: ev.x,
-          y: ev.y,
-          button: ev.button,
-          buttons: ev.buttons,
-          clickCount: ev.clickCount,
-        };
-        if (typeof ev.modifiers === 'number' && ev.modifiers !== 0) {
-          cmd.modifiers = ev.modifiers;
-        }
+        if (ev.type === 'mousePressed') pressed = ev;
+        if (ev.type === 'mouseReleased') pressed = null;
         // On inactive background tabs, Chrome aligns mouseMoved ACKs to the 1 Hz BeginMainFrame
-        // throttle (1000ms per awaited move). Pipeline mouseMoved ahead of discrete mousePressed /
-        // mouseReleased so Blink flushes the move queue immediately without 5-9s stalls.
-        if (ev.type === 'mouseMoved' && hasDiscreteAfter[i]) {
-          const p = chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', cmd);
-          p.catch(() => {});
-          pending.push(p);
+        // throttle (1000ms per awaited move). Pipeline mouseMoved ahead of the last event, which
+        // flushes the move queue, without 5-9s stalls. A busy page merges pipelined moves, so those
+        // it must see one by one are marked `sync`.
+        const sent = dispatch(ev);
+        if (ev.type === 'mouseMoved' && !ev.sync && i + 1 < events.length) {
+          sent.catch(() => {});
         } else {
-          await chrome.debugger.sendCommand(target, 'Input.dispatchMouseEvent', cmd);
+          try {
+            await sent;
+          } catch (e) {
+            // Chrome may still deliver a press that got no answer in time; never leave the button held.
+            if (pressed && live()) {
+              const release = events.slice(i + 1).find((x) => x.type === 'mouseReleased')
+                || { ...pressed, type: 'mouseReleased', x: ev.x, y: ev.y, buttons: 0 };
+              dispatch(release).catch(() => {});
+            }
+            throw e;
+          }
         }
         if (delayMs > 0) {
           await new Promise((r) => setTimeout(r, Math.min(delayMs, 250)));
@@ -950,7 +1372,7 @@ async function handleCdp(method, params, sessionId) {
       }
       return {};
     }
-    const res = await chrome.debugger.sendCommand(target, method, params);
+    const res = await sendCommand(target, method, params, waitMs);
     return res ?? {};
   }
 
@@ -993,28 +1415,19 @@ async function handleCdp(method, params, sessionId) {
     case 'Target.createTarget': {
       const url = assertAllowedNavUrl(params.url || 'about:blank');
       const groupTitle = normalizeGroupTitle(params.cuaGroup);
-      let tab = null;
       let createdNewWindow = false;
-      if (params.newWindow) {
+      const tab = await openOwned(async () => {
+        const targetWin = params.newWindow ? null : await pickAgentWindow(groupTitle);
+        if (targetWin && targetWin.id != null) {
+          return await chrome.tabs.create({ url, active: !params.background, windowId: targetWin.id });
+        }
+        createdNewWindow = true;
         const opts = params.background ? { url, state: 'minimized' } : { url, focused: true };
         const win = await chrome.windows.create(opts);
-        tab = win && win.tabs && win.tabs[0];
-        createdNewWindow = true;
-      } else {
-        const targetWin = await pickAgentWindow(groupTitle);
-        if (targetWin && targetWin.id != null) {
-          tab = await chrome.tabs.create({ url, active: !params.background, windowId: targetWin.id });
-        } else {
-          const opts = params.background ? { url, state: 'minimized' } : { url, focused: true };
-          const win = await chrome.windows.create(opts);
-          tab = win && win.tabs && win.tabs[0];
-          createdNewWindow = true;
-        }
-      }
-      if (!tab || tab.id == null) throw new Error('createTarget returned no tab');
-      await markOpened(tab.id);
+        return win && win.tabs && win.tabs[0];
+      });
       if (!createdNewWindow && params.background) {
-        await groupAgentTab(tab, groupTitle);
+        await withTimeout(groupAgentTab(tab, groupTitle), 2000, 'tab group').catch(() => {});
       }
       return { targetId: String(tab.id) };
     }
@@ -1046,7 +1459,7 @@ async function handleCdp(method, params, sessionId) {
     }
 
     case 'Cua.reloadExtension': {
-      setTimeout(() => chrome.runtime.reload(), 50);
+      await scheduleExtensionReload();
       return { ok: true };
     }
 
@@ -1069,22 +1482,28 @@ async function handleCdp(method, params, sessionId) {
         if (generation !== masterGeneration) throw new Error('master disconnected');
         let sid = attachedTabs.get(tabId);
         if (!sid) {
-          let attached = false;
+          const taken = (e) => /already attached/i.test(String(e && e.message ? e.message : e));
           try {
-            await chrome.debugger.attach({ tabId }, '1.3');
-            attached = true;
+            await attachDebugger(tabId);
           } catch (e) {
-            const msg = String(e && e.message ? e.message : e);
-            if (!msg.includes('Another debugger is already attached')) throw e;
+            if (!taken(e)) throw e;
+            // Chrome says this about our own debugger, left from before a worker restart. Its child
+            // sessions and paused requests are unknown now, so start it clean.
+            await withTimeout(chrome.debugger.detach({ tabId }), 2000, 'detach debugger').catch(() => {});
+            await attachDebugger(tabId).catch((again) => {
+              throw taken(again) ? new Error('DevTools or another debugger is open on this tab') : again;
+            });
           }
           // Disconnect cleanup only sees tabs already in attachedTabs. Finish cleanup
           // here while the next master’s attach is still queued behind this operation.
           if (generation !== masterGeneration) {
-            if (attached) await chrome.debugger.detach({ tabId }).catch(() => {});
+            await withTimeout(chrome.debugger.detach({ tabId }), 2000, 'detach debugger').catch(() => {});
             throw new Error('master disconnected');
           }
           sid = 'tab:' + tabId + ':' + (++attachSeq);
           attachedTabs.set(tabId, sid);
+          openShots.delete(tabId);
+          heartbeat();
         }
         return { sessionId: sid };
       });
@@ -1096,9 +1515,11 @@ async function handleCdp(method, params, sessionId) {
         return await serializeTabOp(parsed.tabId, async () => {
           if (attachedTabs.get(parsed.tabId) === parsed.sid) {
             attachedTabs.delete(parsed.tabId);
+            openShots.delete(parsed.tabId);
+            captureChain.delete(parsed.tabId);
             dropChildSessionsFor(parsed.tabId);
             clearOverlay(parsed.tabId);
-            await chrome.debugger.detach({ tabId: parsed.tabId }).catch(() => {});
+            await withTimeout(chrome.debugger.detach({ tabId: parsed.tabId }), 2000, 'detach debugger').catch(() => {});
           }
           emitDetached(parsed.sid);
           return {};
@@ -1148,7 +1569,8 @@ async function handleCdp(method, params, sessionId) {
 }
 
 async function handleMessage(msg) {
-  if (!msg) return;
+  if (!msg || msg.type === 'pong') return;
+  reconnectDelay = 250;
   if (msg.m === 'master_disconnected') {
     disconnectMaster();
     return;
@@ -1161,6 +1583,10 @@ async function handleMessage(msg) {
   clearOrphanCleanupAlarm();
   // The native host can reconnect to a new master on the same port, reusing request IDs.
   const generation = masterGeneration;
+  if (masterReady) {
+    await masterReady;
+    if (generation !== masterGeneration) return;
+  }
   if (msg.cdp) {
     const c = msg.cdp;
     const sendReply = (body) => {
@@ -1170,7 +1596,7 @@ async function handleMessage(msg) {
       } catch (e) {}
     };
     try {
-      const result = await handleCdp(c.method, c.params || {}, c.sessionId || null);
+      const result = await handleCdp(c.method, c.params || {}, c.sessionId || null, msg.timeoutMs);
       sendReply({ result });
     } catch (e) {
       sendReply({ error: { message: String(e && e.message ? e.message : e) } });
@@ -1298,7 +1724,7 @@ async function dispatch(m, p) {
       return 'pong';
 
     case 'reload_extension': {
-      setTimeout(() => chrome.runtime.reload(), 50);
+      await scheduleExtensionReload();
       return true;
     }
 
@@ -1325,20 +1751,18 @@ async function dispatch(m, p) {
     case 'open_url': {
       const url = assertAllowedNavUrl(p.url);
       const groupTitle = normalizeGroupTitle(p.group);
-      const targetWin = await pickAgentWindow(groupTitle);
-      let tab = null;
       let createdNewWindow = false;
-      if (targetWin && targetWin.id != null) {
-        tab = await chrome.tabs.create({ url, active: false, windowId: targetWin.id });
-      } else {
-        const win = await chrome.windows.create({ url, state: 'minimized' });
-        tab = win && win.tabs && win.tabs[0];
+      const tab = await openOwned(async () => {
+        const targetWin = await pickAgentWindow(groupTitle);
+        if (targetWin && targetWin.id != null) {
+          return await chrome.tabs.create({ url, active: false, windowId: targetWin.id });
+        }
         createdNewWindow = true;
-      }
-      if (!tab || tab.id == null) throw new Error('open_url returned no tab');
-      await markOpened(tab.id);
+        const win = await chrome.windows.create({ url, state: 'minimized' });
+        return win && win.tabs && win.tabs[0];
+      });
       if (!createdNewWindow) {
-        await groupAgentTab(tab, groupTitle);
+        await withTimeout(groupAgentTab(tab, groupTitle), 2000, 'tab group').catch(() => {});
       }
       await waitTabComplete(tab.id, 15000);
       const cur = await chrome.tabs.get(tab.id);
@@ -1499,6 +1923,8 @@ async function dispatch(m, p) {
         vw: storage.vw || 0,
         vh: storage.vh || 0,
         dpr: storage.dpr || 1,
+        sx: storage.sx || 0,
+        sy: storage.sy || 0,
         local: storage.local || [],
         session: storage.session || [],
         cookies: cookies.map((c) => ({
@@ -1526,3 +1952,5 @@ async function dispatch(m, p) {
 }
 
 connect();
+// A worker that died without a disconnect event may have left tabs of a master that is gone too.
+getOpenedSet().then((set) => { if (set.size > 0 && !masterConnected) scheduleOrphanCleanupAlarm(); });

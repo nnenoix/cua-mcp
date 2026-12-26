@@ -50,7 +50,7 @@ pub fn list() -> Value {
                 "type": "object",
                 "properties": {
                     "action": {"type": "string", "enum": ["list", "open_url", "launch", "close", "isolate", "resize", "user", "attach_cdp", "vfocus", "vfocus_detach", "allow_captcha"], "description": "vfocus=w*; allow_captcha=after user ok"},
-                    "target_id": {"type": "string", "description": "isolate promotes desktop->child"},
+                    "target_id": {"type": "string", "description": "isolate: desktop->child; attach_cdp: w*/s*"},
                     "target_ids": {"type": "array", "items": {"type": "string"}},
                     "url": {"type": "string", "description": "URL or 127.0.0.1:port"},
                     "urls": {"type": "array", "items": {"type": "string"}, "description": "<=12"},

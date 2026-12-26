@@ -11,6 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use tungstenite::http::StatusCode;
 use tungstenite::protocol::{Role, WebSocketConfig};
 use tungstenite::{Message, WebSocket};
 
@@ -72,14 +73,19 @@ impl SubFrame {
     }
 }
 
-/// Preserved network & console history for a tab whose MV3 debugger session was idle-detached.
+/// What a tab keeps when its debugger session ends before the tab does: history, `net` rules and size.
 #[derive(Clone, Debug, Default)]
 pub struct ArchivedPage {
     pub net: VecDeque<NetEntry>,
     pub net_seq: u64,
     pub errors: VecDeque<PageError>,
     pub err_seq: u64,
+    pub rules: FetchRules,
+    pub metrics: Option<Value>,
 }
+
+/// Blocks, mocks, and how many requests each kind has answered.
+type FetchRules = (Vec<BlockRule>, Vec<MockRule>, u64, u64);
 
 #[derive(Clone, Debug)]
 pub struct FileChooser {
@@ -118,22 +124,31 @@ pub struct MockRule {
     pub body_len: usize,
 }
 
-pub fn normalize_resource_type(raw: &str) -> String {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "img" | "image" | "images" => "Image".into(),
-        "font" | "fonts" => "Font".into(),
-        "media" | "video" | "audio" => "Media".into(),
-        "css" | "style" | "stylesheet" | "stylesheets" => "Stylesheet".into(),
-        "js" | "script" | "scripts" => "Script".into(),
-        "xhr" => "XHR".into(),
-        "fetch" => "Fetch".into(),
-        "doc" | "document" => "Document".into(),
-        "ws" | "websocket" => "WebSocket".into(),
-        "ping" | "beacon" => "Ping".into(),
-        "manifest" => "Manifest".into(),
-        "other" => "Other".into(),
-        other => other.to_string(),
-    }
+/// The resource types `Fetch.enable` filters by. Requests of the others are only told apart once paused.
+pub const FETCH_FILTERS: [&str; 12] = [
+    "Document", "Stylesheet", "Image", "Media", "Font", "Script", "XHR", "Fetch", "EventSource", "Ping", "CSPViolationReport", "Other",
+];
+const UNFILTERED_TYPES: [&str; 3] = ["Manifest", "Prefetch", "TextTrack"];
+
+/// The DevTools name of a resource type, from that name in any case or from a common alias.
+pub fn resource_type(raw: &str) -> Result<&'static str, String> {
+    let raw = raw.trim().to_ascii_lowercase();
+    let name = match raw.as_str() {
+        "img" | "images" => "image",
+        "fonts" => "font",
+        "video" | "audio" => "media",
+        "css" | "style" | "stylesheets" => "stylesheet",
+        "js" | "scripts" => "script",
+        "doc" => "document",
+        "beacon" => "ping",
+        "ws" | "websocket" => return Err("Chrome does not let WebSocket connections be blocked".into()),
+        other => other,
+    };
+    let known = || FETCH_FILTERS.iter().chain(&UNFILTERED_TYPES);
+    known().find(|t| t.eq_ignore_ascii_case(name)).copied().ok_or_else(|| {
+        let names: Vec<String> = known().map(|t| t.to_ascii_lowercase()).collect();
+        format!("unknown resource type '{raw}'; use a URL pattern or one of: {}", names.join(", "))
+    })
 }
 
 /// Wildcard match (`*` matches 0+ chars) when `pattern` contains `*`, else case-insensitive substring match.
@@ -243,6 +258,8 @@ pub struct PageData {
     pub fetch_enabled: bool,
     pub fetch_blocked_count: u64,
     pub fetch_mocked_count: u64,
+    /// Parameters of the `Emulation.setDeviceMetricsOverride` in force.
+    pub metrics: Option<Value>,
     /// Last dispatched CSS mouse position on this tab (used for smooth pointer movement on live tabs).
     pub last_mouse: Option<(f64, f64)>,
     /// Mouse buttons bitmask currently held via `mouse_down` so `hover` drags smoothly.
@@ -309,6 +326,8 @@ impl PageData {
             net_seq: self.net_seq,
             errors: self.errors.clone(),
             err_seq: self.err_seq,
+            rules: (self.fetch_blocks.clone(), self.fetch_mocks.clone(), self.fetch_blocked_count, self.fetch_mocked_count),
+            metrics: self.metrics.clone(),
         }
     }
 
@@ -321,7 +340,20 @@ impl PageData {
             self.errors = a.errors;
             self.err_seq = a.err_seq;
         }
+        (self.fetch_blocks, self.fetch_mocks, self.fetch_blocked_count, self.fetch_mocked_count) = a.rules;
+        self.metrics = a.metrics;
     }
+}
+
+/// Remember `page` for `target`, among a bounded number of tabs.
+pub fn keep_page(kept: &mut HashMap<String, ArchivedPage>, target: &str, page: ArchivedPage) {
+    if kept.len() >= 64
+        && !kept.contains_key(target)
+        && let Some(old) = kept.keys().next().cloned()
+    {
+        kept.remove(&old);
+    }
+    kept.insert(target.to_string(), page);
 }
 
 impl ArchivedPage {
@@ -473,14 +505,14 @@ enum Transport {
 }
 
 impl Transport {
-    fn send(&self, msg: &Value) -> Result<(), String> {
+    fn send(&self, msg: &Value, timeout: Option<Duration>) -> Result<(), String> {
         match self {
             Transport::Ws(w) => w
                 .lock()
                 .unwrap()
                 .send(Message::text(msg.to_string()))
                 .map_err(|e| format!("cdp send: {e}")),
-            Transport::Bridge(link) => link.send_cdp_raw(msg),
+            Transport::Bridge(link) => link.send_cdp_raw(msg, timeout),
         }
     }
 
@@ -498,6 +530,8 @@ pub struct Cdp {
     pub pages: Mutex<HashMap<String, Arc<PageState>>>,
     /// Maps child OOPIF `sessionId` -> `(parent_page_sessionId, child_frame_id)`.
     child_to_parent: Mutex<HashMap<String, (String, String)>>,
+    /// What pages held whose session the browser ended by itself, by target id, until the next attach takes it.
+    detached: Mutex<HashMap<String, ArchivedPage>>,
     downloads: Mutex<VecDeque<DownloadEntry>>,
     download_seq: AtomicU64,
     download_dir: Mutex<Option<String>>,
@@ -529,6 +563,7 @@ impl Cdp {
             pending: Mutex::new(Calls::default()),
             pages: Mutex::new(HashMap::new()),
             child_to_parent: Mutex::new(HashMap::new()),
+            detached: Mutex::new(HashMap::new()),
             downloads: Mutex::new(VecDeque::new()),
             download_seq: AtomicU64::new(0),
             download_dir: Mutex::new(None),
@@ -551,6 +586,7 @@ impl Cdp {
             pending: Mutex::new(Calls::default()),
             pages: Mutex::new(HashMap::new()),
             child_to_parent: Mutex::new(HashMap::new()),
+            detached: Mutex::new(HashMap::new()),
             downloads: Mutex::new(VecDeque::new()),
             download_seq: AtomicU64::new(0),
             download_dir: Mutex::new(None),
@@ -564,7 +600,12 @@ impl Cdp {
     }
 
     pub fn alive(&self) -> bool {
-        self.pending.lock().unwrap().alive
+        // A replaced bridge link is dead before its reader thread has noticed.
+        let linked = match &self.transport {
+            Transport::Bridge(link) => link.alive(),
+            Transport::Ws(_) => true,
+        };
+        linked && self.pending.lock().unwrap().alive
     }
 
     fn handle_message(&self, mut v: Value) {
@@ -648,6 +689,13 @@ impl Cdp {
                         ps.cv.notify_all();
                     }
                     return;
+                }
+                if let Some(ps) = self.page(s) {
+                    let (target, page) = {
+                        let d = ps.data.lock().unwrap_or_else(|e| e.into_inner());
+                        (d.target_id.clone(), d.archive())
+                    };
+                    keep_page(&mut self.detached.lock().unwrap_or_else(|e| e.into_inner()), &target, page);
                 }
                 self.forget_session(s);
             }
@@ -1055,16 +1103,23 @@ impl Cdp {
                     .into_iter()
                     .map(|(name, value)| json!({"name": name, "value": value}))
                     .collect();
-                let _ = self.send_pipelined(
+                let sent = self.send_pipelined(
                     Some(sid),
                     "Fetch.fulfillRequest",
                     json!({
                         "requestId": rid,
                         "responseCode": m.status,
+                        // Without a phrase Chrome refuses the codes it has none for, and the page waits forever.
+                        "responsePhrase": StatusCode::from_u16(m.status).ok().and_then(|s| s.canonical_reason()).unwrap_or("Unknown"),
                         "responseHeaders": headers,
                         "body": m.body_b64,
                     }),
                 );
+                if let Err(e) = sent {
+                    // Too large for the extension's port, say. A request left paused would hang the page.
+                    crate::log!("net mock not delivered: {e}");
+                    let _ = self.send_pipelined(Some(sid), "Fetch.failRequest", json!({"requestId": rid, "errorReason": "Failed"}));
+                }
             }
             FetchAction::Fail => {
                 let _ = self.send_pipelined(
@@ -1090,7 +1145,7 @@ impl Cdp {
         if let Some(s) = session {
             msg["sessionId"] = Value::from(s);
         }
-        self.transport.send(&msg)
+        self.transport.send(&msg, None)
     }
 
     pub fn call(&self, session: Option<&str>, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
@@ -1103,7 +1158,7 @@ impl Cdp {
         if let Some(s) = session {
             msg["sessionId"] = Value::from(s);
         }
-        if let Err(e) = self.transport.send(&msg) {
+        if let Err(e) = self.transport.send(&msg, Some(timeout)) {
             self.pending.lock().unwrap().take(id);
             return Err(e);
         }
@@ -1136,7 +1191,7 @@ impl Cdp {
         if let Some(s) = session {
             msg["sessionId"] = Value::from(s);
         }
-        if let Err(e) = self.transport.send(&msg) {
+        if let Err(e) = self.transport.send(&msg, Some(timeout)) {
             self.pending.lock().unwrap().take(id);
             return Err(e);
         }
@@ -1176,6 +1231,14 @@ impl Cdp {
         for child in children {
             pending.fail_session(&child, TAB_CLOSED);
         }
+    }
+
+    pub fn take_detached(&self, target: &str) -> Option<ArchivedPage> {
+        self.detached.lock().unwrap_or_else(|e| e.into_inner()).remove(target)
+    }
+
+    pub fn take_all_detached(&self) -> HashMap<String, ArchivedPage> {
+        std::mem::take(&mut *self.detached.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     pub fn page(&self, session: &str) -> Option<Arc<PageState>> {
@@ -1408,6 +1471,7 @@ mod tests {
             pending: Mutex::new(Calls::default()),
             pages: Mutex::new(HashMap::new()),
             child_to_parent: Mutex::new(HashMap::new()),
+            detached: Mutex::new(HashMap::new()),
             downloads: Mutex::new(VecDeque::new()),
             download_seq: AtomicU64::new(0),
             download_dir: Mutex::new(None),
@@ -1712,6 +1776,8 @@ mod tests {
         let mut d = PageData { net_seq: 2, ..PageData::default() };
         d.net.push_back(NetEntry { n: 1, method: "GET".into(), url: "https://a.test/api".into(), status: 200, ..NetEntry::default() });
         d.push_error("console.error", "boom".into(), true);
+        d.fetch_blocks.push(BlockRule { url_pattern: Some("*ads*".into()), resource_type: None });
+        d.metrics = Some(json!({"width": 500}));
         let arch = d.archive();
         assert_eq!(arch.errors_since(0).1.len(), 1);
         assert!(arch.format_console().contains("boom"));
@@ -1721,6 +1787,7 @@ mod tests {
         assert_eq!(fresh.net_seq, 2);
         assert_eq!(fresh.errors.len(), 1);
         assert_eq!(fresh.err_seq, 1);
+        assert_eq!((fresh.fetch_blocks, fresh.metrics), (d.fetch_blocks, d.metrics));
     }
 
     #[test]
@@ -1728,8 +1795,11 @@ mod tests {
         assert!(url_matches("*/api/users*", "https://app.test/v1/api/users?page=2"));
         assert!(url_matches("/api/mockable", "http://127.0.0.1:9999/api/mockable"));
         assert!(!url_matches("*.png", "https://app.test/app.js"));
-        assert_eq!(normalize_resource_type("img"), "Image");
-        assert_eq!(normalize_resource_type("fonts"), "Font");
+        for (raw, want) in [("img", "Image"), ("fonts", "Font"), (" XHR ", "XHR"), ("cspviolationreport", "CSPViolationReport"), ("manifest", "Manifest")] {
+            assert_eq!(resource_type(raw), Ok(want));
+        }
+        assert!(resource_type("ws").unwrap_err().contains("WebSocket"));
+        assert!(resource_type("pictures").unwrap_err().contains("'pictures'; use a URL pattern or one of: document, stylesheet, image"));
 
         let mut d = PageData::default();
         d.fetch_blocks.push(BlockRule { url_pattern: None, resource_type: Some("Image".into()) });

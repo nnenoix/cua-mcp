@@ -817,8 +817,8 @@ fn show_logs(args: &[String]) -> i32 {
     let only_errors = args.iter().any(|a| a == "--errors");
     let min_ms = flag(args, "--slow").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
     let path = crate::log::trace_path();
-    let text = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
+    let trace = match std::fs::read(&path) {
+        Ok(b) => crate::log::parse_trace(&b),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             println!("no tool trace yet at {}", path.display());
             return 0;
@@ -828,9 +828,8 @@ fn show_logs(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let mut rows: Vec<Value> = text
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+    let mut rows: Vec<Value> = trace
+        .into_iter()
         .filter(|v| {
             let ok = v["ok"].as_bool().unwrap_or(true);
             let ms = v["ms"].as_u64().unwrap_or(0);
@@ -884,15 +883,13 @@ fn show_logs(args: &[String]) -> i32 {
 }
 
 fn export_trace(args: &[String]) -> i32 {
-    use serde_json::Value;
-
     let last = flag(args, "--last").and_then(|s| s.parse::<usize>().ok()).unwrap_or(200);
     let out_path = flag(args, "--out")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| std::path::PathBuf::from("trace.html"));
     let src = crate::log::trace_path();
-    let text = match std::fs::read_to_string(&src) {
-        Ok(s) => s,
+    let mut rows = match std::fs::read(&src) {
+        Ok(b) => crate::log::parse_trace(&b),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             eprintln!("no tool trace yet at {}", src.display());
             return 1;
@@ -902,7 +899,6 @@ fn export_trace(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let mut rows: Vec<Value> = text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect();
     if rows.is_empty() {
         eprintln!("no valid JSONL entries in {}", src.display());
         return 1;

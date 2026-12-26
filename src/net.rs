@@ -38,6 +38,43 @@ pub fn host_of(url: &str) -> Option<String> {
     if host.is_empty() { None } else { Some(host.to_ascii_lowercase()) }
 }
 
+/// Permission key of a page: the host of an http(s) URL, else `<scheme>:<authority>` without credentials
+/// (`vscode-file:vscode-app`, `file:local`, `data:`). None when the URL does not say whose page it is.
+pub fn page_scope(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once(':')?;
+    let scheme = scheme.to_ascii_lowercase();
+    if !scheme.starts_with(|c: char| c.is_ascii_lowercase()) || !scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)) {
+        return None;
+    }
+    match scheme.as_str() {
+        "http" | "https" => return host_of(url),
+        // Their origin is that of the URL inside, or of the page that opened them.
+        "blob" | "filesystem" | "about" => return None,
+        _ => {}
+    }
+    let Some(rest) = rest.strip_prefix("//") else { return Some(format!("{scheme}:")) };
+    let raw = rest.split(['/', '?', '#']).next()?;
+    // Some parsers end the host at a backslash, so `evil\@app` would name another page; files have no credentials.
+    if raw.contains('\\') || scheme == "file" && raw.contains('@') {
+        return None;
+    }
+    let authority = raw.rsplit('@').next()?.to_ascii_lowercase();
+    if !authority.bytes().all(|b| b.is_ascii_graphic() && !b"[]".contains(&b)) {
+        return None;
+    }
+    let key = match (scheme.as_str(), authority.as_str()) {
+        ("file", "" | "localhost") => "file:local".to_string(),
+        _ => format!("{scheme}:{authority}"),
+    };
+    is_app_scope(&key).then_some(key)
+}
+
+/// A `page_scope` of a non-HTTP page: a host has a colon only as an IPv6 address.
+pub fn is_app_scope(scope: &str) -> bool {
+    let s = scope.trim().trim_start_matches('[').trim_end_matches(']');
+    s.contains(':') && s.parse::<std::net::Ipv6Addr>().is_err()
+}
+
 /// True for loopback / local development hosts exempt from external bandwidth and anti-bot pacing.
 /// Note: keep `engine::auth::is_local_host` separate for strict password-entry origin checks.
 pub fn is_loopback_host(host: &str) -> bool {
@@ -523,6 +560,44 @@ mod tests {
         assert_eq!(host_of("http://[::1]garbage/"), None);
         assert_eq!(host_of("ftp://x.com"), None);
         assert_eq!(host_of("/relative"), None);
+    }
+
+    #[test]
+    fn page_scope_names_the_site_or_the_app_of_a_page() {
+        for (url, scope) in [
+            ("https://Api.Example.com:8443/x?y", "api.example.com"),
+            ("http://[::1]:80/", "::1"),
+            ("vscode-file://vscode-app/c:/Program%20Files/x/workbench.html?a#b", "vscode-file:vscode-app"),
+            ("APP://Obsidian.md/index.html", "app:obsidian.md"),
+            ("app://user:pw@obsidian.md/", "app:obsidian.md"),
+            ("chrome-extension://abcdef/options.html", "chrome-extension:abcdef"),
+            ("app://bundle:8080?x=/y", "app:bundle:8080"),
+            ("file:///C:/apps/a b/index.html", "file:local"),
+            ("file://localhost/C:/a.html", "file:local"),
+            ("file://Server/share/a.html", "file:server"),
+            ("data:text/html,//a b/c", "data:"),
+            ("app:///index.html", "app:"),
+            ("app://obsidian.md/a\\b@c", "app:obsidian.md"),
+        ] {
+            assert_eq!(page_scope(url).as_deref(), Some(scope), "{url}");
+            assert!(!scope.contains(['/', ' ']), "config allowlists refuse such a key");
+            assert_eq!(is_app_scope(scope), !url.starts_with("http"), "{scope}");
+        }
+    }
+
+    #[test]
+    fn page_scope_refuses_a_url_that_does_not_name_its_page() {
+        for url in [
+            "", "/relative", "no scheme", "1app://x/", "a b://x/", "https:///", "http://[::1]garbage/",
+            "about:blank", "about:srcdoc", "blob:https://example.org/1", "filesystem:https://example.org/t/a", "app://exa mple/", "app://a\\b/", "app://[::1]/", "fade://1::2/",
+            "app://evil.com\\@obsidian.md/index.html", "vscode-file://evil\\x:y@vscode-app/", "file://evil.com\\@localhost/share",
+            "file://evil.com@localhost/share", "file://localhost\\share",
+        ] {
+            assert_eq!(page_scope(url), None, "{url}");
+        }
+        for host in ["", "localhost", "example.org", "::1", "[::1]", "fe80::1"] {
+            assert!(!is_app_scope(host), "{host}");
+        }
     }
 
     #[test]
